@@ -100,10 +100,13 @@ def test_whisper_stt_transcribe_fallback(tmp_path: Path) -> None:
     wav_file = tmp_path / "test.wav"
     _create_wav(wav_file, channels=1, sampwidth=2, framerate=16000)
 
-    stt = WhisperStt(model_path="dummy.bin")
-    text = stt.transcribe(str(wav_file))
+    stt_with_fallback = WhisperStt(model_path="dummy.bin", fallback_text="fallback voice note")
+    text = stt_with_fallback.transcribe(str(wav_file))
     assert isinstance(text, str)
-    assert len(text) > 0
+    assert text == "fallback voice note"
+
+    stt_default = WhisperStt(model_path="dummy.bin")
+    assert stt_default.transcribe(str(wav_file)) == ""
 
 
 def test_whisper_stt_transcode_stereo_and_mock_whisper(

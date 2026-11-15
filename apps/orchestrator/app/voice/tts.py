@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+import shutil
 import subprocess
 import wave
 from pathlib import Path
@@ -46,7 +47,18 @@ class PiperTts:
         model_path: str = "models/en_US-lessac-medium.onnx",
         cache_dir: str = "data/audio_cache",
     ) -> None:
-        self.model_path = model_path
+        p_model = Path(model_path)
+        if not p_model.exists():
+            for alt in [
+                Path("models/en_US-lessac-medium.onnx"),
+                Path("data/models/en_US-lessac-medium.onnx"),
+                Path.home() / "potaeto/data/models/en_US-lessac-medium.onnx",
+                Path.home() / "potaeto/apps/orchestrator/models/en_US-lessac-medium.onnx",
+            ]:
+                if alt.exists():
+                    p_model = alt
+                    break
+        self.model_path = p_model
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
 
@@ -75,9 +87,11 @@ class PiperTts:
         output_file.parent.mkdir(parents=True, exist_ok=True)
         speech_text = sanitize_speech_text(text)
 
+        custom_piper = Path.home() / "potaeto/bin/piper"
+        piper_bin = shutil.which("piper") or (str(custom_piper) if custom_piper.exists() else "piper")
         try:
             subprocess.run(
-                ["piper", "-m", str(self.model_path), "-f", str(output_file)],
+                [piper_bin, "-m", str(self.model_path), "-f", str(output_file)],
                 input=speech_text.encode(),
                 capture_output=True,
                 check=True,

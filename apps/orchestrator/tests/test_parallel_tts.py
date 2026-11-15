@@ -1,0 +1,210 @@
+"""Unit and integration tests for Parallel Divide-and-Conquer TTS Manager."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+from app.voice.kokoro_tts import KokoroTts
+from app.voice.parallel_tts import (
+    ClausePrioritySentenceSplitter,
+    ParallelStreamingTtsManager,
+)
+
+
+def test_clause_0_first_sentence_priority() -> None:
+    """Clause 0 splits aggressively after 5-8 words on comma/dash for sub-300ms TTFA."""
+    splitter = ClausePrioritySentenceSplitter(clause_0_min_words=5)
+
+    # 1. First clause has >= 5 words followed by a comma
+    chunks1 = splitter.push("Sure, I can help you with that right now, ")
+
+    # Clause 0: "Sure, I can help you with that right now," (9 words -> emitted early!)
+    assert len(chunks1) == 1
+    assert chunks1[0] == "Sure, I can help you with that right now,"
+    assert splitter.clause_0_emitted is True
+
+    # 2. Second chunk arrives with the remainder
+    chunks2 = splitter.push("and then we will examine the details.")
+    assert len(chunks2) == 1
+    assert chunks2[0] == "and then we will examine the details."
+    assert splitter.flush() == []
+
+
+def test_clause_0_does_not_split_too_early() -> None:
+    """Clause 0 does not split if word count before punctuation is < min_words (e.g. < 5)."""
+    splitter = ClausePrioritySentenceSplitter(clause_0_min_words=5)
+
+    # Only 2 words before comma: "Oh yes,"
+    out1 = splitter.push("Oh yes, ")
+    assert out1 == []  # Not enough words yet for Clause 0
+
+    # More words added: "we can definitely do that now. Next sentence."
+    out2 = splitter.push("we can definitely do that now. Next sentence.")
+    assert len(out2) >= 1
+    # Full sentence up to '.'
+    assert "Oh yes, we can definitely do that now." in out2[0]
+
+
+def test_clause_subsequent_sentences_use_standard_boundaries() -> None:
+    """After Clause 0 is emitted, subsequent sentences wait for standard boundaries (.?!)."""
+    splitter = ClausePrioritySentenceSplitter(clause_0_min_words=5)
+
+    full_text = (
+        "Yes, I understand what you want to achieve, "  # Clause 0 (8 words)
+        "and here is how we can do it, step by step. "   # Sentence 1: has comma, but waits for '.'!
+        "Finally, this is the conclusion."              # Sentence 2
+    )
+
+    sentences = splitter.push(full_text) + splitter.flush()
+    assert len(sentences) == 3
+    assert sentences[0] == "Yes, I understand what you want to achieve,"
+    assert sentences[1] == "and here is how we can do it, step by step."
+    assert sentences[2] == "Finally, this is the conclusion."
+
+
+def test_clause_splitter_abbreviations_and_decimals() -> None:
+    splitter = ClausePrioritySentenceSplitter(clause_0_min_words=5)
+    text = "Dr. Smith noted that 3.14 is approximate, but good enough for science."
+    sentences = splitter.push(text) + splitter.flush()
+
+    assert len(sentences) >= 1
+    assert "Dr. Smith" in sentences[0]
+    assert "3.14" in sentences[0]
+
+
+@pytest.mark.asyncio
+async def test_parallel_concurrent_synthesis_and_ordered_delivery(tmp_path: Path) -> None:
+    """Test that synthesis occurs concurrently across worker threads and yields in strict order."""
+    engine = MagicMock()
+    call_order: list[str] = []
+    finish_times: dict[str, float] = {}
+    start_time = time.monotonic()
+
+    def mock_synthesize(text: str, voice: str | None = None, **kwargs) -> bytes:
+        call_order.append(text)
+        # S0 takes 60ms, S1 takes 20ms, S2 takes 20ms
+        # In parallel, S1 finishes before S0, but yield order must STILL be S0 -> S1 -> S2!
+        if "first" in text.lower():
+            time.sleep(0.06)
+        else:
+            time.sleep(0.02)
+        finish_times[text] = time.monotonic() - start_time
+        return f"pcm_for_{text}".encode()
+
+    engine.synthesize_pcm = mock_synthesize
+    engine.sample_rate = 24000
+
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    text = "This is the first clause of speech, which takes time. Second sentence here. Third sentence follows."
+    received_sentences: list[str] = []
+
+    async for s_text, chunk in manager.stream_text_chunks(text, chunk_size=1024):
+        if not received_sentences or received_sentences[-1] != s_text:
+            received_sentences.append(s_text)
+
+    # 1. Concurrency check: Total execution time should be much less than serial sum (0.06 + 0.02 + 0.02 = 0.10s)
+    total_elapsed = time.monotonic() - start_time
+    assert total_elapsed < 0.12  # Parallel execution completed within parallel window
+
+    # 2. Strict order check: Output MUST be in sequential order: S0, S1, S2, S3
+    assert len(received_sentences) == 4
+    assert "first clause" in received_sentences[0].lower()
+    assert "which takes time" in received_sentences[1].lower()
+    assert "second sentence" in received_sentences[2].lower()
+    assert "third sentence" in received_sentences[3].lower()
+
+    manager.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_parallel_streaming_interruption_barge_in(tmp_path: Path) -> None:
+    """Test that setting interrupted_event immediately halts chunk delivery."""
+    engine = KokoroTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    interrupted_event = asyncio.Event()
+    text = "First long sentence that goes on. Second sentence here. Third sentence follows."
+
+    yielded_chunks = 0
+    async for s_text, chunk in manager.stream_text_chunks(text, interrupted_event=interrupted_event):
+        yielded_chunks += 1
+        # Interrupt immediately after first chunk
+        interrupted_event.set()
+
+    # Should have stopped immediately without yielding all chunks
+    assert yielded_chunks == 1
+    manager.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_parallel_stream_tokens(tmp_path: Path) -> None:
+    """Test token streaming generator with simulated LLM stream."""
+    engine = KokoroTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    async def token_generator():
+        tokens = [
+            "Sure, ", "I ", "can ", "help ", "you ", "with ", "that, ",
+            "and ", "we ", "can ", "proceed ", "right ", "away.",
+        ]
+        for t in tokens:
+            yield t
+            await asyncio.sleep(0.005)
+
+    sentences_received: list[str] = []
+    chunks_count = 0
+    async for s_text, chunk in manager.stream_tokens(token_generator()):
+        chunks_count += 1
+        if not sentences_received or sentences_received[-1] != s_text:
+            sentences_received.append(s_text)
+
+    assert chunks_count > 0
+    assert len(sentences_received) >= 2
+    assert "Sure, I can help you with that," in sentences_received[0]
+    manager.shutdown(wait=True)
+
+
+def test_synthesize_parallel_multi_sentence(tmp_path: Path) -> None:
+    """Test synthesize_parallel divides sentences, synthesizes in parallel, and writes combined WAV."""
+    engine = KokoroTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    text = (
+        "Welcome to Potaeto system. Here is the second sentence about speech parallelization. "
+        "And here is the final concluding sentence."
+    )
+    wav_path = manager.synthesize_parallel(text)
+    assert Path(wav_path).exists()
+    assert Path(wav_path).stat().st_size > 0
+
+    # Repeat call should hit cache immediately
+    cached_wav = manager.synthesize_parallel(text)
+    assert cached_wav == wav_path
+
+    manager.shutdown(wait=True)
+
+
+def test_api_synthesize_with_parallel_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """POST /v1/voice/synthesize with parallel=True synthesizes multi-sentence audio successfully."""
+    from fastapi.testclient import TestClient
+    from app.voice.server import app as voice_app
+    import app.api.voice as voice_module
+
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    voice_module._parallel_managers.clear()
+
+    client = TestClient(voice_app)
+    text = "First clause for testing. Second sentence follows. Third sentence completes the test."
+
+    response = client.post(
+        "/v1/voice/synthesize",
+        json={"text": text, "voice": "kokoro:af_bella", "parallel": True},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "audio/wav"
+    assert response.content[:4] == b"RIFF"

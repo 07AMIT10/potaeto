@@ -1,4 +1,4 @@
-"""Voice subsystem API endpoints for Piper TTS, Whisper STT, and Streaming Voice."""
+"""Voice subsystem API endpoints for Kokoro-82M, SuperTonic 3, Piper TTS, Whisper STT, and Streaming/Duplex Voice."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import logging
 import os
 import tempfile
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
@@ -21,9 +21,17 @@ from fastapi import (
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.voice.duplex import DuplexSession
+from app.voice.kokoro_tts import DEFAULT_VOICE, KokoroTts
+from app.voice.parallel_tts import (
+    ClausePrioritySentenceSplitter,
+    ParallelStreamingTtsManager,
+    synthesize_parallel,
+)
 from app.voice.streaming_stt import StreamingSttManager
-from app.voice.streaming_tts import SentenceSplitter, StreamingTtsManager
+from app.voice.streaming_tts import StreamingTtsManager
 from app.voice.stt import WhisperStt
+from app.voice.supertonic_tts import SuperTonicTts
 from app.voice.tts import PiperTts
 
 logger = logging.getLogger(__name__)
@@ -35,13 +43,21 @@ class SynthesizeRequest(BaseModel):
     """Payload for text-to-speech synthesis."""
 
     text: str = Field(min_length=1, description="Text to synthesize to speech")
-    voice: str | None = Field(default=None, description="Voice model identifier")
+    voice: str | None = Field(default=None, description="Voice identifier or blend formula")
+    engine: str | None = Field(default=None, description="Voice engine: 'kokoro', 'supertonic', or 'piper'")
+    steps: int | None = Field(default=None, description="Steps for SuperTonic (2 for fast, 5 for quality)")
+    speed: float | None = Field(default=1.0, description="Speech rate multiplier")
+    parallel: bool = Field(default=True, description="Enable parallel multi-sentence synthesis")
 
 
 _tts: PiperTts | None = None
+_kokoro_tts: KokoroTts | None = None
+_supertonic_tts: SuperTonicTts | None = None
+_parallel_managers: dict[str, ParallelStreamingTtsManager] = {}
 _stt: WhisperStt | None = None
 _stt_manager: StreamingSttManager | None = None
-_tts_manager: StreamingTtsManager | None = None
+_tts_manager: StreamingTtsManager | ParallelStreamingTtsManager | None = None
+_duplex_session_factory: Any = None
 
 
 def get_tts() -> PiperTts:
@@ -52,6 +68,41 @@ def get_tts() -> PiperTts:
         cache_dir = os.getenv("POTAETO_AUDIO_CACHE_DIR", "data/audio_cache")
         _tts = PiperTts(model_path=model_path, cache_dir=cache_dir)
     return _tts
+
+
+def get_kokoro_tts() -> KokoroTts:
+    """Get or instantiate the Kokoro-82M TTS runner."""
+    global _kokoro_tts
+    if _kokoro_tts is None:
+        model_path = os.getenv("POTAETO_KOKORO_MODEL", "models/kokoro-v1.0.onnx")
+        voices_path = os.getenv("POTAETO_KOKORO_VOICES", "models/voices-v1.0.bin")
+        cache_dir = os.getenv("POTAETO_AUDIO_CACHE_DIR", "data/audio_cache")
+        _kokoro_tts = KokoroTts(model_path=model_path, voices_path=voices_path, cache_dir=cache_dir)
+    return _kokoro_tts
+
+
+def get_supertonic_tts() -> SuperTonicTts:
+    """Get or instantiate the SuperTonic 3 TTS runner."""
+    global _supertonic_tts
+    if _supertonic_tts is None:
+        model_path = os.getenv("POTAETO_SUPERTONIC_MODEL", "models/supertonic-v3.onnx")
+        cache_dir = os.getenv("POTAETO_AUDIO_CACHE_DIR", "data/audio_cache")
+        _supertonic_tts = SuperTonicTts(model_path=model_path, cache_dir=cache_dir)
+    return _supertonic_tts
+
+
+def get_parallel_tts_manager(engine: str = "kokoro") -> ParallelStreamingTtsManager:
+    """Get or instantiate a ParallelStreamingTtsManager for the given engine."""
+    engine_key = engine.lower()
+    if engine_key not in _parallel_managers:
+        if engine_key == "supertonic":
+            selected_engine: Any = get_supertonic_tts()
+        elif engine_key == "piper":
+            selected_engine = get_tts()
+        else:
+            selected_engine = get_kokoro_tts()
+        _parallel_managers[engine_key] = ParallelStreamingTtsManager(engine=selected_engine)
+    return _parallel_managers[engine_key]
 
 
 def get_stt() -> WhisperStt:
@@ -71,24 +122,76 @@ def get_streaming_stt_manager() -> StreamingSttManager:
     return _stt_manager
 
 
-def get_streaming_tts_manager() -> StreamingTtsManager:
-    """Get or instantiate the Streaming TTS manager."""
+def get_streaming_tts_manager() -> StreamingTtsManager | ParallelStreamingTtsManager:
+    """Get or instantiate the Streaming TTS manager (defaults to Parallel Kokoro-82M)."""
     global _tts_manager
     if _tts_manager is None:
-        _tts_manager = StreamingTtsManager(tts=get_tts())
+        _tts_manager = ParallelStreamingTtsManager(engine=get_kokoro_tts())
     return _tts_manager
+
+
+def resolve_engine(request: SynthesizeRequest, fallback_manager: Any = None) -> tuple[str, str, str]:
+    """Resolve (engine_name, voice, sample_rate_str) based on request and environment."""
+    voice = request.voice
+    engine = request.engine
+
+    if engine and engine.lower() in ("kokoro", "supertonic", "piper"):
+        engine_name = engine.lower()
+    elif voice and (voice.startswith("en_US-") or "lessac" in voice) or fallback_manager is not None and isinstance(fallback_manager, StreamingTtsManager):
+        engine_name = "piper"
+    elif os.getenv("POTAETO_DEFAULT_TTS_ENGINE"):
+        engine_name = os.getenv("POTAETO_DEFAULT_TTS_ENGINE", "kokoro").lower()
+    else:
+        engine_name = "kokoro"
+
+    if engine_name == "piper":
+        resolved_voice = voice or "en_US-lessac-medium"
+        sample_rate = "16000"
+    elif engine_name == "supertonic":
+        resolved_voice = voice or "default"
+        sample_rate = "24000"
+    else:
+        engine_name = "kokoro"
+        resolved_voice = voice or DEFAULT_VOICE
+        sample_rate = "24000"
+
+    return engine_name, resolved_voice, sample_rate
 
 
 @router.post("/synthesize")
 def synthesize(request: SynthesizeRequest) -> FileResponse:
-    """Synthesize text to speech using Piper TTS with SHA-256 hash caching."""
-    tts = get_tts()
-    voice = request.voice or "en_US-lessac-medium"
-    wav_path = tts.synthesize(request.text, voice=voice)
+    """Synthesize text to speech using Kokoro, SuperTonic, or Piper TTS with SHA-256 hash caching and parallel sentence synthesis."""
+    engine_name, voice, sample_rate = resolve_engine(request, fallback_manager=_tts_manager)
+    speed = request.speed or 1.0
+    use_parallel = request.parallel is not False
+
+    if use_parallel:
+        parallel_mgr = get_parallel_tts_manager(engine=engine_name)
+        if engine_name == "supertonic":
+            steps = request.steps if request.steps is not None else 2
+            wav_path = parallel_mgr.synthesize_parallel(request.text, voice=voice, speed=speed, steps=steps)
+        else:
+            wav_path = parallel_mgr.synthesize_parallel(request.text, voice=voice, speed=speed)
+    elif engine_name == "piper":
+        engine_p = get_tts()
+        wav_path = engine_p.synthesize(request.text, voice=voice)
+    elif engine_name == "supertonic":
+        engine_st = get_supertonic_tts()
+        steps = request.steps if request.steps is not None else 2
+        wav_path = engine_st.synthesize(request.text, style=voice, steps=steps, speed=speed)
+    else:
+        engine_k = get_kokoro_tts()
+        wav_path = engine_k.synthesize(request.text, voice=voice, speed=speed)
+
     return FileResponse(
         wav_path,
         media_type="audio/wav",
         filename=Path(wav_path).name,
+        headers={
+            "X-Audio-Rate": sample_rate,
+            "X-Audio-Channels": "1",
+            "X-Audio-Format": "s16le",
+        },
     )
 
 
@@ -122,11 +225,7 @@ async def transcribe(
 
 @router.websocket("/stream/stt")
 async def websocket_stt_stream(websocket: WebSocket) -> None:
-    """Streaming STT WebSocket endpoint accepting 16kHz 16-bit PCM audio chunks.
-
-    Emits {"type": "partial", "text": "..."} as words are recognized,
-    and {"type": "final", "text": "..."} on end-of-utterance or client signal.
-    """
+    """Streaming STT WebSocket endpoint accepting 16kHz 16-bit PCM audio chunks."""
     await websocket.accept()
     stt_manager = get_streaming_stt_manager()
     session = stt_manager.create_session()
@@ -164,23 +263,19 @@ async def websocket_stt_stream(websocket: WebSocket) -> None:
 
 @router.websocket("/stream/tts")
 async def websocket_tts_stream(websocket: WebSocket) -> None:
-    """Sentence-Streaming Piper TTS WebSocket endpoint.
-
-    Accepts text stream or full prompt, splits incrementally on sentence boundaries,
-    and synthesizes each sentence directly to raw PCM audio chunks without waiting
-    for the full response. Supports client cancellation {"type": "barge_in"}.
-    """
+    """Streaming TTS WebSocket endpoint with Clause 0 Priority and barge-in support."""
     await websocket.accept()
-    tts_manager = get_streaming_tts_manager()
-    splitter = SentenceSplitter()
+    splitter = ClausePrioritySentenceSplitter()
     interrupted_event = asyncio.Event()
     sentence_idx = 0
     active_worker_task: asyncio.Task[None] | None = None
-    voice = "en_US-lessac-medium"
+    engine_name = "kokoro"
+    voice = DEFAULT_VOICE
 
     async def synthesize_and_stream(sentences: list[str]) -> None:
         nonlocal sentence_idx
         try:
+            manager = get_streaming_tts_manager()
             for s in sentences:
                 if interrupted_event.is_set():
                     break
@@ -189,7 +284,7 @@ async def websocket_tts_stream(websocket: WebSocket) -> None:
                     "sentence_index": sentence_idx,
                     "text": s,
                 })
-                pcm_bytes = await asyncio.to_thread(tts_manager.synthesize_sentence_pcm, s, voice)
+                pcm_bytes = await asyncio.to_thread(manager.synthesize_sentence_pcm, s, voice)
                 if interrupted_event.is_set():
                     break
 
@@ -224,6 +319,9 @@ async def websocket_tts_stream(websocket: WebSocket) -> None:
                     payload = {"type": "prompt", "text": message["text"]}
 
                 msg_type = payload.get("type", "prompt")
+                if payload.get("engine"):
+                    engine_name = payload["engine"]
+                    voice = DEFAULT_VOICE if engine_name == "kokoro" else (payload.get("voice") or "en_US-lessac-medium")
                 if payload.get("voice"):
                     voice = payload["voice"]
 
@@ -283,20 +381,55 @@ async def websocket_tts_stream(websocket: WebSocket) -> None:
 
 @router.post("/stream/tts")
 async def stream_tts_post(request: SynthesizeRequest) -> StreamingResponse:
-    """Sentence-streaming HTTP endpoint yielding raw 16kHz 16-bit mono PCM audio chunks."""
-    tts_manager = get_streaming_tts_manager()
-    voice = request.voice or "en_US-lessac-medium"
+    """Sentence-streaming HTTP endpoint yielding raw PCM audio chunks."""
+    engine_name, voice, sample_rate = resolve_engine(request, fallback_manager=_tts_manager)
+
+    if _tts_manager is not None and engine_name == "piper":
+        manager: Any = _tts_manager
+    elif engine_name == "kokoro":
+        manager = get_parallel_tts_manager(engine="kokoro")
+    elif engine_name == "supertonic":
+        manager = get_parallel_tts_manager(engine="supertonic")
+    else:
+        manager = get_streaming_tts_manager()
 
     async def pcm_generator():
-        async for _sentence, chunk in tts_manager.stream_text_chunks(request.text, voice=voice):
+        async for _sentence, chunk in manager.stream_text_chunks(request.text, voice=voice):
             yield chunk
 
     return StreamingResponse(
         pcm_generator(),
         media_type="audio/pcm",
         headers={
-            "X-Audio-Rate": "16000",
+            "X-Audio-Rate": str(sample_rate),
             "X-Audio-Channels": "1",
             "X-Audio-Format": "s16le",
         },
     )
+
+
+@router.websocket("/duplex")
+async def websocket_duplex_stream(websocket: WebSocket) -> None:
+    """Full-Duplex Conversational Voice WebSocket endpoint.
+
+    Bidirectional audio/control connection supporting:
+    - 16kHz 16-bit mono PCM input streaming
+    - Real-time STT (Sherpa Zipformer / Whisper fallback)
+    - Sub-30ms Barge-In interruption handling
+    - Backchannel classification ("uh-huh", "yeah" -> nod, don't halt)
+    - Truncated conversation context ledger
+    - Downstream parallel sentence-streamed 24kHz Kokoro/SuperTonic TTS PCM chunks
+    """
+    await websocket.accept()
+    stt_manager = get_streaming_stt_manager()
+    tts_manager = get_streaming_tts_manager()
+
+    if _duplex_session_factory is not None:
+        session = _duplex_session_factory(stt_manager=stt_manager, tts_manager=tts_manager)
+    else:
+        session = DuplexSession(
+            stt_manager=stt_manager,
+            tts_manager=tts_manager,
+        )
+
+    await session.run(websocket)

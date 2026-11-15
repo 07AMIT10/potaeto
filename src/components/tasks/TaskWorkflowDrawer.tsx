@@ -259,8 +259,8 @@ export function TaskWorkflowDrawer({
           ref={sheetRef}
           aria-label="Executive Center Sheet"
         >
-          {/* Header */}
-          <div className="p-4 sm:p-5 border-b border-[var(--card-border)] bg-[var(--card)]/90 backdrop-blur sticky top-0 z-10 flex items-center justify-between gap-3">
+          {/* Header with Safe Area Padding */}
+          <div className="pt-[max(2.5rem,env(safe-area-inset-top,2.5rem))] pb-3.5 px-4 sm:px-6 border-b border-[var(--card-border)] bg-[var(--card)]/95 backdrop-blur-md sticky top-0 z-10 flex items-center justify-between gap-3">
             <div className="space-y-0.5">
               <div className="flex items-center gap-2">
                 <span className="text-xl">🥔</span>
@@ -324,8 +324,8 @@ export function TaskWorkflowDrawer({
             </button>
           </div>
 
-          {/* Drawer Body */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-6">
+          {/* Drawer Body with Safe Area Bottom Padding */}
+          <div className="flex-1 overflow-y-auto p-4 sm:p-5 pb-[max(2.5rem,env(safe-area-inset-bottom,2rem))] space-y-6">
             {activeTab === 'vitals' ? (
               <div className="space-y-6 animate-fade-in" data-testid="vitals-tab-content">
                 {/* Vitals Summary Card */}

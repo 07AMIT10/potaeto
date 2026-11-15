@@ -3,8 +3,13 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { coreBaseUrl } from '@/components/providers/CoreProvider';
+import {
+  CoreProvider,
+  coreBaseUrl,
+  DEFAULT_REMOTE_CORE_URL,
+} from '@/components/providers/CoreProvider';
 import { StorageStatus } from '@/components/storage/StorageStatus';
+import { ServerConnectionModal } from '@/components/chat/ServerConnectionModal';
 
 /**
  * Device pairing: exchange the server-printed single-use code for an HttpOnly
@@ -17,6 +22,7 @@ export default function PairPage() {
   const [deviceName, setDeviceName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [isServerSettingsOpen, setIsServerSettingsOpen] = useState(false);
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -50,11 +56,13 @@ export default function PairPage() {
       }
       router.push('/chat');
     } catch {
-      setError('Could not reach the Potaeto core. Check the connection and try again.');
+      setError('Could not reach the Potaeto core. Check the server connection and try again.');
     } finally {
       setLoading(false);
     }
   };
+
+  const activeUrl = coreBaseUrl() || DEFAULT_REMOTE_CORE_URL;
 
   return (
     <main className="min-h-screen flex flex-col items-center justify-center px-4 sm:px-6 py-8 pt-safe pb-safe">
@@ -107,9 +115,16 @@ export default function PairPage() {
           {error && (
             <div
               role="alert"
-              className="card border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-3 text-sm text-red-700 dark:text-red-300"
+              className="card border-red-200 dark:border-red-800 bg-red-50 dark:bg-red-900/20 p-3 text-sm text-red-700 dark:text-red-300 space-y-2"
             >
-              {error}
+              <div>{error}</div>
+              <button
+                type="button"
+                onClick={() => setIsServerSettingsOpen(true)}
+                className="text-xs font-semibold underline underline-offset-2 hover:opacity-80 block"
+              >
+                🌐 Configure Server Connection
+              </button>
             </div>
           )}
 
@@ -121,6 +136,25 @@ export default function PairPage() {
             {loading ? 'Pairing…' : 'Pair device'}
           </button>
         </form>
+
+        <section aria-labelledby="server-connection-heading" className="card p-4 space-y-2">
+          <div className="flex items-center justify-between">
+            <h2 id="server-connection-heading" className="text-xs font-semibold flex items-center gap-1.5">
+              <span>🌐</span> Server Connection
+            </h2>
+            <button
+              type="button"
+              onClick={() => setIsServerSettingsOpen(true)}
+              className="btn-ghost text-xs text-potato-600 font-semibold px-2 py-0.5 rounded-lg border border-[var(--card-border)] hover:bg-potato-500/10"
+              data-testid="pair-server-settings-btn"
+            >
+              Configure
+            </button>
+          </div>
+          <p className="text-[11px] text-[var(--muted)] truncate font-mono bg-black/5 dark:bg-white/5 px-2 py-1 rounded-md">
+            {activeUrl}
+          </p>
+        </section>
 
         <section aria-labelledby="storage-sync-heading" className="card p-6 space-y-4">
           <h2 id="storage-sync-heading" className="text-base font-semibold">
@@ -134,6 +168,11 @@ export default function PairPage() {
             Back home
           </Link>
         </p>
+
+        <ServerConnectionModal
+          isOpen={isServerSettingsOpen}
+          onClose={() => setIsServerSettingsOpen(false)}
+        />
       </div>
     </main>
   );

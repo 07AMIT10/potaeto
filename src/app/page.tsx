@@ -1,6 +1,26 @@
+'use client';
+
+import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import { useRouter } from 'next/navigation';
 
 export default function HomePage() {
+  const router = useRouter();
+  const [isPaired, setIsPaired] = useState<boolean>(false);
+
+  useEffect(() => {
+    try {
+      const token = localStorage.getItem('potaeto_device_token');
+      if (token) {
+        setIsPaired(true);
+        // Auto-navigate to chat for paired mobile companion experience
+        router.replace('/chat');
+      }
+    } catch {
+      // Ignore localStorage restrictions
+    }
+  }, [router]);
+
   return (
     <main className="min-h-screen flex flex-col">
       <nav className="flex items-center justify-between px-6 py-4 max-w-5xl mx-auto w-full">
@@ -9,9 +29,19 @@ export default function HomePage() {
           <Link href="/hardware" className="btn-ghost text-potato-600">
             Hardware
           </Link>
-          <Link href="/pair" className="btn-ghost text-potato-600">
-            Pair device
-          </Link>
+          {isPaired ? (
+            <Link
+              href="/chat"
+              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 border border-emerald-500/20"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
+              Paired
+            </Link>
+          ) : (
+            <Link href="/pair" className="btn-ghost text-potato-600">
+              Pair device
+            </Link>
+          )}
         </div>
       </nav>
 
@@ -19,7 +49,7 @@ export default function HomePage() {
         <div className="text-center space-y-8 max-w-2xl animate-fade-in">
           <div className="inline-flex items-center gap-2 rounded-full bg-potato-100 dark:bg-potato-900/30 px-4 py-1.5 text-sm font-medium text-potato-700 dark:text-potato-300">
             <span className="w-2 h-2 rounded-full bg-potato-500 animate-pulse" />
-            MVP Preview
+            {isPaired ? 'Living Figurine Active' : 'MVP Preview'}
           </div>
 
           <h1 className="text-5xl sm:text-6xl font-bold tracking-tight text-balance leading-[1.1]">
@@ -28,18 +58,26 @@ export default function HomePage() {
           </h1>
 
           <p className="text-lg text-[var(--muted)] max-w-lg mx-auto text-balance leading-relaxed">
-            Potaeto remembers what matters, runs on your own machine, and is
-            reachable from the browser or Telegram. Pair this device to start
-            chatting.
+            {isPaired
+              ? 'Potaeto is paired and running live on your device. Ready to converse and orchestrate.'
+              : 'Potaeto remembers what matters, runs on your own machine, and is reachable from the browser or Telegram. Pair this device to start chatting.'}
           </p>
 
           <div className="flex flex-col sm:flex-row gap-3 justify-center pt-2">
-            <Link href="/pair" className="btn-primary text-base px-8 py-3">
-              Pair this device
-            </Link>
-            <Link href="/chat" className="btn-secondary text-base px-8 py-3">
-              Open chat
-            </Link>
+            {isPaired ? (
+              <Link href="/chat" className="btn-primary text-base px-8 py-3">
+                Talk to Potaeto 🥔
+              </Link>
+            ) : (
+              <>
+                <Link href="/pair" className="btn-primary text-base px-8 py-3">
+                  Pair this device
+                </Link>
+                <Link href="/chat" className="btn-secondary text-base px-8 py-3">
+                  Open chat
+                </Link>
+              </>
+            )}
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-8 max-w-xl mx-auto">

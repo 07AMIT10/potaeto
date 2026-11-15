@@ -3,6 +3,8 @@
  * downsampling to 16kHz 16-bit mono PCM, and streaming over WebSocket to `/v1/voice/stream/stt`.
  */
 
+import { DEFAULT_REMOTE_CORE_URL, resolveCoreBaseUrl } from '@/lib/core/config';
+
 export interface StreamingSttOptions {
   wsUrl?: string;
   authToken?: string;
@@ -79,18 +81,14 @@ export class StreamingSttClient {
 
   private resolveWsUrl(customUrl?: string): string {
     if (customUrl) return customUrl;
-    if (typeof window !== 'undefined') {
-      const isTauri =
-        window.location.origin.includes('tauri.localhost') ||
-        window.location.origin.includes('tauri://');
-      const coreUrl = isTauri
-        ? 'http://127.0.0.1:8010'
-        : localStorage.getItem('potaeto_core_url')?.replace(/\/+$/, '') || window.location.origin;
-      const wsProto = coreUrl.startsWith('https') ? 'wss' : 'ws';
-      const host = coreUrl.replace(/^https?:\/\//, '');
-      return `${wsProto}://${host}/v1/voice/stream/stt`;
+    let coreUrl = resolveCoreBaseUrl();
+    if (!coreUrl && typeof window !== 'undefined') {
+      coreUrl = window.location.origin;
     }
-    return 'ws://127.0.0.1:8010/v1/voice/stream/stt';
+    coreUrl = coreUrl || DEFAULT_REMOTE_CORE_URL;
+    const wsProto = coreUrl.startsWith('https') ? 'wss' : 'ws';
+    const host = coreUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '');
+    return `${wsProto}://${host}/v1/voice/stream/stt`;
   }
 
   async start(options: StreamingSttOptions = {}): Promise<void> {

@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
 import { ChatUI } from '@/app/(app)/chat/[entityId]/ChatUI';
+import { ServerConnectionModal } from '@/components/chat/ServerConnectionModal';
 
 type StorageStatus = 'checking' | 'granted' | 'denied' | 'unsupported';
 
@@ -52,6 +53,7 @@ function StorageStatusBadge({ status }: { status: StorageStatus }) {
 function ChatPageContent() {
   const { agent, conversationId, online, booted } = useCore();
   const storageStatus = usePersistentStorage();
+  const [isServerSettingsOpen, setIsServerSettingsOpen] = useState(false);
 
   if (!booted) {
     return (
@@ -83,6 +85,14 @@ function ChatPageContent() {
           <Link href="/pair" className="btn-primary px-6 py-3">
             Pair this device
           </Link>
+          <button
+            type="button"
+            onClick={() => setIsServerSettingsOpen(true)}
+            className="btn-ghost text-xs text-[var(--muted)] hover:text-potato-600 flex items-center gap-1.5 py-1.5 px-3 rounded-lg border border-[var(--card-border)]"
+            data-testid="configure-server-btn"
+          >
+            🌐 Configure Server Connection
+          </button>
           <Link href="/" className="btn-secondary px-6 py-3">
             Back home
           </Link>
@@ -90,20 +100,21 @@ function ChatPageContent() {
         <div className="mt-6">
           <StorageStatusBadge status={storageStatus} />
         </div>
+        <ServerConnectionModal
+          isOpen={isServerSettingsOpen}
+          onClose={() => setIsServerSettingsOpen(false)}
+        />
       </main>
     );
   }
 
   return (
-    <main className="min-h-screen flex flex-col max-w-3xl mx-auto w-full px-2 sm:px-4 py-2 sm:py-4 pt-safe pb-safe">
+    <main className="h-[100dvh] max-h-[100dvh] flex flex-col w-full overflow-hidden">
       {!online && (
-        <div className="mb-3 rounded-lg bg-amber-100 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 px-4 py-2 text-sm text-center">
+        <div className="rounded-lg bg-amber-100 dark:bg-amber-900/30 text-amber-800 dark:text-amber-200 px-4 py-1.5 text-xs text-center shrink-0">
           You&apos;re offline — messages will sync when you reconnect.
         </div>
       )}
-      <div className="mb-2">
-        <StorageStatusBadge status={storageStatus} />
-      </div>
       <ChatUI entityId={agent.id} entityName={agent.name} avatarTemplate="potato" />
     </main>
   );

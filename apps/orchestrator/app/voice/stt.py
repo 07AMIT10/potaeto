@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -125,9 +126,19 @@ class WhisperStt:
     def __init__(
         self,
         model_path: str = "models/ggml-base.en.bin",
-        fallback_text: str = "transcribed voice note",
+        fallback_text: str = "",
     ) -> None:
-        self.model_path = model_path
+        p = Path(model_path)
+        if not p.exists():
+            for alt in [
+                Path("data/models/ggml-base.en.bin"),
+                Path("../data/models/ggml-base.en.bin"),
+                Path.home() / "potaeto/data/models/ggml-base.en.bin",
+            ]:
+                if alt.exists():
+                    p = alt
+                    break
+        self.model_path = p
         self.fallback_text = fallback_text
 
     def transcribe(self, audio_file_path: str) -> str:
@@ -145,7 +156,8 @@ class WhisperStt:
 
         txt_file_1 = Path(f"{wav_path}.txt")
         txt_file_2 = Path(wav_path).with_suffix(".txt")
-        whisper_bin = shutil.which("whisper-cli") or "whisper-cli"
+        custom_whisper = Path.home() / "potaeto/bin/whisper-cli"
+        whisper_bin = shutil.which("whisper-cli") or (str(custom_whisper) if custom_whisper.exists() else "whisper-cli")
 
         result_text = ""
         try:
@@ -191,4 +203,8 @@ class WhisperStt:
                 except OSError:
                     pass
 
-        return result_text or self.fallback_text
+        raw_output = result_text or self.fallback_text
+        # Clean hallucination non-speech tokens e.g. [Music], [Silence], [BLANK_AUDIO], (applause), ♪
+        clean = re.sub(r"\[.*?\]|\(.*?\)|♪|🎵", "", raw_output).strip()
+        # If the transcript was only hallucination tokens or blank, return empty string
+        return clean

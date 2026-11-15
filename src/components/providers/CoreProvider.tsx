@@ -10,29 +10,27 @@ import {
   type ReactNode,
 } from 'react';
 import { CoreClient, CoreError } from '@/lib/core/client';
+import {
+  DEFAULT_REMOTE_CORE_URL,
+  isTauriEnvironment,
+  resolveCoreBaseUrl,
+} from '@/lib/core/config';
 import { LocalDb } from '@/lib/core/db';
 import { SyncEngine } from '@/lib/core/sync';
 import type { ConversationInfo, PrimaryAgent } from '@/lib/core/types';
 
+export { DEFAULT_REMOTE_CORE_URL, isTauriEnvironment, resolveCoreBaseUrl };
+
 /**
- * Resolve the core base URL baked into the client bundle.
+ * Resolve the core base URL baked into the client bundle or persisted in localStorage.
  *
  * Production builds leave `NEXT_PUBLIC_CORE_URL` empty so requests go to
- * relative `/v1/*` paths and Caddy proxies them same-origin. Development sets
- * the variable to the core's address in `.env.local`.
+ * relative `/v1/*` paths and Caddy proxies them same-origin. Tauri mobile
+ * companion defaults to untethered remote tunnel or custom URL configured by user.
  */
-export function coreBaseUrl(value = process.env.NEXT_PUBLIC_CORE_URL): string {
-  if (typeof window !== 'undefined') {
-    const custom = localStorage.getItem('potaeto_core_url');
-    if (custom) return custom.replace(/\/+$/, '');
-    if (window.location.origin.includes('tauri.localhost') || window.location.origin.includes('tauri://')) {
-      return 'http://127.0.0.1:8010';
-    }
-  }
-  return value ?? '';
+export function coreBaseUrl(value?: string): string {
+  return resolveCoreBaseUrl(value);
 }
-
-const CORE_URL = coreBaseUrl();
 
 export interface CoreContextValue {
   client: CoreClient;
@@ -48,17 +46,23 @@ export interface CoreContextValue {
   syncVersion: number;
   /** (Re)resolve the agent/conversation and reconcile with the core. */
   boot: () => Promise<void>;
+  /** The currently active core server URL. */
+  serverUrl: string;
+  /** Change server URL, persist to localStorage, and reconnect. */
+  setServerUrl: (url: string) => Promise<void>;
 }
 
 const CoreContext = createContext<CoreContextValue | null>(null);
 
 export function CoreProvider({ children }: { children: ReactNode }) {
+  const [serverUrl, setServerUrlState] = useState<string>(() => coreBaseUrl());
+
   const { client, db, sync } = useMemo(() => {
-    const client = new CoreClient({ baseUrl: CORE_URL });
+    const client = new CoreClient({ baseUrl: serverUrl });
     const db = new LocalDb('potaeto');
     const sync = new SyncEngine(db, client);
     return { client, db, sync };
-  }, []);
+  }, [serverUrl]);
 
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [agent, setAgent] = useState<PrimaryAgent | null>(null);
@@ -101,6 +105,24 @@ export function CoreProvider({ children }: { children: ReactNode }) {
     }
   }, [client, db, sync]);
 
+  const setServerUrl = useCallback(async (newUrl: string) => {
+    const trimmed = newUrl.trim().replace(/\/+$/, '');
+    if (typeof window !== 'undefined') {
+      try {
+        if (trimmed) {
+          localStorage.setItem('potaeto_core_url', trimmed);
+        } else {
+          localStorage.removeItem('potaeto_core_url');
+        }
+      } catch {
+        // Storage access restricted
+      }
+    }
+    const resolved = coreBaseUrl();
+    client.setBaseUrl?.(resolved);
+    setServerUrlState(resolved);
+  }, [client]);
+
   useEffect(() => {
     void boot();
     const onOnline = () => {
@@ -117,17 +139,69 @@ export function CoreProvider({ children }: { children: ReactNode }) {
   }, [boot]);
 
   const value = useMemo<CoreContextValue>(
-    () => ({ client, db, sync, conversationId, agent, online, booted, syncVersion, boot }),
-    [client, db, sync, conversationId, agent, online, booted, syncVersion, boot],
+    () => ({
+      client,
+      db,
+      sync,
+      conversationId,
+      agent,
+      online,
+      booted,
+      syncVersion,
+      boot,
+      serverUrl,
+      setServerUrl,
+    }),
+    [
+      client,
+      db,
+      sync,
+      conversationId,
+      agent,
+      online,
+      booted,
+      syncVersion,
+      boot,
+      serverUrl,
+      setServerUrl,
+    ],
   );
 
   return <CoreContext.Provider value={value}>{children}</CoreContext.Provider>;
 }
 
+export function useCoreContext(): CoreContextValue | null {
+  return useContext(CoreContext);
+}
+
+const DEFAULT_FALLBACK_CORE: CoreContextValue = {
+  client: new CoreClient({ baseUrl: coreBaseUrl() }),
+  db: new LocalDb('potaeto'),
+  sync: null as unknown as SyncEngine,
+  conversationId: null,
+  agent: null,
+  online: typeof navigator === 'undefined' || navigator.onLine,
+  booted: true,
+  syncVersion: 0,
+  boot: async () => {},
+  serverUrl: coreBaseUrl(),
+  setServerUrl: async (newUrl: string) => {
+    if (typeof window !== 'undefined') {
+      try {
+        const trimmed = newUrl.trim().replace(/\/+$/, '');
+        if (trimmed) {
+          localStorage.setItem('potaeto_core_url', trimmed);
+        } else {
+          localStorage.removeItem('potaeto_core_url');
+        }
+      } catch {
+        // Storage access restricted
+      }
+    }
+  },
+};
+
 export function useCore(): CoreContextValue {
   const ctx = useContext(CoreContext);
-  if (!ctx) {
-    throw new Error('useCore must be used within a CoreProvider');
-  }
-  return ctx;
+  return ctx ?? DEFAULT_FALLBACK_CORE;
 }

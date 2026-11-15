@@ -2,7 +2,12 @@
  * Resilient multi-tier speech synthesis for Web, Tauri Desktop, and Android WebView.
  *
  * Tier 1: Browser/WebView native Web Speech API (`window.speechSynthesis`).
- * Tier 2: Core server-side fallback (`/v1/voice/synthesize` returning 16kHz WAV audio stream).
+ * Tier 2: Core server-side fallback (`/v1/voice/synthesize` returning 24kHz/16kHz WAV audio stream).
+ *
+ * Includes:
+ * - Clause 0 First-Sentence Priority Splitter for sub-second Time-To-First-Audio (TTFA).
+ * - Streaming sentence prefetch & FIFO audio playback queue pipeline.
+ * - Sub-10ms barge-in and cancellation support.
  */
 
 export interface SpeechOptions {
@@ -14,9 +19,212 @@ export interface SpeechOptions {
   authToken?: string;
 }
 
+export interface SpeechStream {
+  push(chunk: string): void;
+  end(): Promise<boolean>;
+  stop(): void;
+}
+
+/**
+ * Clean markdown symbols, headers, bullet points, memory citations, and tags
+ * so speech synthesizers speak natural conversational dialogue.
+ */
+export function cleanSpeechText(raw: string): string {
+  if (!raw) return '';
+  return raw
+    // Strip reasoning tags e.g. <think>...</think>
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    // Strip markdown links [label](url) -> label
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    // Strip bracketed memory citations & system tags like [potaeto-oss-repository-live-2026-11-13] or [tag-1]
+    .replace(/\[[a-zA-Z0-9_\-\.]+\]/g, '')
+    // Remove code blocks
+    .replace(/```[\s\S]*?```/g, '')
+    .replace(/`([^`]+)`/g, '$1')
+    // Remove markdown formatting
+    .replace(/\*\*(.*?)\*\*/g, '$1')
+    .replace(/__(.*?)__/g, '$1')
+    .replace(/\*(.*?)\*/g, '$1')
+    .replace(/_(.*?)_/g, '$1')
+    .replace(/~~(.*?)~~/g, '$1')
+    // Remove headers
+    .replace(/^#{1,6}\s+/gm, '')
+    // Remove bullet points / numbered lists
+    .replace(/^[-*•+]\s+/gm, '')
+    .replace(/^\d+[\.\)]\s+/gm, '')
+    // Remove blockquotes
+    .replace(/^>\s+/gm, '')
+    // Remove remaining HTML tags
+    .replace(/<[^>]+>/g, '')
+    // Normalize spaces and line breaks to smooth dialogue
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Incremental sentence splitter with Clause 0 First-Sentence Priority.
+ * Splits early on clause boundaries for the very first phrase (TTFA < 1s),
+ * then switches to full sentence boundaries for natural prosody.
+ */
+export class ClientSentenceSplitter {
+  private buffer = '';
+  private clause0Emitted = false;
+  private clause0MinWords: number;
+  private insideThinkTag = false;
+
+  constructor(clause0MinWords = 5) {
+    this.clause0MinWords = clause0MinWords;
+  }
+
+  push(chunk: string): string[] {
+    if (!chunk) return [];
+
+    // Filter <think>...</think> tags incrementally
+    let cleanChunk = '';
+    for (let i = 0; i < chunk.length; i++) {
+      if (!this.insideThinkTag) {
+        if (chunk.slice(i, i + 7).toLowerCase() === '<think>') {
+          this.insideThinkTag = true;
+          i += 6;
+          continue;
+        }
+        cleanChunk += chunk[i];
+      } else {
+        if (chunk.slice(i, i + 8).toLowerCase() === '</think>') {
+          this.insideThinkTag = false;
+          i += 7;
+          continue;
+        }
+      }
+    }
+
+    if (!cleanChunk) return [];
+    this.buffer += cleanChunk;
+    const sentences: string[] = [];
+    let startIdx = 0;
+
+    while (startIdx < this.buffer.length) {
+      if (!this.clause0Emitted) {
+        const slice = this.buffer.slice(startIdx);
+        const match = slice.match(/(?:([.?!]+)(?:\s+|$)|([,;:\-—]+)(?:\s+|$)|([\r\n]+))/);
+        if (!match || match.index === undefined) break;
+
+        const term = match[1] || match[2] || match[3];
+        const matchStart = startIdx + match.index;
+        const matchEnd = matchStart + match[0].length;
+        const candidate = this.buffer.slice(0, matchStart + term.length).trim();
+        const rest = this.buffer.slice(matchEnd);
+
+        // Check abbreviations (Dr., Mr., etc.)
+        if (match[1] && match[1].includes('.')) {
+          if (/\b(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|e\.g|i\.e)\.$/i.test(candidate)) {
+            startIdx = matchEnd;
+            continue;
+          }
+          if (/\d+\.$/.test(candidate) && /^\d+/.test(rest)) {
+            startIdx = matchEnd;
+            continue;
+          }
+        }
+
+        // Clause boundary punctuation (comma, semicolon, dash, colon)
+        if (match[2]) {
+          const words = candidate.split(/\s+/).filter(Boolean);
+          if (words.length < this.clause0MinWords) {
+            startIdx = matchEnd;
+            continue;
+          }
+        }
+
+        const cleaned = cleanSpeechText(candidate);
+        if (cleaned) {
+          sentences.push(cleaned);
+          this.clause0Emitted = true;
+        }
+        this.buffer = rest;
+        startIdx = 0;
+      } else {
+        // Subsequent sentences: match (.?!) or newlines
+        const slice = this.buffer.slice(startIdx);
+        const match = slice.match(/(?:([.?!]+)(?:\s+|$)|([\r\n]+))/);
+        if (!match || match.index === undefined) {
+          // Fallback: if buffer is getting long (> 15 words) with a comma, split
+          const commaMatch = slice.match(/([,;:\-—]+)(?:\s+|$)/);
+          if (commaMatch && commaMatch.index !== undefined) {
+            const matchStart = startIdx + commaMatch.index;
+            const matchEnd = matchStart + commaMatch[0].length;
+            const candidate = this.buffer.slice(0, matchStart + commaMatch[1].length).trim();
+            const words = candidate.split(/\s+/).filter(Boolean);
+            if (words.length >= 15) {
+              const cleaned = cleanSpeechText(candidate);
+              if (cleaned) {
+                sentences.push(cleaned);
+              }
+              this.buffer = this.buffer.slice(matchEnd);
+              startIdx = 0;
+              continue;
+            }
+          }
+          break;
+        }
+
+        const term = match[1] || match[2];
+        const matchStart = startIdx + match.index;
+        const matchEnd = matchStart + match[0].length;
+        const candidate = this.buffer.slice(0, matchStart + term.length).trim();
+        const rest = this.buffer.slice(matchEnd);
+
+        if (match[1] && match[1].includes('.')) {
+          if (/\b(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|e\.g|i\.e)\.$/i.test(candidate)) {
+            startIdx = matchEnd;
+            continue;
+          }
+          if (/\d+\.$/.test(candidate) && /^\d+/.test(rest)) {
+            startIdx = matchEnd;
+            continue;
+          }
+        }
+
+        const cleaned = cleanSpeechText(candidate);
+        if (cleaned) {
+          sentences.push(cleaned);
+        }
+        this.buffer = rest;
+        startIdx = 0;
+      }
+    }
+
+    return sentences;
+  }
+
+  flush(): string[] {
+    const rem = cleanSpeechText(this.buffer);
+    this.buffer = '';
+    this.clause0Emitted = false;
+    this.insideThinkTag = false;
+    if (rem) {
+      return [rem];
+    }
+    return [];
+  }
+
+  reset(): void {
+    this.buffer = '';
+    this.clause0Emitted = false;
+    this.insideThinkTag = false;
+  }
+}
+
+interface AudioQueueItem {
+  text: string;
+  fetchPromise: Promise<{ audio: HTMLAudioElement; objectUrl: string } | null>;
+}
+
 export class SpeechPlayer {
   private activeAudio: HTMLAudioElement | null = null;
   private speaking = false;
+  private playId = 0;
+  private activeAbortController: AbortController | null = null;
 
   isSpeaking(): boolean {
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -26,6 +234,15 @@ export class SpeechPlayer {
   }
 
   stop(): void {
+    this.playId++;
+    if (this.activeAbortController) {
+      try {
+        this.activeAbortController.abort();
+      } catch {
+        // Ignore abort error
+      }
+      this.activeAbortController = null;
+    }
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.cancel();
@@ -45,13 +262,208 @@ export class SpeechPlayer {
     this.speaking = false;
   }
 
-  async speak(text: string, options: SpeechOptions = {}): Promise<boolean> {
-    if (!text.trim()) return false;
+  /**
+   * Start a streaming speech session. Tokens or sentence chunks can be pushed incrementally.
+   * Sentences are synthesized in the background concurrently and played in strict FIFO order.
+   */
+  startStream(options: SpeechOptions = {}): SpeechStream {
     this.stop();
+    const streamId = ++this.playId;
+    const abortController = new AbortController();
+    this.activeAbortController = abortController;
+
+    const splitter = new ClientSentenceSplitter();
+    const queue: AudioQueueItem[] = [];
+    let streamEnded = false;
+    let isProcessing = false;
+    let notifyQueueUpdate: (() => void) | null = null;
+
+    let streamResolve: (val: boolean) => void;
+    const completionPromise = new Promise<boolean>((resolve) => {
+      streamResolve = resolve;
+    });
+
+    const prefetchSentence = async (
+      text: string
+    ): Promise<{ audio: HTMLAudioElement; objectUrl: string } | null> => {
+      if (this.playId !== streamId || typeof window === 'undefined' || typeof Audio === 'undefined') {
+        return null;
+      }
+
+      const baseUrl =
+        options.coreBaseUrl ||
+        (typeof window !== 'undefined'
+          ? window.location.origin.includes('tauri.localhost') || window.location.origin.includes('tauri://')
+            ? 'http://127.0.0.1:8010'
+            : localStorage.getItem('potaeto_core_url')?.replace(/\/+$/, '') || ''
+          : '');
+      const url = `${baseUrl}/v1/voice/synthesize`;
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+      };
+      const token =
+        options.authToken ||
+        (typeof window !== 'undefined' ? localStorage.getItem('potaeto_device_token') : null);
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            text,
+            voice: options.voice || 'kokoro:af_bella+af_heart',
+            speed: options.rate || 1.0,
+            parallel: true,
+          }),
+          signal: abortController.signal,
+        });
+
+        if (!res.ok || this.playId !== streamId) {
+          return null;
+        }
+
+        const blob = await res.blob();
+        if (this.playId !== streamId) return null;
+
+        const objectUrl = URL.createObjectURL(blob);
+        const audio = new Audio(objectUrl);
+        return { audio, objectUrl };
+      } catch {
+        return null;
+      }
+    };
+
+    const processQueue = async (): Promise<void> => {
+      if (isProcessing) return;
+      isProcessing = true;
+
+      try {
+        while (this.playId === streamId) {
+          if (queue.length === 0) {
+            if (streamEnded) {
+              break;
+            }
+            await new Promise<void>((resolve) => {
+              notifyQueueUpdate = resolve;
+            });
+            continue;
+          }
+
+          const item = queue.shift()!;
+          this.speaking = true;
+
+          const audioResult = await item.fetchPromise;
+          if (this.playId !== streamId) {
+            if (audioResult) {
+              URL.revokeObjectURL(audioResult.objectUrl);
+            }
+            break;
+          }
+
+          if (!audioResult) {
+            // Fallback to Web Speech API for this sentence if server audio fetch failed
+            await this.tryWebSpeech(item.text, options, streamId);
+            continue;
+          }
+
+          const { audio, objectUrl } = audioResult;
+          this.activeAudio = audio;
+
+          await new Promise<void>((resolve) => {
+            let done = false;
+            const cleanup = () => {
+              if (!done) {
+                done = true;
+                URL.revokeObjectURL(objectUrl);
+                if (this.activeAudio === audio) {
+                  this.activeAudio = null;
+                }
+                resolve();
+              }
+            };
+
+            audio.onended = cleanup;
+            audio.onerror = cleanup;
+            audio.play().catch(cleanup);
+          });
+        }
+      } finally {
+        isProcessing = false;
+        if (this.playId === streamId) {
+          this.speaking = false;
+          streamResolve(true);
+        } else {
+          streamResolve(false);
+        }
+      }
+    };
+
+    const enqueue = (sentence: string) => {
+      if (this.playId !== streamId || !sentence) return;
+      const fetchPromise = prefetchSentence(sentence);
+      queue.push({ text: sentence, fetchPromise });
+      if (notifyQueueUpdate) {
+        const cb = notifyQueueUpdate;
+        notifyQueueUpdate = null;
+        cb();
+      } else {
+        void processQueue();
+      }
+    };
+
+    return {
+      push: (chunk: string) => {
+        if (this.playId !== streamId) return;
+        const sentences = splitter.push(chunk);
+        for (const s of sentences) {
+          enqueue(s);
+        }
+      },
+      end: async (): Promise<boolean> => {
+        if (this.playId !== streamId) return false;
+        const flushed = splitter.flush();
+        for (const s of flushed) {
+          enqueue(s);
+        }
+        streamEnded = true;
+        if (queue.length === 0 && !isProcessing) {
+          this.speaking = false;
+          return true;
+        }
+        if (notifyQueueUpdate) {
+          const cb = notifyQueueUpdate;
+          notifyQueueUpdate = null;
+          cb();
+        } else {
+          void processQueue();
+        }
+        return completionPromise;
+      },
+      stop: () => {
+        if (this.playId === streamId) {
+          this.stop();
+          streamResolve(false);
+        }
+      },
+    };
+  }
+
+  async speak(rawText: string, options: SpeechOptions = {}): Promise<boolean> {
+    const text = cleanSpeechText(rawText);
+    if (!text) return false;
+    this.stop();
+    const currentId = this.playId;
     this.speaking = true;
 
-    // Try Tier 1: Web Speech API
-    const webSpeechSuccess = await this.tryWebSpeech(text, options);
+    // Try Tier 1: Web Speech API (unless Tauri or non-speech environment)
+    const webSpeechSuccess = await this.tryWebSpeech(text, options, currentId);
+    if (this.playId !== currentId) {
+      this.speaking = false;
+      return false;
+    }
     if (webSpeechSuccess) {
       this.speaking = false;
       return true;
@@ -59,17 +471,21 @@ export class SpeechPlayer {
 
     // Try Tier 2: Core Server Fallback
     try {
-      const coreSuccess = await this.playServerAudio(text, options);
+      const coreSuccess = await this.playServerAudio(text, options, currentId);
+      if (this.playId !== currentId) return false;
       return coreSuccess;
     } finally {
-      this.speaking = false;
+      if (this.playId === currentId) {
+        this.speaking = false;
+      }
     }
   }
 
-  private tryWebSpeech(text: string, options: SpeechOptions): Promise<boolean> {
+  private tryWebSpeech(text: string, options: SpeechOptions, currentId: number): Promise<boolean> {
     return new Promise((resolve) => {
       // In Tauri or non-speech environments, bypass Web Speech API immediately
       if (
+        this.playId !== currentId ||
         typeof window === 'undefined' ||
         !('speechSynthesis' in window) ||
         typeof SpeechSynthesisUtterance === 'undefined' ||
@@ -103,7 +519,7 @@ export class SpeechPlayer {
           if (!resolved) {
             resolved = true;
             clearTimeout(timeout);
-            resolve(true);
+            resolve(this.playId === currentId);
           }
         };
 
@@ -122,8 +538,8 @@ export class SpeechPlayer {
     });
   }
 
-  private async playServerAudio(text: string, options: SpeechOptions): Promise<boolean> {
-    if (typeof window === 'undefined' || typeof Audio === 'undefined') {
+  private async playServerAudio(text: string, options: SpeechOptions, currentId: number): Promise<boolean> {
+    if (this.playId !== currentId || typeof window === 'undefined' || typeof Audio === 'undefined') {
       return false;
     }
 
@@ -151,15 +567,19 @@ export class SpeechPlayer {
         headers,
         body: JSON.stringify({
           text,
-          voice: options.voice || 'en_US-lessac-medium',
+          voice: options.voice || 'kokoro:af_bella+af_heart',
+          speed: options.rate || 1.0,
+          parallel: true,
         }),
       });
 
-      if (!res.ok) {
+      if (!res.ok || this.playId !== currentId) {
         return false;
       }
 
       const blob = await res.blob();
+      if (this.playId !== currentId) return false;
+
       const objectUrl = URL.createObjectURL(blob);
       const audio = new Audio(objectUrl);
       this.activeAudio = audio;
@@ -168,7 +588,7 @@ export class SpeechPlayer {
         audio.onended = () => {
           URL.revokeObjectURL(objectUrl);
           this.activeAudio = null;
-          resolve(true);
+          resolve(this.playId === currentId);
         };
         audio.onerror = () => {
           URL.revokeObjectURL(objectUrl);

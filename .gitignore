@@ -47,6 +47,7 @@ __pycache__/
 /apps/orchestrator/data/
 /apps/orchestrator/models/
 /models/
+/.licenses/
 
 # tauri / rust
 src-tauri/target/

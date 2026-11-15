@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import { useCore } from '@/components/providers/CoreProvider';
 import { ulid } from '@/lib/core/ulid';
@@ -15,12 +15,143 @@ import { playMessageSend, playMessageReceive, playReaction, isSoundEnabled, setS
 import { speechPlayer } from '@/lib/voice/speech';
 import { sendNotification } from '@/lib/native/notifications';
 import type { AvatarTemplateId } from '@/lib/avatar/template';
-import { Potato3DCanvas } from '@/components/avatar/Potato3DCanvas';
+import { Potato3DCanvas, type Potato3DCanvasHandle } from '@/components/avatar/Potato3DCanvas';
 import { LiveCaptions } from '@/components/chat/LiveCaptions';
 import { VoiceAmbientOrb } from '@/components/chat/VoiceAmbientOrb';
 import { useExpression } from '@/lib/expressions/useExpression';
 import { useTalkingMouth } from '@/lib/expressions/useTalkingMouth';
 import { TaskWorkflowDrawer } from '@/components/tasks/TaskWorkflowDrawer';
+import { VoiceStudioModal } from '@/components/chat/VoiceStudioModal';
+import {
+  ServerConnectionModal,
+  ServerConnectionButton,
+} from '@/components/chat/ServerConnectionModal';
+import {
+  HandsFreeVoiceController,
+  type HandsFreeState,
+} from '@/lib/voice/hands-free-controller';
+
+export interface VoicePersona {
+  id: string;
+  name: string;
+  description: string;
+}
+
+export const VOICE_PERSONAS: VoicePersona[] = [
+  {
+    id: 'kokoro:af_bella+af_heart',
+    name: 'Kokoro Blended (Studio 24kHz)',
+    description: 'StyleTTS2 + ISTFTNet 65/35 Bella & Heart blend',
+  },
+  {
+    id: 'kokoro:af_heart',
+    name: 'Kokoro Heart (Warm 24kHz)',
+    description: '24kHz warm, expressive companion voice',
+  },
+  {
+    id: 'kokoro:af_bella',
+    name: 'Kokoro Bella (Crisp 24kHz)',
+    description: '24kHz crisp, articulate executive voice',
+  },
+  {
+    id: 'supertonic:expressive',
+    name: 'SuperTonic 3 (Expressive)',
+    description: '99M flow-matching tonality-shaped voice',
+  },
+  {
+    id: 'en_US-lessac-medium',
+    name: 'Piper (Low Latency)',
+    description: '16kHz lightweight on-device synthesis',
+  },
+];
+
+function VoicePersonaPicker({
+  selectedVoice,
+  onSelectVoice,
+  onOpenStudio,
+}: {
+  selectedVoice: string;
+  onSelectVoice: (id: string) => void;
+  onOpenStudio: () => void;
+}) {
+  const currentPersona = VOICE_PERSONAS.find((vp) => vp.id === selectedVoice) || {
+    name: selectedVoice.startsWith('supertonic')
+      ? `SuperTonic (${selectedVoice.replace('supertonic:', '')})`
+      : selectedVoice.includes('piper') || selectedVoice.includes('en_US-')
+        ? 'Piper 16k'
+        : 'Kokoro 24k',
+  };
+
+  return (
+    <div className="relative inline-flex items-center gap-1">
+      <button
+        type="button"
+        onClick={onOpenStudio}
+        data-testid="open-voice-studio-btn"
+        title="Open Voice & Audio Studio to customize Engine, Tonality, Pacing, and Preview"
+        aria-label="Open Voice Studio"
+        className="text-[11px] font-medium bg-[var(--card-bg)] text-[var(--foreground)] border border-[var(--card-border)]/70 hover:border-potato-400 rounded-lg px-2 py-1 flex items-center gap-1 cursor-pointer transition-all max-w-[125px] sm:max-w-[165px] truncate shadow-2xs"
+      >
+        <span className="truncate">{currentPersona.name.split('(')[0].trim()}</span>
+        <span className="text-[10px] text-potato-500 opacity-80 shrink-0">⚙️</span>
+      </button>
+      <select
+        value={selectedVoice}
+        onChange={(e) => onSelectVoice(e.target.value)}
+        aria-label="Voice Persona"
+        title="Quick Select TTS Voice Engine"
+        data-testid="voice-persona-picker"
+        className="sr-only"
+      >
+        {VOICE_PERSONAS.map((vp) => (
+          <option key={vp.id} value={vp.id} title={vp.description}>
+            {vp.name}
+          </option>
+        ))}
+      </select>
+    </div>
+  );
+}
+
+function HandsFreeToggle({
+  enabled,
+  onToggle,
+}: {
+  enabled: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onToggle}
+      className={`p-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all border ${
+        enabled
+          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 shadow-xs'
+          : 'btn-ghost text-[var(--muted)] border-transparent hover:text-[var(--foreground)]'
+      }`}
+      aria-label={enabled ? 'Disable Auto Hands-Free' : 'Enable Auto Hands-Free'}
+      title={
+        enabled
+          ? 'Auto Hands-Free is active (continuous conversation without tapping)'
+          : 'Enable Auto Hands-Free Mode'
+      }
+      aria-pressed={enabled}
+      data-testid="hands-free-toggle-btn"
+    >
+      <span className="relative flex h-2 w-2">
+        {enabled && (
+          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+        )}
+        <span
+          className={`relative inline-flex rounded-full h-2 w-2 ${
+            enabled ? 'bg-emerald-500' : 'bg-gray-400 opacity-60'
+          }`}
+        />
+      </span>
+      <span className="hidden sm:inline">🎙️ Auto</span>
+    </button>
+  );
+}
 
 interface ChatUIProps {
   entityId: string;
@@ -72,6 +203,12 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const [viewMode, setViewMode] = useState<'voice' | 'classic'>('voice');
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [isExecutiveDrawerOpen, setIsExecutiveDrawerOpen] = useState(false);
+  const [handsFreeMode, setHandsFreeMode] = useState<boolean>(false);
+  const [handsFreeState, setHandsFreeState] = useState<HandsFreeState>('idle');
+  const [selectedVoice, setSelectedVoice] = useState<string>('kokoro:af_bella+af_heart');
+  const [speechSpeed, setSpeechSpeed] = useState<number>(1.0);
+  const [isVoiceStudioOpen, setIsVoiceStudioOpen] = useState<boolean>(false);
+  const [isServerSettingsOpen, setIsServerSettingsOpen] = useState<boolean>(false);
 
   // A message that is cached/queued but has no assistant answer yet. The
   // banner lets the user retry the turn after reconnecting instead of leaving
@@ -84,13 +221,30 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
     expires_at?: number;
   } | null>(null);
   const [approvalLoading, setApprovalLoading] = useState(false);
+  const avatar3DRef = useRef<Potato3DCanvasHandle | null>(null);
+  const handsFreeControllerRef = useRef<HandsFreeVoiceController | null>(null);
 
-  // Load view mode preference from localStorage
+  // Load preferences from localStorage
   useEffect(() => {
     try {
       const saved = localStorage.getItem('potaeto_chat_view_mode');
       if (saved === 'classic' || saved === 'voice') {
         setViewMode(saved);
+      }
+      const savedHandsFree = localStorage.getItem('potaeto_voice_hands_free_mode');
+      if (savedHandsFree !== null) {
+        setHandsFreeMode(savedHandsFree === 'true');
+      }
+      const savedVoice = localStorage.getItem('potaeto_voice_persona');
+      if (savedVoice) {
+        setSelectedVoice(savedVoice);
+      }
+      const savedSpeed = localStorage.getItem('potaeto_voice_speed');
+      if (savedSpeed) {
+        const parsed = parseFloat(savedSpeed);
+        if (!isNaN(parsed) && parsed >= 0.5 && parsed <= 2.0) {
+          setSpeechSpeed(parsed);
+        }
       }
     } catch {
       // Fallback
@@ -101,6 +255,36 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
     setViewMode(mode);
     try {
       localStorage.setItem('potaeto_chat_view_mode', mode);
+    } catch {
+      // Fallback
+    }
+  }, []);
+
+  const handleToggleHandsFree = useCallback(() => {
+    setHandsFreeMode((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('potaeto_voice_hands_free_mode', String(next));
+      } catch {
+        // Fallback
+      }
+      return next;
+    });
+  }, []);
+
+  const handleSelectVoice = useCallback((voiceId: string) => {
+    setSelectedVoice(voiceId);
+    try {
+      localStorage.setItem('potaeto_voice_persona', voiceId);
+    } catch {
+      // Fallback
+    }
+  }, []);
+
+  const handleSpeedChange = useCallback((newSpeed: number) => {
+    setSpeechSpeed(newSpeed);
+    try {
+      localStorage.setItem('potaeto_voice_speed', String(newSpeed));
     } catch {
       // Fallback
     }
@@ -222,12 +406,20 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       setMessages((m) => [...m, { role: 'model', parts: '' }]);
       setStreaming(true);
 
+      const speechStream = isSoundEnabled()
+        ? speechPlayer.startStream({ voice: selectedVoice, rate: speechSpeed })
+        : null;
+      if (speechStream) {
+        handsFreeControllerRef.current?.notifyAssistantSpeaking();
+      }
+
       try {
         for await (const event of client.chatStream({ conversationId, message: text, clientMessageId: messageId })) {
           if (event.type === 'token') {
             const chunk = typeof event.data.text === 'string' ? event.data.text : '';
             full += chunk;
             setLatestChunkLength(chunk.length);
+            speechStream?.push(chunk);
             setMessages((m) => {
               const next = [...m];
               const last = next[next.length - 1];
@@ -279,13 +471,21 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         }
         setAwaitingReply(null);
         playMessageReceive();
-        if (full && isSoundEnabled()) {
-          void speechPlayer.speak(full);
+        if (speechStream) {
+          try {
+            await speechStream.end();
+          } finally {
+            handsFreeControllerRef.current?.notifyAssistantSpeechEnded();
+          }
+        } else {
+          handsFreeControllerRef.current?.notifyAssistantSpeechEnded();
         }
       } catch {
+        speechStream?.stop();
         // Offline or stream failure: keep the outbox entry so flush() pushes it
         // on reconnect. Remove the empty assistant placeholder (no reply
         // arrived) and surface the queued message through the banner instead.
+        handsFreeControllerRef.current?.notifyAssistantSpeechEnded();
         setMessages((m) => {
           const next = [...m];
           const last = next[next.length - 1];
@@ -298,8 +498,58 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         setLoading(false);
       }
     },
-    [client, db, conversationId, entityId]
+    [client, db, conversationId, entityId, selectedVoice, speechSpeed]
   );
+
+  const streamTurnRef = useRef(streamTurn);
+  useEffect(() => {
+    streamTurnRef.current = streamTurn;
+  });
+
+  // Manage Hands-Free Voice Controller lifecycle
+  useEffect(() => {
+    if (!handsFreeMode || viewMode !== 'voice') {
+      if (handsFreeControllerRef.current) {
+        handsFreeControllerRef.current.stop();
+        handsFreeControllerRef.current = null;
+      }
+      setHandsFreeState('idle');
+      return;
+    }
+
+    const controller = new HandsFreeVoiceController({
+      silenceHangoverMs: 750,
+      echoGuardMs: 200,
+      speechThreshold: 0.008,
+      bargeInThreshold: 0.02,
+      minSpeechDurationMs: 200,
+      onStateChange: (state) => {
+        setHandsFreeState(state);
+      },
+      onTranscript: (text) => {
+        void streamTurnRef.current(text, { addUser: true });
+      },
+      onBargeIn: () => {
+        speechPlayer.stop();
+        avatar3DRef.current?.reactBargeIn();
+      },
+      onError: () => {
+        // Microphone access error or headless environment
+      },
+    });
+
+    handsFreeControllerRef.current = controller;
+    void controller.start().catch(() => {
+      // Graceful fallback when microphone permission not granted or unsupported
+    });
+
+    return () => {
+      controller.stop();
+      if (handsFreeControllerRef.current === controller) {
+        handsFreeControllerRef.current = null;
+      }
+    };
+  }, [handsFreeMode, viewMode]);
 
   const send = useCallback(() => {
     const text = input.trim();
@@ -399,17 +649,25 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
     return '';
   }, [messages]);
 
+  // Latest user text for voice mode exchange preview
+  const lastUserMessage = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'user') return messages[i];
+    }
+    return null;
+  }, [messages]);
+
   // Avatar expressions & talking mouth
   const voiceExpression = useExpression(latestAssistantText, streaming);
   const voiceMouthOpen = useTalkingMouth(streaming, latestChunkLength);
 
   // Common Header Content with Mode Switch
   const headerContent = (
-    <div className="flex items-center justify-between gap-1.5 px-3 sm:px-4 pt-2.5 pb-2 border-b border-[var(--card-border)]/50 min-w-0 bg-[var(--card-bg)]/80 backdrop-blur-sm">
-      <div className="flex items-center gap-1 min-w-0 flex-1">
+    <div className="flex items-center justify-between gap-1.5 px-3 sm:px-4 pt-[max(2.4rem,env(safe-area-inset-top,2.4rem))] pb-2 border-b border-[var(--card-border)]/50 min-w-0 bg-[var(--card-bg)]/80 backdrop-blur-sm shrink-0 z-20">
+      <div className="flex items-center gap-1 min-w-0">
         <Link
           href="/memory"
-          className="btn-ghost p-1.5 text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 text-base"
+          className="hidden sm:inline-flex btn-ghost p-1.5 text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 text-base"
           title="Memory governance"
           aria-label="Memory governance"
         >
@@ -417,7 +675,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         </Link>
         <Link
           href="/hardware"
-          className="btn-ghost p-1.5 text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 text-base"
+          className="hidden sm:inline-flex btn-ghost p-1.5 text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 text-base"
           title="Hardware & Sensors"
           aria-label="Hardware & Sensors"
         >
@@ -436,41 +694,50 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
           ⚡
         </button>
         <ModelPicker />
+        <VoicePersonaPicker
+          selectedVoice={selectedVoice}
+          onSelectVoice={handleSelectVoice}
+          onOpenStudio={() => setIsVoiceStudioOpen(true)}
+        />
       </div>
 
       {/* Mode Switch Toggle */}
-      <div className="inline-flex items-center rounded-lg bg-[var(--card-border)]/40 p-0.5 text-xs font-medium shrink-0 mx-1">
+      <div className="inline-flex items-center rounded-full bg-[var(--card-border)]/50 p-0.5 text-xs font-medium shrink-0 mx-1 shadow-inner">
         <button
           type="button"
           onClick={() => handleToggleMode('voice')}
-          className={`px-2.5 py-1 rounded-md transition-all ${
+          className={`px-2.5 py-1 rounded-full transition-all text-xs ${
             viewMode === 'voice'
-              ? 'bg-[var(--card-bg)] text-potato-600 dark:text-potato-400 shadow-xs font-semibold'
+              ? 'bg-potato-500 text-white shadow-xs font-semibold'
               : 'text-[var(--muted)] hover:text-[var(--foreground)]'
           }`}
           aria-label="3D Voice Mode"
           title="Switch to Ambient 3D Voice Mode"
         >
-          🥔 3D Voice
+          🥔 Voice
         </button>
         <button
           type="button"
           onClick={() => handleToggleMode('classic')}
-          className={`px-2.5 py-1 rounded-md transition-all ${
+          className={`px-2.5 py-1 rounded-full transition-all text-xs ${
             viewMode === 'classic'
-              ? 'bg-[var(--card-bg)] text-potato-600 dark:text-potato-400 shadow-xs font-semibold'
+              ? 'bg-potato-500 text-white shadow-xs font-semibold'
               : 'text-[var(--muted)] hover:text-[var(--foreground)]'
           }`}
           aria-label="Classic Chat Mode"
           title="Switch to Classic Chat Bubble Mode"
         >
-          💬 Classic
+          💬 Chat
         </button>
       </div>
 
       <div className="flex items-center gap-0.5 shrink-0">
+        <ServerConnectionButton onOpenSettings={() => setIsServerSettingsOpen(true)} />
+        <HandsFreeToggle enabled={handsFreeMode} onToggle={handleToggleHandsFree} />
         <ChatSearch messages={messages} onScrollToMessage={scrollToMessage} />
-        <ChatExport messages={messages} entityName={entityName} />
+        <span className="hidden sm:inline-flex">
+          <ChatExport messages={messages} entityName={entityName} />
+        </span>
         <SoundToggle />
       </div>
     </div>
@@ -479,20 +746,17 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   return (
     <>
       {viewMode === 'voice' ? (
-        <div className="flex-1 flex flex-col card overflow-hidden min-h-[640px] relative select-none">
+        <div className="flex-1 flex flex-col h-[100dvh] max-h-[100dvh] overflow-hidden relative select-none bg-gradient-to-b from-[var(--background)] via-[var(--background)] to-[var(--card-bg)]/40">
           {/* Header */}
           {headerContent}
 
-          {/* Above content (Mood timeline) */}
-          <MoodTimeline messages={messages} onClickMessage={scrollToMessage} />
-
           {/* Voice-First Hero Stage */}
-          <div className="flex-1 flex flex-col items-center justify-between p-4 sm:p-6 overflow-y-auto relative">
+          <div className="flex-1 flex flex-col items-center justify-between px-3 sm:px-6 py-2 overflow-hidden relative w-full max-w-lg mx-auto">
             {/* Offline Awaiting Reply Banner */}
             {awaitingReply && (
               <div
                 role="status"
-                className="w-full max-w-xl mx-auto mb-3 flex items-center justify-between gap-3 rounded-lg bg-amber-100 dark:bg-amber-900/30 px-3 py-2 text-sm text-amber-800 dark:text-amber-200"
+                className="w-full mx-auto mb-2 flex items-center justify-between gap-3 rounded-xl bg-amber-500/10 border border-amber-500/30 px-3.5 py-2 text-xs text-amber-700 dark:text-amber-300 shrink-0"
               >
                 <span>
                   {online
@@ -503,7 +767,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
                   type="button"
                   onClick={retryAwaitingReply}
                   disabled={loading}
-                  className="btn-ghost shrink-0 px-2 py-1 text-xs"
+                  className="btn-ghost shrink-0 px-2 py-1 text-xs font-semibold"
                 >
                   Retry
                 </button>
@@ -511,81 +775,66 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
             )}
 
             {/* 3D Potato Hero Avatar */}
-            <div className="w-full flex-1 flex flex-col items-center justify-center relative min-h-[300px]">
+            <div className="w-full flex-1 flex flex-col items-center justify-center relative min-h-[140px] max-h-[220px] my-auto bg-[radial-gradient(circle_at_50%_50%,_rgba(245,158,11,0.08)_0%,_transparent_70%)]">
               <Potato3DCanvas
+                ref={avatar3DRef}
                 expression={voiceExpression.state}
                 mouthOpenOverride={voiceMouthOpen}
                 isTalking={streaming || isSpeaking}
-                height={320}
-                className="w-full max-w-md drop-shadow-md"
+                height={220}
+                className="w-full max-w-xs drop-shadow-xl"
               />
-
-              {/* Floating Live Captions */}
-              <div className="w-full max-w-xl mt-1 mb-2 px-2">
-                <LiveCaptions
-                  text={latestAssistantText || (streaming ? '...' : '')}
-                  isStreaming={streaming}
-                  isSpeaking={isSpeaking}
-                  onOpenChat={() => handleToggleMode('classic')}
-                />
-              </div>
             </div>
 
+            {/* Floating Live Captions */}
+            <div className="w-full px-1 mb-2 shrink-0 z-10">
+              <LiveCaptions
+                text={latestAssistantText || (streaming ? '...' : '')}
+                isStreaming={streaming}
+                isSpeaking={isSpeaking}
+                duplexMode={true}
+                onOpenChat={() => handleToggleMode('classic')}
+              />
+            </div>
+
+            {/* Recent User Prompt Chip */}
+            {lastUserMessage && (
+              <div className="w-full max-w-md px-3 text-center my-0.5 shrink-0">
+                <span className="inline-block text-xs text-[var(--muted)] truncate max-w-xs bg-[var(--card-bg)]/70 px-3 py-1 rounded-full border border-[var(--card-border)]/50">
+                  <strong className="text-potato-600 dark:text-potato-400 mr-1.5">You:</strong>
+                  {lastUserMessage.parts}
+                </span>
+              </div>
+            )}
+
             {/* Glowing Ambient Microphone Orb */}
-            <div className="my-2 flex-shrink-0 flex flex-col items-center justify-center">
+            <div className="my-1.5 shrink-0 flex flex-col items-center justify-center">
               <VoiceAmbientOrb
                 onTranscript={(text) => {
                   void streamTurn(text, { addUser: true });
                 }}
                 disabled={loading}
                 isSpeaking={isSpeaking}
+                duplexMode={true}
+                handsFree={handsFreeMode}
+                handsFreeState={handsFreeState}
+                onToggleHandsFree={handleToggleHandsFree}
+                onInterrupt={() => {
+                  avatar3DRef.current?.reactBargeIn();
+                  speechPlayer.stop();
+                  handsFreeControllerRef.current?.interrupt();
+                }}
               />
             </div>
 
-            {/* Conversation transcript bubbles in voice mode */}
-            {messages.length > 0 && (
-              <div
-                data-testid="voice-messages-log"
-                className="w-full max-w-xl flex-1 overflow-y-auto space-y-2.5 my-2 px-2 max-h-48 scrollbar-thin"
-              >
-                {messages.map((m, idx) => (
-                  <div
-                    key={idx}
-                    className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'} animate-fade-in`}
-                  >
-                    <div
-                      className={`rounded-2xl px-3.5 py-2 text-sm leading-relaxed ${
-                        m.role === 'user'
-                          ? 'bg-potato-500 text-white shadow-xs'
-                          : 'bg-[var(--card-bg)] border border-[var(--card-border)] text-[var(--foreground)] shadow-xs'
-                      }`}
-                    >
-                      {m.parts}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Quick replies in voice mode */}
-            {!loading && latestAssistantText ? (
-              <div className="w-full max-w-xl mx-auto mb-2">
-                <QuickReplies
-                  latestAssistantText={latestAssistantText}
-                  onSelect={handleQuickReply}
-                  disabled={loading}
-                />
-              </div>
-            ) : null}
-
             {/* Bottom Keyboard Text Input Bar */}
-            <div className="w-full max-w-xl mx-auto pt-1">
+            <div className="w-full max-w-md mx-auto pt-1 pb-[max(1.5rem,env(safe-area-inset-bottom,1.5rem))] shrink-0">
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
                   send();
                 }}
-                className="flex items-center gap-2 p-1.5 rounded-full bg-[var(--card-bg)] border border-[var(--card-border)] shadow-xs focus-within:ring-2 focus-within:ring-potato-400/50"
+                className="flex items-center gap-2 p-1.5 rounded-full bg-[var(--card-bg)]/80 backdrop-blur-md border border-[var(--card-border)] shadow-xs focus-within:ring-2 focus-within:ring-potato-400/50"
               >
                 <input
                   type="text"
@@ -593,14 +842,14 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
                   onChange={(e) => setInput(e.target.value)}
                   placeholder={`Message ${entityName}...`}
                   disabled={loading}
-                  className="flex-1 px-4 py-2 bg-transparent text-sm outline-none text-[var(--foreground)] placeholder:text-[var(--muted)]"
+                  className="flex-1 px-4 py-1.5 bg-transparent text-sm outline-none text-[var(--foreground)] placeholder:text-[var(--muted)]"
                 />
                 <button
                   type="submit"
                   disabled={loading || !input.trim()}
                   name="Send"
                   aria-label="Send"
-                  className="btn-primary rounded-full px-4 py-2 text-xs font-medium disabled:opacity-40"
+                  className="btn-primary rounded-full px-4 py-1.5 text-xs font-semibold disabled:opacity-40"
                 >
                   Send
                 </button>
@@ -622,7 +871,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
           onSend={send}
           onReaction={handleReaction}
           onRegenerate={regenerate}
-          onSpeak={(text) => { void speechPlayer.speak(text); }}
+          onSpeak={(text) => { void speechPlayer.speak(text, { voice: selectedVoice }); }}
           headerContent={headerContent}
           aboveMessages={
             <MoodTimeline messages={messages} onClickMessage={scrollToMessage} />
@@ -672,6 +921,20 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       <TaskWorkflowDrawer
         isOpen={isExecutiveDrawerOpen}
         onClose={() => setIsExecutiveDrawerOpen(false)}
+      />
+
+      <VoiceStudioModal
+        isOpen={isVoiceStudioOpen}
+        onClose={() => setIsVoiceStudioOpen(false)}
+        selectedVoice={selectedVoice}
+        onSelectVoice={handleSelectVoice}
+        speechSpeed={speechSpeed}
+        onSpeedChange={handleSpeedChange}
+      />
+
+      <ServerConnectionModal
+        isOpen={isServerSettingsOpen}
+        onClose={() => setIsServerSettingsOpen(false)}
       />
     </>
   );

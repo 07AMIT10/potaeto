@@ -24,8 +24,18 @@ vi.mock('@/lib/core/client', () => ({
     }
   },
   CoreClient: class {
+    baseUrl: string;
     constructor(options: { baseUrl: string }) {
+      this.baseUrl = options.baseUrl;
       mocks.clientOptions.push(options);
+    }
+
+    setBaseUrl(url: string) {
+      this.baseUrl = url;
+    }
+
+    getBaseUrl() {
+      return this.baseUrl;
     }
 
     getPrimaryAgent = mocks.getPrimaryAgent;
@@ -38,12 +48,19 @@ vi.mock('@/lib/core/client', () => ({
 const AGENT = { id: 'e_potaeto', name: 'Potaeto', slug: 'potaeto', avatar: null };
 
 function Probe() {
-  const { agent, conversationId, booted } = useCore();
+  const { agent, conversationId, booted, serverUrl, setServerUrl } = useCore();
   return (
     <div>
       <span data-testid="booted">{booted ? 'yes' : 'no'}</span>
       <span data-testid="agent">{agent?.id ?? 'none'}</span>
       <span data-testid="conversation">{conversationId ?? 'none'}</span>
+      <span data-testid="server-url">{serverUrl}</span>
+      <button
+        data-testid="change-url"
+        onClick={() => setServerUrl('https://custom.example.com:8080')}
+      >
+        Change URL
+      </button>
     </div>
   );
 }
@@ -161,5 +178,28 @@ describe('CoreProvider', () => {
     await waitFor(() => expect(screen.getByTestId('booted')).toHaveTextContent('yes'));
     expect(screen.getByTestId('agent')).toHaveTextContent('none');
     expect(screen.getByTestId('conversation')).toHaveTextContent('none');
+  });
+
+  it('updates serverUrl, persists to localStorage, and updates client baseUrl on setServerUrl', async () => {
+    mocks.getPrimaryAgent.mockResolvedValue(AGENT);
+    mocks.getConversation.mockResolvedValue({ id: 'c1', entityId: 'e_potaeto' });
+    mocks.push.mockResolvedValue([]);
+    mocks.sync.mockResolvedValue({ changes: [], nextSeq: 0, hasMore: false });
+
+    render(
+      <CoreProvider>
+        <Probe />
+      </CoreProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('booted')).toHaveTextContent('yes'));
+    expect(screen.getByTestId('server-url')).toHaveTextContent('');
+
+    screen.getByTestId('change-url').click();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('server-url')).toHaveTextContent('https://custom.example.com:8080');
+    });
+    expect(localStorage.getItem('potaeto_core_url')).toBe('https://custom.example.com:8080');
   });
 });

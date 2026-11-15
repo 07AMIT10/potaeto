@@ -1,11 +1,17 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useImperativeHandle, forwardRef } from 'react';
 import * as THREE from 'three';
 import { createPotatoAvatar, type PotatoAvatar3D, type VisemeName } from '@/lib/avatar/potato-mesh';
 import { PotatoPhysicsController, triggerHapticPoke } from '@/lib/avatar/potato-physics';
 import { AvatarFace } from '@/components/AvatarFace';
 import type { ExpressionState } from '@/lib/expressions/types';
+
+export interface Potato3DCanvasHandle {
+  nod: (durationMs?: number) => void;
+  reactBargeIn: (durationMs?: number) => void;
+  getAvatar: () => PotatoAvatar3D | null;
+}
 
 export interface Potato3DCanvasProps {
   expression?: ExpressionState;
@@ -16,6 +22,9 @@ export interface Potato3DCanvasProps {
   height?: number | string;
   interactive?: boolean;
   onPoke?: () => void;
+  duplexNodTrigger?: number;
+  duplexBargeInTrigger?: number;
+  onAvatarReady?: (avatar: PotatoAvatar3D) => void;
 }
 
 function checkWebGLSupport(): boolean {
@@ -24,7 +33,8 @@ function checkWebGLSupport(): boolean {
   try {
     const canvas = document.createElement('canvas');
     return Boolean(
-      window.WebGLRenderingContext &&
+      typeof window !== 'undefined' &&
+        'WebGLRenderingContext' in window &&
         (canvas.getContext('webgl') || canvas.getContext('experimental-webgl') || canvas.getContext('webgl2'))
     );
   } catch {
@@ -54,23 +64,62 @@ function createContactShadowTexture(): THREE.CanvasTexture | null {
   }
 }
 
-export function Potato3DCanvas({
-  expression = 'idle',
-  mouthOpenOverride,
-  isTalking = false,
-  className = '',
-  width = '100%',
-  height = 360,
-  interactive = true,
-  onPoke,
-}: Potato3DCanvasProps) {
-  const containerRef = useRef<HTMLDivElement>(null);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const [hasWebGL, setHasWebGL] = useState(() => checkWebGLSupport());
+export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasProps>(
+  function Potato3DCanvas(
+    {
+      expression = 'idle',
+      mouthOpenOverride,
+      isTalking = false,
+      className = '',
+      width = '100%',
+      height = 240,
+      interactive = true,
+      onPoke,
+      duplexNodTrigger,
+      duplexBargeInTrigger,
+      onAvatarReady,
+    }: Potato3DCanvasProps,
+    ref
+  ) {
+    const containerRef = useRef<HTMLDivElement>(null);
+    const canvasRef = useRef<HTMLCanvasElement>(null);
+    const avatarRef = useRef<PotatoAvatar3D | null>(null);
+    const [hasWebGL, setHasWebGL] = useState(() => checkWebGLSupport());
 
-  // References for live props inside the render loop
-  const propsRef = useRef({ expression, mouthOpenOverride, isTalking, onPoke });
-  propsRef.current = { expression, mouthOpenOverride, isTalking, onPoke };
+    useImperativeHandle(
+      ref,
+      () => ({
+        nod: (durationMs?: number) => {
+          avatarRef.current?.nod(durationMs);
+        },
+        reactBargeIn: (durationMs?: number) => {
+          avatarRef.current?.reactBargeIn(durationMs);
+        },
+        getAvatar: () => avatarRef.current,
+      }),
+      []
+    );
+
+    // Watch prop triggers
+    const prevNodRef = useRef(duplexNodTrigger);
+    useEffect(() => {
+      if (duplexNodTrigger !== undefined && duplexNodTrigger !== prevNodRef.current) {
+        avatarRef.current?.nod();
+        prevNodRef.current = duplexNodTrigger;
+      }
+    }, [duplexNodTrigger]);
+
+    const prevBargeInRef = useRef(duplexBargeInTrigger);
+    useEffect(() => {
+      if (duplexBargeInTrigger !== undefined && duplexBargeInTrigger !== prevBargeInRef.current) {
+        avatarRef.current?.reactBargeIn();
+        prevBargeInRef.current = duplexBargeInTrigger;
+      }
+    }, [duplexBargeInTrigger]);
+
+    // References for live props inside the render loop
+    const propsRef = useRef({ expression, mouthOpenOverride, isTalking, onPoke });
+    propsRef.current = { expression, mouthOpenOverride, isTalking, onPoke };
 
   useEffect(() => {
     if (!checkWebGLSupport()) {
@@ -102,43 +151,50 @@ export function Potato3DCanvas({
     renderer.toneMappingExposure = 1.05;
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(40, 1, 0.1, 100);
-    camera.position.set(0, 0, 3.8);
+    const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 100);
+    camera.position.set(0, 0.04, 2.75);
 
     // Studio Lighting
-    const ambientLight = new THREE.AmbientLight(0xfff6ea, 0.8);
+    const ambientLight = new THREE.AmbientLight(0xfff5ea, 0.95);
     scene.add(ambientLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfffaee, 1.35);
-    keyLight.position.set(2.8, 3.6, 3.5);
+    const keyLight = new THREE.DirectionalLight(0xfffaee, 1.45);
+    keyLight.position.set(2.4, 3.2, 3.0);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x98c6ff, 0.7);
-    rimLight.position.set(-2.8, 1.8, -2.5);
+    const rimLight = new THREE.DirectionalLight(0x98c6ff, 0.65);
+    rimLight.position.set(-2.4, 1.6, -2.2);
     scene.add(rimLight);
 
-    const underBounceLight = new THREE.PointLight(0xffdfb8, 0.4, 6);
-    underBounceLight.position.set(0, -1.8, 1.2);
+    // Warm golden halo back light for living 3D character glow (subsurface look)
+    const backHaloLight = new THREE.PointLight(0xffbe76, 1.35, 6);
+    backHaloLight.position.set(0, 0.6, -1.8);
+    scene.add(backHaloLight);
+
+    const underBounceLight = new THREE.PointLight(0xffdfb8, 0.50, 5);
+    underBounceLight.position.set(0, -1.4, 1.0);
     scene.add(underBounceLight);
 
     // Contact shadow plane
     const shadowTex = createContactShadowTexture();
-    const shadowGeo = new THREE.PlaneGeometry(2.3, 2.3);
+    const shadowGeo = new THREE.PlaneGeometry(1.8, 1.8);
     const shadowMat = new THREE.MeshBasicMaterial({
       map: shadowTex,
       transparent: true,
-      opacity: 0.8,
+      opacity: 0.85,
       depthWrite: false,
     });
     const shadowMesh = new THREE.Mesh(shadowGeo, shadowMat);
     shadowMesh.rotation.x = -Math.PI / 2;
-    shadowMesh.position.y = -1.25;
+    shadowMesh.position.y = -0.84;
     scene.add(shadowMesh);
 
     // 3D Potato Avatar
     let avatar: PotatoAvatar3D;
     try {
       avatar = createPotatoAvatar();
+      avatarRef.current = avatar;
+      onAvatarReady?.(avatar);
       scene.add(avatar.group);
     } catch {
       setHasWebGL(false);
@@ -232,55 +288,93 @@ export function Potato3DCanvas({
     // Animation Render Loop
     let animId: number;
     const clock = new THREE.Clock();
+    let totalTime = 0;
 
     const animate = () => {
       animId = requestAnimationFrame(animate);
       const dt = clock.getDelta();
+      totalTime += dt;
       const state = physics.update(dt);
 
-      // Apply physics state
+      const { expression: expr, mouthOpenOverride: mouthOpen, isTalking: talking } = propsRef.current;
+      const reactions = avatar.updateReactions(dt);
+
+      // Talking bounce & expressive head tilts
+      let talkingBounceY = 0;
+      let talkingTiltZ = 0;
+      let talkingTiltX = 0;
+
+      if (talking && !reactions.bargeInActive) {
+        talkingBounceY = Math.sin(totalTime * 11) * 0.025;
+        talkingTiltZ = Math.sin(totalTime * 5.5) * 0.035;
+        talkingTiltX = Math.sin(totalTime * 11) * 0.018;
+      }
+
+      // Apply physics state + talking offsets + duplex reactions (nod pitch & barge-in tilt)
+      avatar.group.position.y = talkingBounceY;
       avatar.group.scale.set(state.scale.x, state.scale.y, state.scale.z);
-      avatar.group.rotation.set(state.rotation.x, state.rotation.y, state.rotation.z);
+      avatar.group.rotation.set(
+        state.rotation.x + talkingTiltX + reactions.nodPitchX,
+        state.rotation.y,
+        state.rotation.z + talkingTiltZ + reactions.bargeInTiltZ
+      );
       avatar.setBlink(state.blinkFactor);
       avatar.setGaze(state.gaze.x, state.gaze.y);
 
-      // Shadow adjusts with squash
-      shadowMesh.scale.set(state.scale.x, state.scale.z, 1.0);
+      // Sprout springiness secondary animation with inertia
+      avatar.updateSprout(dt, state.rotation.z + talkingTiltZ + reactions.bargeInTiltZ);
 
-      // Determine active viseme
-      const { expression: expr, mouthOpenOverride: mouthOpen, isTalking: talking } = propsRef.current;
-      avatar.resetVisemes();
-
-      if (talking || (mouthOpen !== undefined && mouthOpen > 0.15)) {
-        avatar.setViseme('open', mouthOpen ?? 0.85);
+      // Cute arm gestures
+      if (talking && !reactions.bargeInActive) {
+        avatar.setArmGesture('talking', totalTime);
       } else {
-        let viseme: VisemeName = 'rest';
-        let influence = 0.8;
+        avatar.setArmGesture('idle', totalTime);
+      }
 
-        switch (expr) {
-          case 'happy':
-          case 'amused':
-          case 'excited':
-            viseme = 'happy';
-            influence = 0.95;
-            break;
-          case 'thoughtful':
-          case 'sleepy':
-            viseme = 'pursed';
-            influence = 0.85;
-            break;
-          case 'mischievous':
-          case 'surprised':
-          case 'confused':
-            viseme = 'smirk';
-            influence = 0.85;
-            break;
-          default:
-            viseme = 'rest';
-            influence = 0.8;
-            break;
+      if (reactions.bargeInActive) {
+        // Barge-in instant reaction: eyebrows high, mouth snaps shut to rest immediately
+        avatar.setEyebrows('surprised');
+        avatar.resetVisemes();
+        avatar.setViseme('rest', 1.0);
+      } else {
+        // Expressive eyebrow shapes
+        avatar.setEyebrows(expr);
+
+        // Determine active viseme
+        avatar.resetVisemes();
+
+        if (talking || (mouthOpen !== undefined && mouthOpen > 0.15)) {
+          const openAperture = mouthOpen ?? (0.65 + Math.sin(totalTime * 13) * 0.25);
+          avatar.setViseme('open', openAperture);
+        } else {
+          let viseme: VisemeName = 'rest';
+          let influence = 0.8;
+
+          switch (expr) {
+            case 'happy':
+            case 'amused':
+            case 'excited':
+              viseme = 'happy';
+              influence = 0.95;
+              break;
+            case 'thoughtful':
+            case 'sleepy':
+              viseme = 'pursed';
+              influence = 0.85;
+              break;
+            case 'mischievous':
+            case 'surprised':
+            case 'confused':
+              viseme = 'smirk';
+              influence = 0.85;
+              break;
+            default:
+              viseme = 'rest';
+              influence = 0.8;
+              break;
+          }
+          avatar.setViseme(viseme, influence);
         }
-        avatar.setViseme(viseme, influence);
       }
 
       renderer.render(scene, camera);
@@ -299,6 +393,7 @@ export function Potato3DCanvas({
         window.removeEventListener('mousemove', onWindowPointerMove);
       }
 
+      avatarRef.current = null;
       avatar.dispose();
       shadowGeo.dispose();
       shadowMat.dispose();
@@ -340,4 +435,4 @@ export function Potato3DCanvas({
       />
     </div>
   );
-}
+});

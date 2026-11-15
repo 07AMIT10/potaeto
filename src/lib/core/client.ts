@@ -141,10 +141,18 @@ function normalizeMemory(m: WireMemoryItem): MemoryItem {
 }
 
 export class CoreClient {
-  private readonly baseUrl: string;
+  private baseUrl: string;
 
   constructor(optionsOrUrl: CoreClientOptions | string = '') {
     const url = typeof optionsOrUrl === 'string' ? optionsOrUrl : optionsOrUrl?.baseUrl ?? '';
+    this.baseUrl = url.replace(/\/+$/, '');
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  setBaseUrl(url: string): void {
     this.baseUrl = url.replace(/\/+$/, '');
   }
 

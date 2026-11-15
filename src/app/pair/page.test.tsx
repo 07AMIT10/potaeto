@@ -37,8 +37,9 @@ describe('PairPage', () => {
     fillForm('code-123', 'my phone');
 
     await waitFor(() => expect(mocks.push).toHaveBeenCalledWith('/chat'));
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-    const [url, init] = fetchMock.mock.calls[0];
+    const pairCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes('/v1/auth/pair'));
+    expect(pairCalls.length).toBe(1);
+    const [url, init] = pairCalls[0];
     expect(url).toBe('/v1/auth/pair');
     expect(init).toMatchObject({ method: 'POST', credentials: 'include' });
     expect(JSON.parse(init.body)).toEqual({
