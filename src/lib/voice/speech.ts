@@ -10,6 +10,8 @@
  * - Sub-10ms barge-in and cancellation support.
  */
 
+import { resolveCoreBaseUrl } from '@/lib/core/config';
+
 export interface SpeechOptions {
   voice?: string;
   rate?: number;
@@ -290,13 +292,7 @@ export class SpeechPlayer {
         return null;
       }
 
-      const baseUrl =
-        options.coreBaseUrl ||
-        (typeof window !== 'undefined'
-          ? window.location.origin.includes('tauri.localhost') || window.location.origin.includes('tauri://')
-            ? 'http://127.0.0.1:8010'
-            : localStorage.getItem('potaeto_core_url')?.replace(/\/+$/, '') || ''
-          : '');
+      const baseUrl = resolveCoreBaseUrl(options.coreBaseUrl);
       const url = `${baseUrl}/v1/voice/synthesize`;
       const headers: Record<string, string> = {
         'Content-Type': 'application/json',
@@ -543,13 +539,7 @@ export class SpeechPlayer {
       return false;
     }
 
-    const baseUrl =
-      options.coreBaseUrl ||
-      (typeof window !== 'undefined'
-        ? window.location.origin.includes('tauri.localhost') || window.location.origin.includes('tauri://')
-          ? 'http://127.0.0.1:8010'
-          : localStorage.getItem('potaeto_core_url')?.replace(/\/+$/, '') || ''
-        : '');
+    const baseUrl = resolveCoreBaseUrl(options.coreBaseUrl);
     const url = `${baseUrl}/v1/voice/synthesize`;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
