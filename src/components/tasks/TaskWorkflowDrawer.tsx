@@ -598,13 +598,50 @@ export function TaskWorkflowDrawer({
                       </span>
                     </div>
                     <div>
-                      Light:{' '}
+                      Ambient Light:{' '}
                       <span className="font-mono text-[var(--foreground)] font-semibold">
                         {telemetry?.light !== null && telemetry?.light !== undefined
-                          ? `${telemetry.light}`
+                          ? `${telemetry.light} counts`
                           : 'N/A'}
                       </span>
                     </div>
+                    {telemetry?.color_hex && (
+                      <div className="flex items-center gap-1.5">
+                        Color:
+                        <span
+                          className="w-3.5 h-3.5 rounded-full border border-black/20 dark:border-white/20 inline-block shrink-0"
+                          style={{ backgroundColor: telemetry.color_hex }}
+                          title={telemetry.color_name || telemetry.color_hex}
+                        />
+                        <span className="font-mono text-[var(--foreground)] font-semibold text-[11px]">
+                          {telemetry.color_hex}
+                        </span>
+                      </div>
+                    )}
+                    {telemetry?.sound !== null && telemetry?.sound !== undefined && (
+                      <div>
+                        Sound RMS:{' '}
+                        <span className="font-mono text-[var(--foreground)] font-semibold">
+                          {telemetry.sound}
+                        </span>
+                      </div>
+                    )}
+                    {telemetry?.proximity !== null && telemetry?.proximity !== undefined && (
+                      <div>
+                        Proximity:{' '}
+                        <span className="font-mono text-[var(--foreground)] font-semibold">
+                          {telemetry.proximity}
+                        </span>
+                      </div>
+                    )}
+                    {telemetry?.robot_state && (
+                      <div>
+                        Robot State:{' '}
+                        <span className="font-mono text-emerald-600 dark:text-emerald-400 font-semibold">
+                          {telemetry.robot_state}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 </div>
               </div>

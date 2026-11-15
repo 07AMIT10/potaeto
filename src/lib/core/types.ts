@@ -175,6 +175,16 @@ export interface TelemetryData {
   pressure: number | null;
   light: number | null;
   accelerometer: [number, number, number] | number[] | null;
+  sound?: number | null;
+  proximity?: number | null;
+  gesture?: number | string | null;
+  gyroscope?: [number, number, number] | number[] | null;
+  magnetometer?: [number, number, number] | number[] | null;
+  color_rgb?: [number, number, number] | null;
+  color_hex?: string | null;
+  color_name?: string | null;
+  robot_state?: string | null;
+  raw?: Record<string, unknown> | null;
   ok?: boolean;
 }
 

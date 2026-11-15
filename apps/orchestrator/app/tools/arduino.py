@@ -118,22 +118,66 @@ def arduino_read(
                 else [float(latest["acc"]), 0.0, 0.0]
             )
 
+    press_val = float(press) if press is not None else None
+    if press_val is not None and press_val < 200.0:
+        press_val = round(press_val * 10.0, 1)
+
+    r_raw = latest.get("r")
+    g_raw = latest.get("g")
+    b_raw = latest.get("b")
+    a_raw = latest.get("a") if latest.get("a") is not None else light
+
+    color_rgb: list[int] | None = None
+    color_hex: str | None = None
+    color_name: str | None = None
+    if (
+        r_raw is not None
+        and g_raw is not None
+        and b_raw is not None
+        and a_raw is not None
+        and float(a_raw) > 0
+    ):
+        a_f = float(a_raw)
+        nr = min(255, max(0, int(round((float(r_raw) / a_f) * 255))))
+        ng = min(255, max(0, int(round((float(g_raw) / a_f) * 255))))
+        nb = min(255, max(0, int(round((float(b_raw) / a_f) * 255))))
+        color_rgb = [nr, ng, nb]
+        color_hex = f"#{nr:02x}{ng:02x}{nb:02x}"
+        max_c, min_c = max(nr, ng, nb), min(nr, ng, nb)
+        if max_c - min_c < 20:
+            color_name = "Neutral / Ambient White"
+        elif nr == max_c and nr > ng + 15 and nr > nb + 15:
+            color_name = "Warm / Reddish"
+        elif ng == max_c and ng > nr + 15 and ng > nb + 15:
+            color_name = "Greenish"
+        elif nb == max_c and nb > nr + 15 and nb > ng + 15:
+            color_name = "Bluish"
+        else:
+            color_name = "Ambient Mixed"
+
     out: dict[str, Any] = {
         "ok": True,
         "connected": True,
         "temperature": temp,
         "humidity": hum,
-        "pressure": press,
+        "pressure": press_val,
         "light": light,
         "accelerometer": acc,
         "temp": temp,
         "hum": hum,
-        "press": press,
+        "press": press_val,
         "acc": acc,
+        "sound": latest.get("snd") if latest.get("snd") is not None else latest.get("sound"),
+        "proximity": latest.get("prox") if latest.get("prox") is not None else latest.get("proximity"),
+        "gesture": latest.get("gest") if latest.get("gest") is not None else latest.get("gesture"),
+        "color_rgb": color_rgb,
+        "color_hex": color_hex,
+        "color_name": color_name,
+        "robot_state": latest.get("s") or latest.get("robot_state"),
     }
     # Pass along extra Legacy robot state if present (state, gesture, sound, etc.)
-    for key in ("state", "s", "gest", "snd", "conf", "imu"):
-        if key in latest:
+    for key in ("state", "s", "gest", "snd", "conf", "imu", "gx", "gy", "gz", "mx", "my", "mz"):
+        if key in latest and key not in out:
             out[key] = latest[key]
     return AwaitableDict(out)
 

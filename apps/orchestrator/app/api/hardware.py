@@ -23,6 +23,16 @@ class TelemetryResponse(BaseModel):
     pressure: float | None = None
     light: float | int | None = None
     accelerometer: list[float] | None = None
+    sound: int | float | None = None
+    proximity: int | None = None
+    gesture: int | str | None = None
+    gyroscope: list[float] | None = None
+    magnetometer: list[float] | None = None
+    color_rgb: list[int] | None = None
+    color_hex: str | None = None
+    color_name: str | None = None
+    robot_state: str | None = None
+    raw: dict[str, Any] | None = None
     ok: bool = True
 
 
@@ -73,13 +83,77 @@ def get_telemetry() -> TelemetryResponse:
                 else [float(latest["acc"]), 0.0, 0.0]
             )
 
+    press_val = float(press) if press is not None else None
+    # If pressure is in kPa (~90-110 kPa), convert to standard hPa (~900-1100 hPa)
+    if press_val is not None and press_val < 200.0:
+        press_val = round(press_val * 10.0, 1)
+
+    # Color processing from APDS-9960 RGBA channels
+    r_raw = latest.get("r")
+    g_raw = latest.get("g")
+    b_raw = latest.get("b")
+    a_raw = latest.get("a") if latest.get("a") is not None else light
+
+    color_rgb: list[int] | None = None
+    color_hex: str | None = None
+    color_name: str | None = None
+    if (
+        r_raw is not None
+        and g_raw is not None
+        and b_raw is not None
+        and a_raw is not None
+        and float(a_raw) > 0
+    ):
+        a_f = float(a_raw)
+        nr = min(255, max(0, int(round((float(r_raw) / a_f) * 255))))
+        ng = min(255, max(0, int(round((float(g_raw) / a_f) * 255))))
+        nb = min(255, max(0, int(round((float(b_raw) / a_f) * 255))))
+        color_rgb = [nr, ng, nb]
+        color_hex = f"#{nr:02x}{ng:02x}{nb:02x}"
+        max_c, min_c = max(nr, ng, nb), min(nr, ng, nb)
+        if max_c - min_c < 20:
+            color_name = "Neutral / Ambient White"
+        elif nr == max_c and nr > ng + 15 and nr > nb + 15:
+            color_name = "Warm / Reddish"
+        elif ng == max_c and ng > nr + 15 and ng > nb + 15:
+            color_name = "Greenish"
+        elif nb == max_c and nb > nr + 15 and nb > ng + 15:
+            color_name = "Bluish"
+        else:
+            color_name = "Ambient Mixed"
+
+    # Gyroscope [gx, gy, gz]
+    gyro = latest.get("gyroscope")
+    if gyro is None and "gx" in latest and "gy" in latest and "gz" in latest:
+        gyro = [float(latest["gx"]), float(latest["gy"]), float(latest["gz"])]
+
+    # Magnetometer [mx, my, mz]
+    mag = latest.get("magnetometer")
+    if mag is None and "mx" in latest and "my" in latest and "mz" in latest:
+        mag = [float(latest["mx"]), float(latest["my"]), float(latest["mz"])]
+
+    snd = latest.get("snd") if latest.get("snd") is not None else latest.get("sound")
+    prox = latest.get("prox") if latest.get("prox") is not None else latest.get("proximity")
+    gest = latest.get("gest") if latest.get("gest") is not None else latest.get("gesture")
+    robot_st = latest.get("s") or latest.get("robot_state")
+
     return TelemetryResponse(
         connected=connected,
         temperature=float(temp) if temp is not None else None,
         humidity=float(hum) if hum is not None else None,
-        pressure=float(press) if press is not None else None,
+        pressure=press_val,
         light=light,
         accelerometer=acc if isinstance(acc, list) else None,
+        sound=snd,
+        proximity=prox,
+        gesture=gest,
+        gyroscope=gyro if isinstance(gyro, list) else None,
+        magnetometer=mag if isinstance(mag, list) else None,
+        color_rgb=color_rgb,
+        color_hex=color_hex,
+        color_name=color_name,
+        robot_state=str(robot_st) if robot_st is not None else None,
+        raw=latest if latest else None,
         ok=True,
     )
 

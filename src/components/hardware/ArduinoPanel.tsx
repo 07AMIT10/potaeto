@@ -171,19 +171,73 @@ export function ArduinoPanel({
             <p className="text-xs text-[var(--muted)]">LPS22HB barometric pressure sensor</p>
           </div>
 
-          {/* Light Level */}
+          {/* Ambient Light & Detected Color */}
           <div
             className="card p-4 space-y-2 hover:border-potato-300 transition-colors"
             data-testid="telemetry-card-light"
           >
             <div className="flex items-center justify-between text-[var(--muted)]">
-              <span className="text-xs font-medium uppercase tracking-wider">Light Level</span>
+              <span className="text-xs font-medium uppercase tracking-wider">Light & Color</span>
               <span className="text-lg" aria-hidden>☀️</span>
             </div>
-            <div className="text-2xl font-bold text-[var(--foreground)]">
-              {telemetry?.light != null ? `${telemetry.light} lux` : '--'}
+            <div className="flex items-center justify-between">
+              <div className="text-2xl font-bold text-[var(--foreground)]">
+                {telemetry?.light != null ? `${telemetry.light} lux` : '--'}
+              </div>
+              {telemetry?.color_hex && (
+                <div className="flex items-center gap-2">
+                  <span
+                    className="w-6 h-6 rounded-lg border border-black/20 dark:border-white/20 shadow-sm"
+                    style={{ backgroundColor: telemetry.color_hex }}
+                    title={telemetry.color_name || telemetry.color_hex}
+                  />
+                  <span className="font-mono text-xs font-semibold text-[var(--foreground)]">
+                    {telemetry.color_hex}
+                  </span>
+                </div>
+              )}
             </div>
-            <p className="text-xs text-[var(--muted)]">APDS9960 gesture & ambient lux sensor</p>
+            <p className="text-xs text-[var(--muted)]">
+              {telemetry?.color_name ? `${telemetry.color_name} • ` : ''}APDS9960 RGBA optical sensor
+            </p>
+          </div>
+
+          {/* Sound Level (RMS) */}
+          <div
+            className="card p-4 space-y-2 hover:border-potato-300 transition-colors"
+            data-testid="telemetry-card-sound"
+          >
+            <div className="flex items-center justify-between text-[var(--muted)]">
+              <span className="text-xs font-medium uppercase tracking-wider">Acoustic Sound Level</span>
+              <span className="text-lg" aria-hidden>🎙️</span>
+            </div>
+            <div className="text-2xl font-bold text-[var(--foreground)]">
+              {telemetry?.sound != null ? `${telemetry.sound} RMS` : '--'}
+            </div>
+            <p className="text-xs text-[var(--muted)]">MP34DT06J PDM digital microphone</p>
+          </div>
+
+          {/* Proximity & Robot State */}
+          <div
+            className="card p-4 space-y-2 hover:border-potato-300 transition-colors"
+            data-testid="telemetry-card-proximity"
+          >
+            <div className="flex items-center justify-between text-[var(--muted)]">
+              <span className="text-xs font-medium uppercase tracking-wider">Proximity & State</span>
+              <span className="text-lg" aria-hidden>🤖</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <div className="text-xl font-bold text-[var(--foreground)]">
+                {telemetry?.proximity != null ? `${telemetry.proximity}` : '--'}
+                <span className="text-xs font-normal text-[var(--muted)] ml-1">prox</span>
+              </div>
+              {telemetry?.robot_state && (
+                <span className="px-2 py-0.5 rounded text-xs font-bold uppercase bg-potato-100 text-potato-800 dark:bg-potato-950 dark:text-potato-300">
+                  {telemetry.robot_state}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-[var(--muted)]">APDS9960 IR sensor & Robot FSM state</p>
           </div>
 
           {/* Accelerometer */}
