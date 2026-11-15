@@ -32,6 +32,7 @@ from app.api.voice import router as voice_router
 from app.api.workflows import router as workflows_router
 from app.config import Settings, get_settings
 from app.db.connection import connect_db, run_migrations
+from app.hardware.arduino import ArduinoBridge
 from app.memory.indexer import MemoryIndexer
 from app.model_selection import read_active_selection, select_providers
 from app.providers.registry import ProviderRegistry, first_model_info
@@ -40,6 +41,7 @@ from app.security.ratelimit import RateLimiter
 from app.telegram.bot import TelegramBot
 from app.telegram.client import TelegramClient
 from app.telegram.notify import send_notification
+from app.tools.arduino import set_default_bridge
 
 logger = logging.getLogger(__name__)
 
@@ -77,9 +79,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.telegram.enabled:
             bot_task = _start_telegram_bot(app)
         runner_task = _start_job_runner(app) if settings.scheduler_enabled else None
+        arduino_bridge, arduino_task = _start_arduino_bridge(app)
         try:
             yield
         finally:
+            if arduino_task is not None:
+                arduino_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await arduino_task
+            if arduino_bridge is not None:
+                await arduino_bridge.disconnect()
             if runner_task is not None:
                 runner_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -266,6 +275,15 @@ async def _close_telegram_bot(app: FastAPI) -> None:
     close = getattr(client, "close", None)
     if callable(close):
         close()
+
+
+def _start_arduino_bridge(app: FastAPI) -> tuple[ArduinoBridge, asyncio.Task]:
+    """Initialize the Arduino bridge and run its background reconnect loop."""
+    bridge = ArduinoBridge(db=app.state.db)
+    set_default_bridge(bridge)
+    app.state.arduino_bridge = bridge
+    task = asyncio.create_task(bridge.run_reconnect_loop(), name="arduino-reconnect")
+    return bridge, task
 
 
 app = create_app(get_settings())

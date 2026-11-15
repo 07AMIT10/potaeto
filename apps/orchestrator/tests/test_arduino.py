@@ -292,3 +292,59 @@ def test_malformed_serial_lines_do_not_crash():
     bridge.handle_line("[1, 2, 3]")
     bridge.handle_line("random garbage string \x00\xff")
     assert bridge.latest_telemetry == {}
+
+
+def test_legacy_table_robot_telemetry_normalization(db: sqlite3.Connection):
+    """Verify Legacy table_robot_v2 JSON line is parsed, normalized, and saved to DB."""
+    bridge = ArduinoBridge(port="/dev/null", db=db)
+    bridge.connected = True
+
+    legacy_line = json.dumps({
+        "t": 123456,
+        "state": 1,
+        "s": "IDLE",
+        "conf": 85,
+        "imu": 1,
+        "snd": 42,
+        "prox": 12,
+        "gest": 0,
+        "r": 10,
+        "g": 20,
+        "b": 30,
+        "a": 150,
+        "ax": 0.05,
+        "ay": -0.02,
+        "az": 0.98,
+        "tempC": 26.4,
+        "hum": 48.2,
+        "pressHpa": 1012.8,
+        "err": 0,
+    })
+    bridge.handle_line(legacy_line)
+
+    latest = bridge.latest_telemetry
+    assert latest["tempC"] == 26.4
+    assert latest["temp"] == 26.4
+    assert latest["pressHpa"] == 1012.8
+    assert latest["press"] == 1012.8
+    assert latest["light"] == 150
+    assert latest["accelerometer"] == [0.05, -0.02, 0.98]
+    assert latest["s"] == "IDLE"
+
+    # Verify tool read mapping
+    res = arduino_read(bridge=bridge)
+    assert res["ok"] is True
+    assert res["connected"] is True
+    assert res["temperature"] == 26.4
+    assert res["pressure"] == 1012.8
+    assert res["light"] == 150
+    assert res["accelerometer"] == [0.05, -0.02, 0.98]
+    assert res["s"] == "IDLE"
+    assert res["state"] == 1
+
+
+def test_find_available_port_fallback():
+    """Verify find_available_port handles missing devices gracefully."""
+    port = ArduinoBridge.find_available_port("/dev/nonexistent_mock_port")
+    assert port is not None
+

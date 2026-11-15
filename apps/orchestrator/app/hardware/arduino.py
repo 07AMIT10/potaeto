@@ -110,6 +110,66 @@ class ArduinoBridge:
             mapped["pattern"] = "solid"
         return mapped
 
+    # -- Serial Port Resolution & Discovery ------------------------------
+
+    @classmethod
+    def find_available_port(cls, preferred: str | None = None) -> str | None:
+        """Find the Arduino port by looking for preferred, USB VID/PID, or ACM devices.
+
+        Search order:
+        1. If preferred port exists as a character device / file, use it.
+        2. Check for canonical /dev/potaeto-arduino symlink.
+        3. Scan serial.tools.list_ports.comports() for Arduino VID (0x2341) or Nano 33 BLE description.
+        4. Scan /dev/serial/by-id/* for Arduino devices.
+        5. Fall back to /dev/ttyACM* or /dev/ttyUSB*.
+        6. Return preferred or DEFAULT_PORT fallback.
+        """
+        import glob
+        import os
+
+        if preferred and os.path.exists(preferred):
+            return preferred
+
+        if os.path.exists(DEFAULT_PORT):
+            return DEFAULT_PORT
+
+        try:
+            import serial.tools.list_ports
+
+            ports = serial.tools.list_ports.comports()
+            # 1. Match by VID: Arduino is 0x2341 (9025)
+            for p in ports:
+                vid = getattr(p, "vid", None)
+                if vid == 0x2341:
+                    return p.device
+
+            # 2. Match by description / manufacturer
+            for p in ports:
+                desc = (p.description or "").lower()
+                mfg = (getattr(p, "manufacturer", None) or "").lower()
+                if "arduino" in desc or "arduino" in mfg or "nano 33" in desc:
+                    return p.device
+        except Exception:
+            pass
+
+        # 3. Check /dev/serial/by-id
+        by_id_matches = glob.glob("/dev/serial/by-id/*Arduino*") + glob.glob(
+            "/dev/serial/by-id/*Nano*"
+        )
+        if by_id_matches:
+            return by_id_matches[0]
+
+        # 4. Fall back to /dev/ttyACM* (standard CDC ACM on Linux)
+        acm = sorted(glob.glob("/dev/ttyACM*"))
+        if acm:
+            return acm[0]
+
+        usb = sorted(glob.glob("/dev/ttyUSB*"))
+        if usb:
+            return usb[0]
+
+        return preferred or DEFAULT_PORT
+
     # -- Serial Lifecycle ------------------------------------------------
 
     async def connect(self) -> bool:
@@ -121,28 +181,49 @@ class ArduinoBridge:
         if self._connected:
             return True
 
+        import os
+        target_port = self.port
+        if not os.path.exists(target_port):
+            candidate = self.find_available_port(self.port)
+            if candidate and os.path.exists(candidate):
+                target_port = candidate
+                self.port = candidate
+
         try:
             import serial_asyncio
 
             reader, writer = await serial_asyncio.open_serial_connection(
-                url=self.port, baudrate=self.baudrate
+                url=target_port, baudrate=self.baudrate
             )
             self._reader = reader
             self._writer = writer
             self._connected = True
             self._read_task = asyncio.create_task(
-                self._reader_loop(), name=f"arduino-reader-{self.port}"
+                self._reader_loop(), name=f"arduino-reader-{target_port}"
             )
-            logger.info("Connected to Arduino on %s (%d baud)", self.port, self.baudrate)
+            logger.info("Connected to Arduino on %s (%d baud)", target_port, self.baudrate)
             return True
         except Exception as exc:  # noqa: BLE001 - graceful degradation on missing hardware
             logger.warning(
                 "Could not connect to Arduino serial on %s: %s (will degrade gracefully)",
-                self.port,
+                target_port,
                 exc,
             )
             self._connected = False
             return False
+
+    async def run_reconnect_loop(self, poll_interval: float = 3.0) -> None:
+        """Continuously monitor serial connection, attempting reconnection when down."""
+        while True:
+            try:
+                if not self._connected:
+                    await self.connect()
+                await asyncio.sleep(poll_interval)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Error in Arduino reconnect loop: %s", exc)
+                await asyncio.sleep(poll_interval)
 
     async def disconnect(self) -> None:
         """Safely close the serial connection and cancel reader loops."""
@@ -209,7 +290,26 @@ class ArduinoBridge:
                 fut.set_result(msg)
 
         # 2. Telemetry ingestion
-        if msg.get("evt") == "telemetry" or ("temp" in msg and "hum" in msg):
+        is_telemetry = (
+            msg.get("evt") == "telemetry"
+            or ("temp" in msg and "hum" in msg)
+            or ("tempC" in msg and "hum" in msg)
+            or "ax" in msg
+            or "snd" in msg
+            or "acc" in msg
+            or "state" in msg
+        )
+        if is_telemetry:
+            # Normalize fields for Legacy / Protocol v1 compatibility:
+            if "tempC" in msg and "temp" not in msg:
+                msg["temp"] = msg["tempC"]
+            if "pressHpa" in msg and "press" not in msg:
+                msg["press"] = msg["pressHpa"]
+            if "a" in msg and "light" not in msg:
+                msg["light"] = msg["a"]
+            if "ax" in msg and "ay" in msg and "az" in msg and "accelerometer" not in msg:
+                msg["accelerometer"] = [msg["ax"], msg["ay"], msg["az"]]
+
             self._latest_telemetry = msg
             evt_type = msg.get("evt", "telemetry")
             self.record_event(evt_type, msg)

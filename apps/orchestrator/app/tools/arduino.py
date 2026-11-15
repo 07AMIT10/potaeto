@@ -95,11 +95,28 @@ def arduino_read(
             "accelerometer": None,
         })
 
-    temp = latest.get("temp") if latest.get("temp") is not None else latest.get("temperature")
+    temp = (
+        latest.get("temp")
+        if latest.get("temp") is not None
+        else latest.get("tempC", latest.get("temperature"))
+    )
     hum = latest.get("hum") if latest.get("hum") is not None else latest.get("humidity")
-    press = latest.get("press") if latest.get("press") is not None else latest.get("pressure")
-    light = latest.get("light")
-    acc = latest.get("acc") if latest.get("acc") is not None else latest.get("accelerometer")
+    press = (
+        latest.get("press")
+        if latest.get("press") is not None
+        else latest.get("pressHpa", latest.get("pressure"))
+    )
+    light = latest.get("light") if latest.get("light") is not None else latest.get("a")
+    acc = latest.get("accelerometer")
+    if acc is None:
+        if "ax" in latest and "ay" in latest and "az" in latest:
+            acc = [float(latest["ax"]), float(latest["ay"]), float(latest["az"])]
+        elif "acc" in latest:
+            acc = (
+                latest["acc"]
+                if isinstance(latest["acc"], list)
+                else [float(latest["acc"]), 0.0, 0.0]
+            )
 
     out: dict[str, Any] = {
         "ok": True,
@@ -114,6 +131,10 @@ def arduino_read(
         "press": press,
         "acc": acc,
     }
+    # Pass along extra Legacy robot state if present (state, gesture, sound, etc.)
+    for key in ("state", "s", "gest", "snd", "conf", "imu"):
+        if key in latest:
+            out[key] = latest[key]
     return AwaitableDict(out)
 
 
