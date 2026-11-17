@@ -27,5 +27,7 @@ EOF
 echo "Reloading udev rules..."
 sudo udevadm control --reload-rules
 sudo udevadm trigger
+sudo chmod 666 /dev/ttyACM* 2>/dev/null || true
+sudo chmod 666 /dev/potaeto-arduino* 2>/dev/null || true
 
 echo "=== Done! Arduino will be accessible at /dev/potaeto-arduino and /dev/ttyACM* with 0666 permissions ==="
