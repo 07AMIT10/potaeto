@@ -1,0 +1,805 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { useCore } from '@/components/providers/CoreProvider';
+import type { GraphLink, GraphNode, GraphNodeType, MemoryGraphData } from '@/lib/core/types';
+
+export const TYPE_CONFIG: Record<
+  GraphNodeType,
+  { hex: string; three: number; emissive: number; label: string; bg: string }
+> = {
+  project: { hex: '#06b6d4', three: 0x06b6d4, emissive: 0x0891b2, label: 'Project', bg: 'bg-cyan-500/20 text-cyan-400 border-cyan-500/40' },
+  decision: { hex: '#10b981', three: 0x10b981, emissive: 0x059669, label: 'Decision', bg: 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40' },
+  observation: { hex: '#3b82f6', three: 0x3b82f6, emissive: 0x2563eb, label: 'Observation', bg: 'bg-blue-500/20 text-blue-400 border-blue-500/40' },
+  reflection: { hex: '#8b5cf6', three: 0x8b5cf6, emissive: 0x7c3aed, label: 'Reflection', bg: 'bg-purple-500/20 text-purple-400 border-purple-500/40' },
+  error: { hex: '#f43f5e', three: 0xf43f5e, emissive: 0xe11d48, label: 'Error', bg: 'bg-rose-500/20 text-rose-400 border-rose-500/40' },
+  pattern: { hex: '#f59e0b', three: 0xf59e0b, emissive: 0xd97706, label: 'Pattern', bg: 'bg-amber-500/20 text-amber-400 border-amber-500/40' },
+  reference: { hex: '#64748b', three: 0x64748b, emissive: 0x475569, label: 'Reference', bg: 'bg-slate-500/20 text-slate-400 border-slate-500/40' },
+};
+
+interface SimulationNode extends GraphNode {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  radius: number;
+}
+
+function checkWebGLSupport(): boolean {
+  try {
+    if (typeof window === 'undefined') return false;
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+    return Boolean(gl && gl instanceof WebGLRenderingContext);
+  } catch {
+    return false;
+  }
+}
+
+export function MemoryGraphView() {
+  const { client, online } = useCore();
+  const [data, setData] = useState<MemoryGraphData>({ nodes: [], links: [] });
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  // Visualization state
+  const [mode, setMode] = useState<'3d' | '2d'>('3d');
+  const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('all');
+  const [retractingId, setRetractingId] = useState<string | null>(null);
+
+  // Refs for 3D Three.js
+  const container3dRef = useRef<HTMLDivElement>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
+  const controlsRef = useRef<OrbitControls | null>(null);
+  const animFrameIdRef = useRef<number | null>(null);
+  const nodeMeshesRef = useRef<Map<string, THREE.Mesh>>(new Map());
+  const simulationNodesRef = useRef<SimulationNode[]>([]);
+  const isFlyingRef = useRef(false);
+  const targetCamPosRef = useRef<THREE.Vector3>(new THREE.Vector3());
+  const targetLookAtRef = useRef<THREE.Vector3>(new THREE.Vector3());
+
+  // Refs for 2D Canvas
+  const canvas2dRef = useRef<HTMLCanvasElement>(null);
+  const pan2dRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const zoom2dRef = useRef<number>(1);
+  const isDragging2dRef = useRef(false);
+  const lastMouse2dRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  // Initial WebGL capability check
+  useEffect(() => {
+    if (!checkWebGLSupport()) {
+      setMode('2d');
+    }
+  }, []);
+
+  const loadGraph = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      if (client?.getMemoryGraph) {
+        const graphData = await client.getMemoryGraph();
+        setData(graphData);
+      } else {
+        // Fallback fetch
+        const res = await fetch('/v1/memory/graph');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const graphData = await res.json();
+        setData(graphData);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to fetch memory graph');
+    } finally {
+      setLoading(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    loadGraph();
+  }, [loadGraph]);
+
+  // Compute 3D physics / layout simulation
+  useEffect(() => {
+    if (data.nodes.length === 0) {
+      simulationNodesRef.current = [];
+      return;
+    }
+
+    const n = data.nodes.length;
+    const spread = Math.max(120, Math.cbrt(n) * 45);
+
+    // Initialize 3D positions with deterministic pseudo-random distribution
+    const simNodes: SimulationNode[] = data.nodes.map((node, i) => {
+      const phi = Math.acos(-1 + (2 * i) / n);
+      const theta = Math.sqrt(n * Math.PI) * phi;
+      const r = spread * (0.4 + 0.6 * Math.sqrt((i + 1) / n));
+      const radius = 3.5 + Math.min(node.degree, 12) * 1.0;
+
+      return {
+        ...node,
+        x: r * Math.sin(phi) * Math.cos(theta),
+        y: r * Math.sin(phi) * Math.sin(theta),
+        z: r * Math.cos(phi),
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        radius,
+      };
+    });
+
+    const nodeMap = new Map<string, SimulationNode>(simNodes.map((s) => [s.id, s]));
+
+    // Pre-relax simulation iterations
+    const iterations = Math.min(75, 20 + n);
+    for (let it = 0; it < iterations; it++) {
+      // Repulsion between nodes
+      for (let i = 0; i < simNodes.length; i++) {
+        const a = simNodes[i];
+        for (let j = i + 1; j < simNodes.length; j++) {
+          const b = simNodes[j];
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const dz = b.z - a.z;
+          const distSq = dx * dx + dy * dy + dz * dz + 1.0;
+          const dist = Math.sqrt(distSq);
+          const force = 350 / distSq;
+          const fx = (dx / dist) * force;
+          const fy = (dy / dist) * force;
+          const fz = (dz / dist) * force;
+
+          a.vx -= fx;
+          a.vy -= fy;
+          a.vz -= fz;
+          b.vx += fx;
+          b.vy += fy;
+          b.vz += fz;
+        }
+      }
+
+      // Spring attraction along links
+      for (const link of data.links) {
+        const a = nodeMap.get(link.source);
+        const b = nodeMap.get(link.target);
+        if (!a || !b) continue;
+
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dz = b.z - a.z;
+        const dist = Math.sqrt(dx * dx + dy * dy + dz * dz) + 0.1;
+        const targetDist = 45;
+        const force = (dist - targetDist) * 0.05;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+        const fz = (dz / dist) * force;
+
+        a.vx += fx;
+        a.vy += fy;
+        a.vz += fz;
+        b.vx -= fx;
+        b.vy -= fy;
+        b.vz -= fz;
+      }
+
+      // Center pull & damping
+      for (const node of simNodes) {
+        node.vx -= node.x * 0.02;
+        node.vy -= node.y * 0.02;
+        node.vz -= node.z * 0.02;
+
+        node.vx *= 0.85;
+        node.vy *= 0.85;
+        node.vz *= 0.85;
+
+        node.x += node.vx;
+        node.y += node.vy;
+        node.z += node.vz;
+      }
+    }
+
+    simulationNodesRef.current = simNodes;
+  }, [data]);
+
+  // Setup Three.js WebGL 3D Scene
+  useEffect(() => {
+    if (mode !== '3d' || !container3dRef.current || simulationNodesRef.current.length === 0) {
+      return;
+    }
+
+    const container = container3dRef.current;
+    const width = container.clientWidth || 800;
+    const height = container.clientHeight || 550;
+
+    // 1. Scene & Depth Fog
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0a0f1d);
+    scene.fog = new THREE.FogExp2(0x0a0f1d, 0.0018);
+    sceneRef.current = scene;
+
+    // 2. Camera
+    const camera = new THREE.PerspectiveCamera(50, width / height, 0.1, 2000);
+    camera.position.set(0, 80, 260);
+    cameraRef.current = camera;
+
+    // 3. Renderer
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+      renderer.setSize(width, height);
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+      container.innerHTML = '';
+      container.appendChild(renderer.domElement);
+      rendererRef.current = renderer;
+    } catch {
+      setMode('2d');
+      return;
+    }
+
+    // 4. OrbitControls
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.05;
+    controls.maxDistance = 800;
+    controls.minDistance = 20;
+    controlsRef.current = controls;
+
+    // 5. Ambient & Directional Lights
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
+    scene.add(ambientLight);
+    const pointLight = new THREE.PointLight(0xffffff, 1.2, 800);
+    pointLight.position.set(100, 150, 100);
+    scene.add(pointLight);
+
+    // 6. Add Node Meshes
+    const nodeMeshes = new Map<string, THREE.Mesh>();
+    const simNodes = simulationNodesRef.current;
+    const simNodeMap = new Map<string, SimulationNode>(simNodes.map((s) => [s.id, s]));
+
+    simNodes.forEach((node) => {
+      const typeCfg = TYPE_CONFIG[node.type] || TYPE_CONFIG.observation;
+      const geo = new THREE.SphereGeometry(node.radius, 16, 16);
+      const mat = new THREE.MeshStandardMaterial({
+        color: typeCfg.three,
+        emissive: typeCfg.emissive,
+        emissiveIntensity: 0.5,
+        roughness: 0.3,
+        metalness: 0.2,
+      });
+
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.position.set(node.x, node.y, node.z);
+      mesh.userData = { nodeId: node.id };
+      scene.add(mesh);
+      nodeMeshes.set(node.id, mesh);
+    });
+    nodeMeshesRef.current = nodeMeshes;
+
+    // 7. Add Link Lines
+    const linePositions: number[] = [];
+    const lineColors: number[] = [];
+    data.links.forEach((link) => {
+      const a = simNodeMap.get(link.source);
+      const b = simNodeMap.get(link.target);
+      if (!a || !b) return;
+
+      linePositions.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      lineColors.push(0.3, 0.4, 0.5, 0.3, 0.4, 0.5);
+    });
+
+    if (linePositions.length > 0) {
+      const lineGeo = new THREE.BufferGeometry();
+      lineGeo.setAttribute('position', new THREE.Float32BufferAttribute(linePositions, 3));
+      lineGeo.setAttribute('color', new THREE.Float32BufferAttribute(lineColors, 3));
+      const lineMat = new THREE.LineBasicMaterial({
+        vertexColors: true,
+        transparent: true,
+        opacity: 0.45,
+      });
+      const linesMesh = new THREE.LineSegments(lineGeo, lineMat);
+      scene.add(linesMesh);
+    }
+
+    // 8. Raycaster for clicking nodes
+    const raycaster = new THREE.Raycaster();
+    const mouse = new THREE.Vector2();
+
+    const handleClick = (e: MouseEvent) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+
+      raycaster.setFromCamera(mouse, camera);
+      const intersects = raycaster.intersectObjects(Array.from(nodeMeshes.values()));
+
+      if (intersects.length > 0) {
+        const clickedMesh = intersects[0].object as THREE.Mesh;
+        const nid = clickedMesh.userData.nodeId;
+        const found = simNodes.find((s) => s.id === nid);
+        if (found) {
+          setSelectedNode(found);
+          flyToNode(found);
+        }
+      }
+    };
+
+    renderer.domElement.addEventListener('click', handleClick);
+
+    // 9. Resize listener
+    const handleResize = () => {
+      if (!container || !renderer || !camera) return;
+      const w = container.clientWidth;
+      const h = container.clientHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h);
+    };
+    window.addEventListener('resize', handleResize);
+
+    // 10. Animation Loop
+    let isRunning = true;
+    const animate = () => {
+      if (!isRunning) return;
+      animFrameIdRef.current = requestAnimationFrame(animate);
+
+      // Handle Fly-To animation lerp
+      if (isFlyingRef.current) {
+        camera.position.lerp(targetCamPosRef.current, 0.08);
+        controls.target.lerp(targetLookAtRef.current, 0.08);
+        if (camera.position.distanceTo(targetCamPosRef.current) < 1.0) {
+          isFlyingRef.current = false;
+        }
+      }
+
+      controls.update();
+      renderer.render(scene, camera);
+    };
+    animate();
+
+    return () => {
+      isRunning = false;
+      if (animFrameIdRef.current) cancelAnimationFrame(animFrameIdRef.current);
+      window.removeEventListener('resize', handleResize);
+      renderer.domElement.removeEventListener('click', handleClick);
+      controls.dispose();
+      renderer.dispose();
+      container.innerHTML = '';
+    };
+  }, [mode, data.links]);
+
+  // Fly-to smooth animation helper
+  const flyToNode = useCallback((node: GraphNode) => {
+    const simNode = simulationNodesRef.current.find((s) => s.id === node.id);
+    if (!simNode) return;
+
+    if (mode === '3d' && cameraRef.current && controlsRef.current) {
+      targetLookAtRef.current.set(simNode.x, simNode.y, simNode.z);
+      targetCamPosRef.current.set(simNode.x + 10, simNode.y + 15, simNode.z + 45);
+      isFlyingRef.current = true;
+    } else if (mode === '2d') {
+      pan2dRef.current = { x: -simNode.x, y: -simNode.y };
+      zoom2dRef.current = 1.3;
+      render2D();
+    }
+  }, [mode]);
+
+  // 2D Canvas Fallback Renderer
+  const render2D = useCallback(() => {
+    const canvas = canvas2dRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const width = canvas.width;
+    const height = canvas.height;
+    ctx.clearRect(0, 0, width, height);
+
+    ctx.save();
+    ctx.translate(width / 2, height / 2);
+    ctx.scale(zoom2dRef.current, zoom2dRef.current);
+    ctx.translate(pan2dRef.current.x, pan2dRef.current.y);
+
+    const simNodes = simulationNodesRef.current;
+    const nodeMap = new Map<string, SimulationNode>(simNodes.map((s) => [s.id, s]));
+
+    // Draw links
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(71, 85, 105, 0.4)';
+    data.links.forEach((link) => {
+      const a = nodeMap.get(link.source);
+      const b = nodeMap.get(link.target);
+      if (!a || !b) return;
+
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    });
+
+    // Draw nodes
+    simNodes.forEach((node) => {
+      const typeCfg = TYPE_CONFIG[node.type] || TYPE_CONFIG.observation;
+      const isSelected = selectedNode?.id === node.id;
+      const isMatch =
+        searchQuery &&
+        (node.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
+          node.id.toLowerCase().includes(searchQuery.toLowerCase()));
+
+      ctx.beginPath();
+      ctx.arc(node.x, node.y, node.radius + (isSelected ? 3 : 0), 0, Math.PI * 2);
+      ctx.fillStyle = isMatch ? '#ec4899' : typeCfg.hex;
+      ctx.fill();
+
+      if (isSelected || isMatch) {
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = '#ffffff';
+        ctx.stroke();
+      }
+
+      // Title label
+      if (isSelected || isMatch || node.degree >= 3 || simNodes.length <= 40) {
+        ctx.font = '10px ui-sans-serif, system-ui';
+        ctx.fillStyle = '#e2e8f0';
+        ctx.fillText(node.title.slice(0, 24), node.x + node.radius + 4, node.y + 3);
+      }
+    });
+
+    ctx.restore();
+  }, [data.links, selectedNode, searchQuery]);
+
+  useEffect(() => {
+    if (mode === '2d') {
+      render2D();
+    }
+  }, [mode, render2D, selectedNode, searchQuery]);
+
+  // 2D Mouse Event Handlers
+  const handle2DMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    isDragging2dRef.current = true;
+    lastMouse2dRef.current = { x: e.clientX, y: e.clientY };
+  };
+
+  const handle2DMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!isDragging2dRef.current) return;
+    const dx = e.clientX - lastMouse2dRef.current.x;
+    const dy = e.clientY - lastMouse2dRef.current.y;
+    lastMouse2dRef.current = { x: e.clientX, y: e.clientY };
+
+    pan2dRef.current.x += dx / zoom2dRef.current;
+    pan2dRef.current.y += dy / zoom2dRef.current;
+    render2D();
+  };
+
+  const handle2DMouseUp = () => {
+    isDragging2dRef.current = false;
+  };
+
+  const handle2DClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const canvas = canvas2dRef.current;
+    if (!canvas) return;
+    const rect = canvas.getBoundingClientRect();
+    const clickX = e.clientX - rect.left - canvas.width / 2;
+    const clickY = e.clientY - rect.top - canvas.height / 2;
+
+    const simX = clickX / zoom2dRef.current - pan2dRef.current.x;
+    const simY = clickY / zoom2dRef.current - pan2dRef.current.y;
+
+    const clicked = simulationNodesRef.current.find((node) => {
+      const dist = Math.hypot(node.x - simX, node.y - simY);
+      return dist <= node.radius + 5;
+    });
+
+    if (clicked) {
+      setSelectedNode(clicked);
+    }
+  };
+
+  const handle2DWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const factor = e.deltaY > 0 ? 0.9 : 1.1;
+    zoom2dRef.current = Math.min(3.0, Math.max(0.3, zoom2dRef.current * factor));
+    render2D();
+  };
+
+  const handleRetractSelected = async () => {
+    if (!selectedNode) return;
+    if (!confirm(`Are you sure you want to retract memory '${selectedNode.title}'?`)) return;
+
+    setRetractingId(selectedNode.id);
+    try {
+      if (client?.retractMemory) {
+        await client.retractMemory(selectedNode.id);
+      } else {
+        await fetch(`/v1/memory/${encodeURIComponent(selectedNode.id)}/retract`, { method: 'POST' });
+      }
+      await loadGraph();
+      setSelectedNode(null);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to retract memory');
+    } finally {
+      setRetractingId(null);
+    }
+  };
+
+  // Connected neighbors of selected node
+  const connectedLinks = selectedNode
+    ? data.links.filter((l) => l.source === selectedNode.id || l.target === selectedNode.id)
+    : [];
+
+  const neighbors = selectedNode
+    ? connectedLinks.map((link) => {
+        const isOutgoing = link.source === selectedNode.id;
+        const otherId = isOutgoing ? link.target : link.source;
+        const otherNode = data.nodes.find((n) => n.id === otherId);
+        return {
+          id: otherId,
+          title: otherNode?.title || otherId,
+          type: otherNode?.type || 'reference',
+          kind: link.kind,
+          direction: isOutgoing ? 'outgoing' : 'incoming',
+        };
+      })
+    : [];
+
+  // Filtered nodes summary
+  const visibleNodes = data.nodes.filter((n) => {
+    if (selectedTypeFilter !== 'all' && n.type !== selectedTypeFilter) return false;
+    if (searchQuery) {
+      const q = searchQuery.toLowerCase();
+      return n.title.toLowerCase().includes(q) || n.id.toLowerCase().includes(q);
+    }
+    return true;
+  });
+
+  return (
+    <div className="relative w-full rounded-2xl border border-[var(--card-border)] bg-[#0a0f1d] overflow-hidden text-slate-200">
+      {/* Control Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#0d1424] border-b border-slate-800/80">
+        <div className="flex items-center gap-2">
+          <span className="text-sm font-semibold tracking-wide text-potato-400">
+            3D Knowledge Graph
+          </span>
+          <span className="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">
+            {data.nodes.length} nodes &middot; {data.links.length} links
+          </span>
+        </div>
+
+        {/* Search input */}
+        <div className="flex items-center gap-2">
+          <input
+            type="text"
+            placeholder="Search nodes or IDs..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            className="text-xs px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700/70 focus:outline-none focus:border-potato-500 w-44 sm:w-56"
+          />
+
+          {/* Mode Switcher */}
+          <div className="flex items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800">
+            <button
+              onClick={() => setMode('3d')}
+              className={`px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
+                mode === '3d' ? 'bg-potato-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              3D WebGL
+            </button>
+            <button
+              onClick={() => setMode('2d')}
+              className={`px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
+                mode === '2d' ? 'bg-potato-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              2D Canvas
+            </button>
+          </div>
+
+          <button
+            onClick={loadGraph}
+            title="Reload graph"
+            className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
+          >
+            ↻
+          </button>
+        </div>
+      </div>
+
+      {/* Main Canvas / Viewport Area */}
+      <div className="relative h-[550px] w-full select-none">
+        {loading && (
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#0a0f1d]/80 backdrop-blur-sm">
+            <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-potato-500" />
+            <p className="mt-3 text-xs text-slate-400">Synthesizing knowledge graph...</p>
+          </div>
+        )}
+
+        {error && (
+          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center p-6 text-center">
+            <span className="text-2xl mb-2">⚠️</span>
+            <p className="text-sm text-rose-400 font-medium">{error}</p>
+            <button onClick={loadGraph} className="mt-3 btn-secondary text-xs px-3 py-1.5">
+              Retry
+            </button>
+          </div>
+        )}
+
+        {/* 3D WebGL Container */}
+        {mode === '3d' && (
+          <div
+            ref={container3dRef}
+            className="w-full h-full cursor-grab active:cursor-grabbing"
+            data-testid="webgl-container"
+          />
+        )}
+
+        {/* 2D Canvas Fallback */}
+        {mode === '2d' && (
+          <canvas
+            ref={canvas2dRef}
+            width={900}
+            height={550}
+            onMouseDown={handle2DMouseDown}
+            onMouseMove={handle2DMouseMove}
+            onMouseUp={handle2DMouseUp}
+            onClick={handle2DClick}
+            onWheel={handle2DWheel}
+            className="w-full h-full cursor-grab active:cursor-grabbing block"
+            data-testid="canvas-2d"
+          />
+        )}
+
+        {/* Category Legend Overlay */}
+        <div className="absolute bottom-3 left-3 z-10 hidden sm:flex flex-wrap items-center gap-1.5 p-2 rounded-xl bg-slate-900/85 backdrop-blur-md border border-slate-800/80 text-[11px]">
+          {Object.entries(TYPE_CONFIG).map(([typeKey, cfg]) => {
+            const count = data.nodes.filter((n) => n.type === typeKey).length;
+            return (
+              <button
+                key={typeKey}
+                onClick={() =>
+                  setSelectedTypeFilter(selectedTypeFilter === typeKey ? 'all' : typeKey)
+                }
+                className={`flex items-center gap-1.5 px-2 py-0.5 rounded-md border transition-colors ${
+                  selectedTypeFilter === typeKey
+                    ? 'border-white text-white font-semibold'
+                    : 'border-transparent text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                <span
+                  className="w-2 h-2 rounded-full"
+                  style={{ backgroundColor: cfg.hex }}
+                />
+                <span>{cfg.label}</span>
+                <span className="text-[10px] opacity-70">({count})</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Slide-Over Node Inspector Drawer */}
+        {selectedNode && (
+          <div
+            data-testid="node-inspector-drawer"
+            className="absolute top-0 right-0 bottom-0 w-80 sm:w-96 z-30 bg-[#0d1424]/95 backdrop-blur-xl border-l border-slate-800 p-5 overflow-y-auto shadow-2xl flex flex-col justify-between"
+          >
+            <div>
+              {/* Header */}
+              <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800">
+                <div>
+                  <h3 className="text-base font-bold text-slate-100 leading-snug">
+                    {selectedNode.title}
+                  </h3>
+                  <p className="text-[11px] font-mono text-slate-400 mt-1 truncate">
+                    {selectedNode.id}
+                  </p>
+                </div>
+                <button
+                  onClick={() => setSelectedNode(null)}
+                  className="p-1 rounded-lg hover:bg-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
+                  aria-label="Close drawer"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {/* Badges */}
+              <div className="flex flex-wrap gap-1.5 mt-4">
+                <span
+                  className={`text-[11px] font-medium px-2 py-0.5 rounded-full border ${
+                    TYPE_CONFIG[selectedNode.type]?.bg || 'bg-slate-800 text-slate-300'
+                  }`}
+                >
+                  {TYPE_CONFIG[selectedNode.type]?.label || selectedNode.type}
+                </span>
+
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700/50 text-amber-400 font-medium">
+                  ★ {selectedNode.importance.toFixed(2)}
+                </span>
+
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700/50 text-cyan-400 font-medium">
+                  Conf: {Math.round(selectedNode.confidence * 100)}%
+                </span>
+
+                <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700/50 text-slate-300 font-medium">
+                  Degree: {selectedNode.degree}
+                </span>
+              </div>
+
+              {/* Project Scope */}
+              <div className="mt-4 p-2.5 rounded-lg bg-slate-900/90 border border-slate-800">
+                <span className="text-[10px] text-slate-500 uppercase tracking-wider block font-semibold">
+                  Project Scope
+                </span>
+                <span className="text-xs font-mono text-slate-300">{selectedNode.project}</span>
+              </div>
+
+              {/* Connected Neighbors */}
+              <div className="mt-5">
+                <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-2">
+                  Connected Relationships ({neighbors.length})
+                </h4>
+                {neighbors.length === 0 ? (
+                  <p className="text-xs text-slate-500 italic">No direct links connected to this node.</p>
+                ) : (
+                  <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                    {neighbors.map((nb, idx) => (
+                      <div
+                        key={idx}
+                        className="flex items-center justify-between gap-2 p-2 rounded-lg bg-slate-900/60 border border-slate-800/80 hover:border-slate-700 transition-colors"
+                      >
+                        <div className="truncate flex-1">
+                          <span className="text-xs font-medium text-slate-200 block truncate">
+                            {nb.title}
+                          </span>
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            {nb.direction === 'outgoing' ? '→' : '←'} {nb.kind}
+                          </span>
+                        </div>
+                        <button
+                          onClick={() => {
+                            const target = data.nodes.find((n) => n.id === nb.id);
+                            if (target) {
+                              setSelectedNode(target);
+                              flyToNode(target);
+                            }
+                          }}
+                          className="px-2 py-1 text-[10px] rounded bg-potato-600/30 hover:bg-potato-600 text-potato-300 hover:text-white transition-colors"
+                        >
+                          Focus
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Actions Footer */}
+            <div className="pt-4 border-t border-slate-800 flex items-center justify-between gap-2 mt-4">
+              <button
+                onClick={() => flyToNode(selectedNode)}
+                className="btn-secondary text-xs px-3 py-1.5 flex-1"
+              >
+                Fly To Node
+              </button>
+
+              <button
+                onClick={handleRetractSelected}
+                disabled={retractingId === selectedNode.id}
+                className="px-3 py-1.5 text-xs rounded-lg bg-rose-500/20 text-rose-400 hover:bg-rose-500 hover:text-white border border-rose-500/30 transition-colors disabled:opacity-50"
+              >
+                {retractingId === selectedNode.id ? 'Retracting...' : 'Retract Memory'}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export default MemoryGraphView;

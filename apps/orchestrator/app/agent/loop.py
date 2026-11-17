@@ -39,7 +39,9 @@ from app.tools.arduino import ArduinoTools
 from app.tools.lens_mcp import LensResearchTools
 from app.tools.monitor import MonitorTools
 from app.tools.registry import ApprovalRequiredError, ToolRegistry
+from app.tools.robot import RobotTools
 from app.tools.run_command import run_command
+from app.tools.vision import VisionTools
 
 logger = logging.getLogger(__name__)
 
@@ -258,12 +260,14 @@ class AgentLoop:
         else:
             if tools is None:
                 # Memory governance, read-only host/network monitors, Lens MCP research,
-                # Arduino hardware controls, and sandboxed run_command (approval-gated).
+                # Arduino hardware controls, robot embodiment, and sandboxed run_command (approval-gated).
                 self.tools = {
                     **MemoryTools(db, default_scope=self.memory_scope).as_tool_map(),
                     **MonitorTools(db).as_tool_map(),
                     **LensResearchTools().as_tool_map(),
                     **ArduinoTools().as_tool_map(),
+                    **RobotTools().as_tool_map(),
+                    **VisionTools().as_tool_map(),
                     "run_command": run_command,
                 }
             else:

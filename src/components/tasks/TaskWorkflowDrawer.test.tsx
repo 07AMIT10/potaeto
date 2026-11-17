@@ -224,4 +224,28 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     fireEvent.click(dialog);
     expect(handleClose).toHaveBeenCalledTimes(1);
   });
+
+  it('switches to Visual DAG tab and renders interactive DAG canvas', async () => {
+    render(<TaskWorkflowDrawer isOpen={true} onClose={() => {}} pollIntervalMs={60000} />);
+
+    const dagTab = screen.getByTestId('tab-dag');
+    fireEvent.click(dagTab);
+
+    expect(screen.getByTestId('dag-tab-content')).toBeInTheDocument();
+    expect(screen.getByTestId('workflow-canvas')).toBeInTheDocument();
+    expect(screen.getByText(/Kahn Cycle Check: 0 cycles/i)).toBeInTheDocument();
+  });
+
+  it('switches to Active Swarms & Tasks tab and renders subagent roster & lease health', async () => {
+    render(<TaskWorkflowDrawer isOpen={true} onClose={() => {}} pollIntervalMs={60000} />);
+
+    const swarmsTab = screen.getByTestId('tab-swarms');
+    fireEvent.click(swarmsTab);
+
+    expect(screen.getByTestId('swarms-tab-content')).toBeInTheDocument();
+    expect(screen.getByText(/Host Semaphore: 2 slots/i)).toBeInTheDocument();
+    expect(screen.getByText(/sub_research/i)).toBeInTheDocument();
+    expect(screen.getByText(/sub_coder/i)).toBeInTheDocument();
+    expect(screen.getByText(/Disconnect-Resilient SQLite Engine/i)).toBeInTheDocument();
+  });
 });

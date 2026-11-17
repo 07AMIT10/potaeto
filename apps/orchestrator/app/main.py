@@ -15,6 +15,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.agent.factory import build_agent_loop, choices_from_state
 from app.agent.loop import TurnQueue
+from app.agent.swarm import SwarmCoordinator
+from app.agent.tasks import TaskEngine
 from app.api.admin import router as admin_router
 from app.api.approvals import router as approvals_router
 from app.api.auth import router as auth_router
@@ -27,12 +29,16 @@ from app.api.jobs import router as jobs_router
 from app.api.memory import router as memory_router
 from app.api.models import router as models_router
 from app.api.monitor import router as monitor_router
+from app.api.robot import router as robot_router
 from app.api.sync import router as sync_router
+from app.api.tasks import router as tasks_router
+from app.api.vision import router as vision_router
 from app.api.voice import router as voice_router
 from app.api.workflows import router as workflows_router
 from app.config import Settings, get_settings
 from app.db.connection import connect_db, run_migrations
 from app.hardware.arduino import ArduinoBridge
+from app.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
 from app.memory.indexer import MemoryIndexer
 from app.model_selection import read_active_selection, select_providers
 from app.providers.registry import ProviderRegistry, first_model_info
@@ -74,21 +80,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await _initialize_agent_state(app)
+        if getattr(app.state, "task_engine", None) is None or app.state.task_engine.conn != app.state.db:
+            app.state.task_engine = TaskEngine(app.state.db, swarm_coordinator=app.state.swarm_coordinator)
+        app.state.task_engine.recover_orphans()
         index_task = _start_memory_indexer(app)
         bot_task = None
         if settings.telegram.enabled:
             bot_task = _start_telegram_bot(app)
         runner_task = _start_job_runner(app) if settings.scheduler_enabled else None
-        arduino_bridge, arduino_task = _start_arduino_bridge(app)
+        robot_bridge, robot_task = _start_robot_bridge(app)
         try:
             yield
         finally:
-            if arduino_task is not None:
-                arduino_task.cancel()
+            if robot_task is not None:
+                robot_task.cancel()
                 with suppress(asyncio.CancelledError):
-                    await arduino_task
-            if arduino_bridge is not None:
-                await arduino_bridge.disconnect()
+                    await robot_task
+            if robot_bridge is not None:
+                await robot_bridge.disconnect()
             if runner_task is not None:
                 runner_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -140,6 +149,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.scheduler = Scheduler(db)
     app.state.job_runner = None
     app.state.job_notify_client = None
+    app.state.swarm_coordinator = SwarmCoordinator()
+    app.state.task_engine = TaskEngine(db, swarm_coordinator=app.state.swarm_coordinator)
 
     install_error_handlers(app)
     app.include_router(health_router)
@@ -151,11 +162,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(memory_router)
     app.include_router(chat_router)
     app.include_router(voice_router)
+    app.include_router(vision_router)
     app.include_router(approvals_router)
     app.include_router(hardware_router)
+    app.include_router(robot_router)
     app.include_router(monitor_router)
     app.include_router(workflows_router)
     app.include_router(executive_router)
+    app.include_router(tasks_router)
     return app
 
 
@@ -277,13 +291,16 @@ async def _close_telegram_bot(app: FastAPI) -> None:
         close()
 
 
-def _start_arduino_bridge(app: FastAPI) -> tuple[ArduinoBridge, asyncio.Task]:
-    """Initialize the Arduino bridge and run its background reconnect loop."""
-    bridge = ArduinoBridge(db=app.state.db)
-    set_default_bridge(bridge)
-    app.state.arduino_bridge = bridge
-    task = asyncio.create_task(bridge.run_reconnect_loop(), name="arduino-reconnect")
-    return bridge, task
+def _start_robot_bridge(app: FastAPI) -> tuple[UnifiedRobotBridge, asyncio.Task]:
+    """Initialize the Unified Robot bridge (USB + BLE) and run its reconnect loop."""
+    usb_bridge = ArduinoBridge(db=app.state.db)
+    set_default_bridge(usb_bridge)
+    app.state.arduino_bridge = usb_bridge
+    unified_bridge = UnifiedRobotBridge(usb_bridge=usb_bridge, db=app.state.db)
+    set_unified_bridge(unified_bridge)
+    app.state.unified_robot_bridge = unified_bridge
+    task = asyncio.create_task(unified_bridge.run_reconnect_loop(), name="robot-reconnect")
+    return unified_bridge, task
 
 
 app = create_app(get_settings())

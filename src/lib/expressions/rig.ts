@@ -41,6 +41,8 @@ const IDLE_RIG: FaceRigParams = {
   sparkle: false,
 };
 
+export const DEFAULT_FACE_RIG: FaceRigParams = { ...IDLE_RIG };
+
 const RIG_BY_STATE: Record<ExpressionState, FaceRigParams> = {
   idle: { ...IDLE_RIG },
 

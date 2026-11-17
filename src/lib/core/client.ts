@@ -16,6 +16,7 @@ import type {
   CatalogModel,
   ChatStreamInput,
   ConversationInfo,
+  MemoryGraphData,
   MemoryItem,
   MemoryStatus,
   ModelCatalog,
@@ -115,6 +116,15 @@ interface WireTelemetryResponse {
   pressure: number | null;
   light: number | null;
   accelerometer: [number, number, number] | number[] | null;
+  sound?: number | null;
+  proximity?: number | null;
+  gesture?: number | string | null;
+  robot_state?: string | null;
+  s_pan?: number | null;
+  s_tilt?: number | null;
+  s_wave?: number | null;
+  is_waving?: boolean | null;
+  transport?: string | null;
   ok?: boolean;
 }
 
@@ -208,6 +218,11 @@ export class CoreClient {
     return list.map(normalizeMemory);
   }
 
+  /** Fetch unified 3D/2D knowledge graph nodes and links. */
+  async getMemoryGraph(): Promise<MemoryGraphData> {
+    return this.requestJson<MemoryGraphData>('/v1/memory/graph');
+  }
+
   /** Retract a memory so it no longer influences retrieval or prompts. */
   async retractMemory(memoryId: string): Promise<void> {
     await this.requestJson<unknown>(`/v1/memory/${encodeURIComponent(memoryId)}/retract`, {
@@ -262,7 +277,7 @@ export class CoreClient {
     return res.json();
   }
 
-  /** Fetch the latest sensor telemetry readings from Arduino. */
+  /** Fetch the latest sensor and robot telemetry readings from Arduino / Robot. */
   async getTelemetry(): Promise<TelemetryData> {
     const res = await this.requestJson<WireTelemetryResponse>('/v1/hardware/telemetry');
     return {
@@ -272,6 +287,15 @@ export class CoreClient {
       pressure: res.pressure ?? null,
       light: res.light ?? null,
       accelerometer: res.accelerometer ?? null,
+      ...(res.sound !== undefined ? { sound: res.sound } : {}),
+      ...(res.proximity !== undefined ? { proximity: res.proximity } : {}),
+      ...(res.gesture !== undefined ? { gesture: res.gesture } : {}),
+      ...(res.robot_state !== undefined ? { robot_state: res.robot_state } : {}),
+      ...(res.s_pan !== undefined ? { s_pan: res.s_pan } : {}),
+      ...(res.s_tilt !== undefined ? { s_tilt: res.s_tilt } : {}),
+      ...(res.s_wave !== undefined ? { s_wave: res.s_wave } : {}),
+      ...(res.is_waving !== undefined ? { is_waving: res.is_waving } : {}),
+      ...(res.transport !== undefined ? { transport: res.transport } : {}),
       ok: res.ok ?? true,
     };
   }
@@ -286,6 +310,62 @@ export class CoreClient {
     return this.requestJson<{ ok: boolean; error?: string }>('/v1/hardware/led', {
       method: 'POST',
       body: JSON.stringify({ r, g, b, pattern }),
+    });
+  }
+
+  /** Trigger head pitch nod gesture on the physical desk robot. */
+  async robotNod(
+    count: number = 1,
+    angle: number = 25,
+    durationMs: number = 400
+  ): Promise<{ ok: boolean; error?: string; action?: string; transport?: string }> {
+    return this.requestJson('/v1/hardware/nod', {
+      method: 'POST',
+      body: JSON.stringify({ count, angle, duration_ms: durationMs }),
+    });
+  }
+
+  /** Trigger expressive arm wave gesture on the physical desk robot. */
+  async robotWave(
+    count: number = 3,
+    durationMs: number = 800
+  ): Promise<{ ok: boolean; error?: string; action?: string; transport?: string }> {
+    return this.requestJson('/v1/hardware/wave', {
+      method: 'POST',
+      body: JSON.stringify({ count, duration_ms: durationMs }),
+    });
+  }
+
+  /** Orient the physical robot head to specified yaw (pan) and pitch (tilt) in degrees. */
+  async robotLookAt(
+    pan: number = 90,
+    tilt: number = 90,
+    durationMs: number = 500
+  ): Promise<{ ok: boolean; error?: string; action?: string; transport?: string }> {
+    return this.requestJson('/v1/hardware/look_at', {
+      method: 'POST',
+      body: JSON.stringify({ pan, tilt, duration_ms: durationMs }),
+    });
+  }
+
+  /** Trigger affective cognitive state expression on desk robot. */
+  async robotExpress(
+    state: string,
+    durationMs?: number
+  ): Promise<{ ok: boolean; error?: string; action?: string; transport?: string }> {
+    return this.requestJson('/v1/hardware/express', {
+      method: 'POST',
+      body: JSON.stringify({ state, duration_ms: durationMs }),
+    });
+  }
+
+  /** Play a recognizable chime on the robot piezo buzzer. */
+  async robotChime(
+    melody: string = 'ping'
+  ): Promise<{ ok: boolean; error?: string; action?: string; transport?: string }> {
+    return this.requestJson('/v1/hardware/chime', {
+      method: 'POST',
+      body: JSON.stringify({ melody }),
     });
   }
 

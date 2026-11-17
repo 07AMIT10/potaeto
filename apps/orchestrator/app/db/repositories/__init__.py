@@ -17,6 +17,7 @@ from app.db.repositories.sync import (
     SyncChange,
     SyncRepo,
 )
+from app.db.repositories.tasks import TaskRepo, TaskStepRepo, WorkflowDefinitionRepo
 from app.db.repositories.tool_calls import ToolCall, ToolCallRepo
 from app.db.repositories.usage import ProviderUsage, UsageRepo
 from app.db.repositories.users import User, UserRepo
@@ -43,10 +44,13 @@ __all__ = [
     "ProviderUsage",
     "SyncChange",
     "SyncRepo",
+    "TaskRepo",
+    "TaskStepRepo",
     "ToolCall",
     "ToolCallRepo",
     "UsageRepo",
     "User",
     "UserRepo",
+    "WorkflowDefinitionRepo",
     "new_id",
 ]

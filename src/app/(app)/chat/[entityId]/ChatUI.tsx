@@ -3,6 +3,7 @@
 import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import Link from 'next/link';
 import { useCore } from '@/components/providers/CoreProvider';
+import { resolveCoreBaseUrl } from '@/lib/core/config';
 import { ulid } from '@/lib/core/ulid';
 import { ChatBase, type ChatMessage } from '@/components/chat/ChatBase';
 import { QuickReplies } from '@/components/QuickReplies';
@@ -21,6 +22,7 @@ import { VoiceAmbientOrb } from '@/components/chat/VoiceAmbientOrb';
 import { useExpression } from '@/lib/expressions/useExpression';
 import { useTalkingMouth } from '@/lib/expressions/useTalkingMouth';
 import { TaskWorkflowDrawer } from '@/components/tasks/TaskWorkflowDrawer';
+import { VisionCompanionHUD } from '@/components/chat/VisionCompanionHUD';
 import { VoiceStudioModal } from '@/components/chat/VoiceStudioModal';
 import {
   ServerConnectionModal,
@@ -209,6 +211,21 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const [speechSpeed, setSpeechSpeed] = useState<number>(1.0);
   const [isVoiceStudioOpen, setIsVoiceStudioOpen] = useState<boolean>(false);
   const [isServerSettingsOpen, setIsServerSettingsOpen] = useState<boolean>(false);
+  const [isVisionHUDOpen, setIsVisionHUDOpen] = useState<boolean>(false);
+  const [hudScreenPosition, setHudScreenPosition] = useState<{ x: number; y: number } | null>(null);
+
+  const mascot3DGazeTarget = useMemo(() => {
+    if (!hudScreenPosition || typeof window === 'undefined') return null;
+    const gx = (hudScreenPosition.x / window.innerWidth) * 2 - 1;
+    const gy = -((hudScreenPosition.y / window.innerHeight) * 2 - 1);
+    return { x: Math.max(-1, Math.min(1, gx)), y: Math.max(-1, Math.min(1, gy)) };
+  }, [hudScreenPosition]);
+
+  const handleVisionAnalyze = useCallback((result: { description: string }) => {
+    if (result.description) {
+      setInput((prev) => (prev ? `${prev}\n[Vision: ${result.description}]` : `Look at this: ${result.description}`));
+    }
+  }, []);
 
   // A message that is cached/queued but has no assistant answer yet. The
   // banner lets the user retry the turn after reconnecting instead of leaving
@@ -781,6 +798,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
                 expression={voiceExpression.state}
                 mouthOpenOverride={voiceMouthOpen}
                 isTalking={streaming || isSpeaking}
+                targetGaze={mascot3DGazeTarget}
                 height={220}
                 className="w-full max-w-xs drop-shadow-xl"
               />
@@ -845,6 +863,18 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
                   className="flex-1 px-4 py-1.5 bg-transparent text-sm outline-none text-[var(--foreground)] placeholder:text-[var(--muted)]"
                 />
                 <button
+                  type="button"
+                  onClick={() => setIsVisionHUDOpen((prev) => !prev)}
+                  title="Toggle Vision HUD"
+                  aria-label="Toggle Vision HUD"
+                  className="p-1.5 rounded-full text-[var(--muted)] hover:text-potato-500 hover:bg-potato-500/10 transition-colors flex items-center justify-center shrink-0"
+                >
+                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" />
+                  </svg>
+                </button>
+                <button
                   type="submit"
                   disabled={loading || !input.trim()}
                   name="Send"
@@ -873,6 +903,8 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
           onRegenerate={regenerate}
           onSpeak={(text) => { void speechPlayer.speak(text, { voice: selectedVoice }); }}
           headerContent={headerContent}
+          onToggleVision={() => setIsVisionHUDOpen((prev) => !prev)}
+          hudPosition={hudScreenPosition}
           aboveMessages={
             <MoodTimeline messages={messages} onClickMessage={scrollToMessage} />
           }
@@ -917,6 +949,14 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
           onResolve={handleResolveApproval}
         />
       )}
+
+      <VisionCompanionHUD
+        isOpen={isVisionHUDOpen}
+        onClose={() => setIsVisionHUDOpen(false)}
+        onPositionChange={setHudScreenPosition}
+        onAnalyze={handleVisionAnalyze}
+        coreBaseUrl={client?.getBaseUrl ? client.getBaseUrl() : resolveCoreBaseUrl()}
+      />
 
       <TaskWorkflowDrawer
         isOpen={isExecutiveDrawerOpen}

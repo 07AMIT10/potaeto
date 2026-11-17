@@ -61,6 +61,16 @@ class ExecutiveService:
         # 1. System vitals
         vitals = self.monitor_tools.system_health()
 
+        # Telemetry ingestion from hardware bridge if active
+        telemetry: dict[str, Any] = {}
+        try:
+            from app.tools.arduino import get_default_bridge
+            bridge = get_default_bridge()
+            if bridge and bridge.is_connected:
+                telemetry = getattr(bridge, "latest_telemetry", {})
+        except Exception:
+            telemetry = {}
+
         # 2. Unapproved actions (pending approvals)
         pending_approvals = self.approval_repo.list_pending()
 
@@ -100,6 +110,18 @@ class ExecutiveService:
         briefing_lines.append(f"- **CPU Temperature:** {f'{cpu_temp:.1f}°C' if cpu_temp is not None else 'N/A'}")
         briefing_lines.append(f"- **Disk Usage:** {f'{disk_pct:.1f}%' if disk_pct is not None else 'N/A'}")
         briefing_lines.append("")
+
+        if telemetry:
+            briefing_lines.append("## Environmental Telemetry")
+            if "temperature" in telemetry and telemetry["temperature"] is not None:
+                briefing_lines.append(f"- **Ambient Temperature:** {telemetry['temperature']}°C")
+            if "humidity" in telemetry and telemetry["humidity"] is not None:
+                briefing_lines.append(f"- **Humidity:** {telemetry['humidity']}%")
+            if "sound" in telemetry and telemetry["sound"] is not None:
+                briefing_lines.append(f"- **Sound Level:** {telemetry['sound']} dB")
+            if "robot_state" in telemetry and telemetry["robot_state"] is not None:
+                briefing_lines.append(f"- **Robot State:** {telemetry['robot_state']}")
+            briefing_lines.append("")
 
         briefing_lines.append("## Pending Approvals (Requires Action)")
         if pending_approvals:
@@ -145,6 +167,7 @@ class ExecutiveService:
             "briefing": briefing_text,
             "generated_at": timestamp_str,
             "vitals": vitals,
+            "telemetry": telemetry,
             "pending_approvals_count": len(pending_approvals),
             "pending_approvals": pending_approvals,
             "active_tasks_count": len(active_tasks),
@@ -161,6 +184,134 @@ class ExecutiveService:
                 }
                 for m in high_importance_memories
             ],
+        }
+
+    def garden_transcripts(
+        self,
+        user_id: str = "u_local",
+        *,
+        conversation_id: str | None = None,
+        limit: int = 50,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Compacts raw transcripts into structured memories and consolidates them."""
+        # 1. Fetch raw messages
+        if conversation_id:
+            rows = self.conn.execute(
+                """
+                SELECT id, conversation_id, role, content, created_at
+                FROM messages
+                WHERE (user_id = ? OR user_id = 'u_local') AND conversation_id = ? AND deleted = 0
+                ORDER BY seq ASC
+                LIMIT ?
+                """,
+                (user_id, conversation_id, limit),
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT id, conversation_id, role, content, created_at
+                FROM messages
+                WHERE (user_id = ? OR user_id = 'u_local') AND deleted = 0
+                ORDER BY seq DESC
+                LIMIT ?
+                """,
+                (user_id, limit),
+            ).fetchall()
+
+        messages = list(reversed(rows)) if not conversation_id else list(rows)
+
+        # 2. Extract structured candidate facts/decisions/observations
+        candidates: list[dict[str, Any]] = []
+        for msg in messages:
+            content = str(msg["content"] or "")
+            role = str(msg["role"] or "")
+            conv_id = str(msg["conversation_id"])
+            msg_id = str(msg["id"])
+
+            lines = [l.strip() for l in content.split("\n") if l.strip()]
+            for line in lines:
+                lower = line.lower()
+                # Decision heuristics
+                if any(k in lower for k in ("decision:", "we decided", "decided to", "we choose", "we chose", "switching to")):
+                    candidates.append({
+                        "kind": "decision",
+                        "content": line,
+                        "source_ref": f"{conv_id}:{msg_id}",
+                    })
+                # Preference / Fact heuristics
+                elif any(k in lower for k in ("i prefer", "always use", "never use", "prefers", "configured to", "user prefers")):
+                    candidates.append({
+                        "kind": "fact",
+                        "content": line,
+                        "source_ref": f"{conv_id}:{msg_id}",
+                    })
+                # Error / Bug observation heuristics
+                elif any(k in lower for k in ("error:", "bug:", "failed with", "traceback", "exception:")):
+                    candidates.append({
+                        "kind": "observation",
+                        "content": line,
+                        "source_ref": f"{conv_id}:{msg_id}",
+                    })
+
+        # If conversation turns exist but no explicit keyword matched, create synthesized topic observation
+        if not candidates and len(messages) >= 2:
+            first_user = next((m for m in messages if m["role"] == "user"), None)
+            if first_user:
+                topic = str(first_user["content"] or "").split("\n")[0][:120]
+                candidates.append({
+                    "kind": "observation",
+                    "content": f"Discussion in conversation {messages[0]['conversation_id']}: {topic}",
+                    "source_ref": f"{messages[0]['conversation_id']}:{first_user['id']}",
+                })
+
+        # 3. Insert new memories unless dry_run
+        created_memories: list[dict[str, Any]] = []
+        if not dry_run and candidates:
+            from app.memory.service import MemoryService
+            mem_svc = MemoryService(self.conn)
+
+            for cand in candidates:
+                # Check for duplicate
+                existing = mem_svc.search(user_id, cand["content"][:40], limit=1)
+                is_duplicate = False
+                if existing:
+                    for ex in existing:
+                        if ex.content.strip() == cand["content"].strip():
+                            is_duplicate = True
+                            break
+                if not is_duplicate:
+                    new_mem = mem_svc.add(
+                        user_id=user_id,
+                        entity_id=None,
+                        kind=cand["kind"],
+                        content=cand["content"],
+                        source="gardener",
+                        source_ref=cand.get("source_ref"),
+                        confidence=0.85,
+                        scope="global",
+                        sensitivity="normal",
+                        user_confirmed=False,
+                    )
+                    created_memories.append({
+                        "id": new_mem.id,
+                        "kind": new_mem.kind,
+                        "content": new_mem.content,
+                        "confidence": new_mem.confidence,
+                    })
+
+        # 4. Consolidate candidate memories
+        consolidation = self.consolidate_memories(user_id=user_id)
+
+        return {
+            "status": "completed",
+            "messages_processed": len(messages),
+            "candidates_extracted": len(candidates),
+            "memories_created_count": len(created_memories),
+            "memories_created": created_memories,
+            "clusters_analyzed": consolidation.get("clusters_count", 0),
+            "contradictions_found": len(consolidation.get("contradictions", [])),
+            "gardened_at": datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC"),
         }
 
     def consolidate_memories(

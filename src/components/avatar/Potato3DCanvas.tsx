@@ -10,6 +10,7 @@ import type { ExpressionState } from '@/lib/expressions/types';
 export interface Potato3DCanvasHandle {
   nod: (durationMs?: number) => void;
   reactBargeIn: (durationMs?: number) => void;
+  wave: (durationMs?: number) => void;
   getAvatar: () => PotatoAvatar3D | null;
 }
 
@@ -24,6 +25,11 @@ export interface Potato3DCanvasProps {
   onPoke?: () => void;
   duplexNodTrigger?: number;
   duplexBargeInTrigger?: number;
+  duplexWaveTrigger?: number;
+  robotPan?: number;
+  robotTilt?: number;
+  isRobotWaving?: boolean;
+  targetGaze?: { x: number; y: number } | null;
   onAvatarReady?: (avatar: PotatoAvatar3D) => void;
 }
 
@@ -77,6 +83,11 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       onPoke,
       duplexNodTrigger,
       duplexBargeInTrigger,
+      duplexWaveTrigger,
+      robotPan,
+      robotTilt,
+      isRobotWaving,
+      targetGaze,
       onAvatarReady,
     }: Potato3DCanvasProps,
     ref
@@ -84,6 +95,8 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
     const containerRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const avatarRef = useRef<PotatoAvatar3D | null>(null);
+    const totalTimeRef = useRef<number>(0);
+    const waveEndTimeRef = useRef<number>(0);
     const [hasWebGL, setHasWebGL] = useState(() => checkWebGLSupport());
 
     useImperativeHandle(
@@ -94,6 +107,9 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
         },
         reactBargeIn: (durationMs?: number) => {
           avatarRef.current?.reactBargeIn(durationMs);
+        },
+        wave: (durationMs?: number) => {
+          waveEndTimeRef.current = totalTimeRef.current + (durationMs ? durationMs / 1000 : 1.2);
         },
         getAvatar: () => avatarRef.current,
       }),
@@ -117,9 +133,35 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       }
     }, [duplexBargeInTrigger]);
 
+    const prevWaveRef = useRef(duplexWaveTrigger);
+    useEffect(() => {
+      if (duplexWaveTrigger !== undefined && duplexWaveTrigger !== prevWaveRef.current) {
+        waveEndTimeRef.current = totalTimeRef.current + 1.2;
+        prevWaveRef.current = duplexWaveTrigger;
+      }
+    }, [duplexWaveTrigger]);
+
     // References for live props inside the render loop
-    const propsRef = useRef({ expression, mouthOpenOverride, isTalking, onPoke });
-    propsRef.current = { expression, mouthOpenOverride, isTalking, onPoke };
+    const propsRef = useRef({
+      expression,
+      mouthOpenOverride,
+      isTalking,
+      onPoke,
+      robotPan,
+      robotTilt,
+      isRobotWaving,
+      targetGaze,
+    });
+    propsRef.current = {
+      expression,
+      mouthOpenOverride,
+      isTalking,
+      onPoke,
+      robotPan,
+      robotTilt,
+      isRobotWaving,
+      targetGaze,
+    };
 
   useEffect(() => {
     if (!checkWebGLSupport()) {
@@ -236,6 +278,15 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       triggerHapticPoke();
       propsRef.current.onPoke?.();
       try {
+        fetch('/v1/hardware/express', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: 'curious' }),
+        }).catch(() => {});
+      } catch {
+        // Fallback in headless / offline environments
+      }
+      try {
         canvas.setPointerCapture(e.pointerId);
       } catch {
         // Pointer capture fallback
@@ -294,9 +345,21 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       animId = requestAnimationFrame(animate);
       const dt = clock.getDelta();
       totalTime += dt;
+      totalTimeRef.current = totalTime;
       const state = physics.update(dt);
 
-      const { expression: expr, mouthOpenOverride: mouthOpen, isTalking: talking } = propsRef.current;
+      if (propsRef.current.targetGaze && !isPointerDown) {
+        physics.setTargetGaze(propsRef.current.targetGaze.x, propsRef.current.targetGaze.y);
+      }
+
+      const {
+        expression: expr,
+        mouthOpenOverride: mouthOpen,
+        isTalking: talking,
+        robotPan,
+        robotTilt,
+        isRobotWaving,
+      } = propsRef.current;
       const reactions = avatar.updateReactions(dt);
 
       // Talking bounce & expressive head tilts
@@ -310,12 +373,22 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
         talkingTiltX = Math.sin(totalTime * 11) * 0.018;
       }
 
-      // Apply physics state + talking offsets + duplex reactions (nod pitch & barge-in tilt)
+      // Mascot orientation mirrors physical robot telemetry yaw/pitch (s_pan, s_tilt)
+      let panRad = 0;
+      let tiltRad = 0;
+      if (robotPan !== undefined && robotPan !== null) {
+        panRad = THREE.MathUtils.degToRad(robotPan - 90);
+      }
+      if (robotTilt !== undefined && robotTilt !== null) {
+        tiltRad = THREE.MathUtils.degToRad(robotTilt - 90);
+      }
+
+      // Apply physics state + talking offsets + duplex reactions + physical robot orientation
       avatar.group.position.y = talkingBounceY;
       avatar.group.scale.set(state.scale.x, state.scale.y, state.scale.z);
       avatar.group.rotation.set(
-        state.rotation.x + talkingTiltX + reactions.nodPitchX,
-        state.rotation.y,
+        state.rotation.x + talkingTiltX + reactions.nodPitchX + tiltRad,
+        state.rotation.y + panRad,
         state.rotation.z + talkingTiltZ + reactions.bargeInTiltZ
       );
       avatar.setBlink(state.blinkFactor);
@@ -324,8 +397,11 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       // Sprout springiness secondary animation with inertia
       avatar.updateSprout(dt, state.rotation.z + talkingTiltZ + reactions.bargeInTiltZ);
 
-      // Cute arm gestures
-      if (talking && !reactions.bargeInActive) {
+      // Cute arm gestures (physical wave gesture triggers on-screen wave gesture)
+      const isWaving = Boolean(isRobotWaving || totalTime < waveEndTimeRef.current);
+      if (isWaving) {
+        avatar.setArmGesture('wave', totalTime);
+      } else if (talking && !reactions.bargeInActive) {
         avatar.setArmGesture('talking', totalTime);
       } else {
         avatar.setArmGesture('idle', totalTime);
@@ -406,9 +482,23 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
     const avatarPx = typeof height === 'number' ? Math.min(height, 240) : 220;
     return (
       <div
-        className={`flex items-center justify-center p-4 ${className}`}
+        className={`flex items-center justify-center p-4 cursor-pointer select-none ${className}`}
         style={{ width, height }}
         data-testid="potato-2d-fallback"
+        onClick={() => {
+          if (!interactive) return;
+          triggerHapticPoke();
+          onPoke?.();
+          try {
+            fetch('/v1/hardware/express', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ state: 'curious' }),
+            }).catch(() => {});
+          } catch {
+            // Fallback
+          }
+        }}
       >
         <AvatarFace
           template="potato"

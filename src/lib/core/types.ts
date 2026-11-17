@@ -168,6 +168,45 @@ export interface MemoryItem {
   updatedAt: string;
 }
 
+export type GraphNodeType =
+  | 'project'
+  | 'decision'
+  | 'observation'
+  | 'reflection'
+  | 'error'
+  | 'pattern'
+  | 'reference';
+
+export type GraphLinkKind =
+  | 'references'
+  | 'parent'
+  | 'causes'
+  | 'supersedes'
+  | 'contradicts'
+  | 'derived-from';
+
+export interface GraphNode {
+  id: string;
+  title: string;
+  type: GraphNodeType;
+  importance: number;
+  confidence: number;
+  degree: number;
+  project: string;
+  content?: string;
+}
+
+export interface GraphLink {
+  source: string;
+  target: string;
+  kind: GraphLinkKind;
+}
+
+export interface MemoryGraphData {
+  nodes: GraphNode[];
+  links: GraphLink[];
+}
+
 export interface TelemetryData {
   connected: boolean;
   temperature: number | null;
@@ -184,6 +223,11 @@ export interface TelemetryData {
   color_hex?: string | null;
   color_name?: string | null;
   robot_state?: string | null;
+  s_pan?: number | null;
+  s_tilt?: number | null;
+  s_wave?: number | null;
+  is_waving?: boolean | null;
+  transport?: 'usb' | 'ble' | 'none' | string | null;
   raw?: Record<string, unknown> | null;
   ok?: boolean;
 }

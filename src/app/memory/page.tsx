@@ -1,11 +1,14 @@
 'use client';
 
+import { useState } from 'react';
 import Link from 'next/link';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
 import { MemoryGovernance } from '@/components/memory/MemoryGovernance';
+import { MemoryGraphView } from '@/components/memory/MemoryGraphView';
 
 function MemoryPageContent() {
   const { booted, online, agent } = useCore();
+  const [activeView, setActiveView] = useState<'table' | 'graph'>('table');
 
   if (!booted) {
     return (
@@ -46,7 +49,7 @@ function MemoryPageContent() {
   }
 
   return (
-    <main className="min-h-screen flex flex-col max-w-4xl mx-auto w-full px-3 sm:px-6 py-4 sm:py-6 pt-safe pb-safe">
+    <main className="min-h-screen flex flex-col max-w-5xl mx-auto w-full px-3 sm:px-6 py-4 sm:py-6 pt-safe pb-safe">
       {/* Top navigation */}
       <nav className="flex items-center justify-between pb-4 sm:pb-6 border-b border-[var(--card-border)] mb-4 sm:mb-6">
         <div className="flex items-center gap-3">
@@ -64,20 +67,48 @@ function MemoryPageContent() {
       </nav>
 
       {/* Hero header */}
-      <div className="mb-6">
-        <h1 className="text-2xl font-bold tracking-tight text-[var(--foreground)]">
-          Governed Long-Term Memory
-        </h1>
-        <p className="text-sm text-[var(--muted)] mt-1">
-          Review, confirm candidate facts, supersede outdated knowledge, and retract memories to prevent them from influencing future turns.
-        </p>
+      <div className="mb-6 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight text-[var(--foreground)]">
+            Governed Long-Term Memory
+          </h1>
+          <p className="text-sm text-[var(--muted)] mt-1">
+            Review facts, inspect 3D relational graphs, confirm candidates, and retract stale memories.
+          </p>
+        </div>
+
+        {/* View Switcher Tabs */}
+        <div className="flex items-center p-1 rounded-xl bg-[var(--card-bg)] border border-[var(--card-border)] self-start sm:self-auto">
+          <button
+            onClick={() => setActiveView('table')}
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+              activeView === 'table'
+                ? 'bg-potato-600 text-white shadow-sm'
+                : 'text-[var(--muted)] hover:text-[var(--foreground)]'
+            }`}
+          >
+            <span>📋</span>
+            <span>Governance Table</span>
+          </button>
+          <button
+            onClick={() => setActiveView('graph')}
+            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition-all ${
+              activeView === 'graph'
+                ? 'bg-potato-600 text-white shadow-sm'
+                : 'text-[var(--muted)] hover:text-[var(--foreground)]'
+            }`}
+          >
+            <span>🌐</span>
+            <span>3D Knowledge Graph</span>
+          </button>
+        </div>
       </div>
 
-      {/* Main governance dashboard */}
-      <MemoryGovernance />
+      {/* Main View Area */}
+      {activeView === 'table' ? <MemoryGovernance /> : <MemoryGraphView />}
 
       <footer className="mt-12 text-center py-6 text-xs text-[var(--muted)] border-t border-[var(--card-border)]">
-        Potaeto Memory Governance &middot; Governed SQLite FTS5 store with provenance &amp; temporal validity
+        Potaeto Memory Governance &middot; Governed SQLite FTS5 store &amp; WebGL 3D Relational Knowledge Graph
       </footer>
     </main>
   );

@@ -8,8 +8,10 @@ from typing import Any
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
+from app.hardware.alerts import EnvironmentalAlert, get_alert_manager
 from app.hardware.arduino import ArduinoBridge
 from app.tools.arduino import get_default_bridge
+from app.tools.monitor import _cpu_temp_c
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +34,11 @@ class TelemetryResponse(BaseModel):
     color_hex: str | None = None
     color_name: str | None = None
     robot_state: str | None = None
+    s_pan: int | float | None = None
+    s_tilt: int | float | None = None
+    s_wave: int | float | None = None
+    is_waving: bool | None = None
+    transport: str | None = None
     raw: dict[str, Any] | None = None
     ok: bool = True
 
@@ -48,8 +55,19 @@ class LedControlResponse(BaseModel):
     error: str | None = None
 
 
-def get_bridge() -> ArduinoBridge:
-    """Return the active ArduinoBridge instance."""
+class AlertsResponse(BaseModel):
+    alerts: list[EnvironmentalAlert]
+    active_count: int
+    smoothed_values: dict[str, float]
+    ok: bool = True
+
+
+def get_bridge() -> Any:
+    """Return the active ArduinoBridge or UnifiedRobotBridge instance."""
+    from app.hardware.unified_bridge import get_unified_bridge
+    unified = get_unified_bridge()
+    if unified.is_connected or unified.usb_bridge.is_connected or unified.ble_bridge.is_connected:
+        return unified
     return get_default_bridge()
 
 
@@ -153,6 +171,11 @@ def get_telemetry() -> TelemetryResponse:
         color_hex=color_hex,
         color_name=color_name,
         robot_state=str(robot_st) if robot_st is not None else None,
+        s_pan=latest.get("s_pan"),
+        s_tilt=latest.get("s_tilt"),
+        s_wave=latest.get("s_wave"),
+        is_waving=latest.get("is_waving"),
+        transport=latest.get("transport"),
         raw=latest if latest else None,
         ok=True,
     )
@@ -167,4 +190,20 @@ async def set_led(request: LedControlRequest) -> LedControlResponse:
     return LedControlResponse(
         ok=bool(result.get("ok", False)),
         error=result.get("error"),
+    )
+
+
+@router.get("/sensors/alerts", response_model=AlertsResponse)
+def get_sensor_alerts() -> AlertsResponse:
+    """Return active environmental alerts and smoothed metrics."""
+    manager = get_alert_manager()
+    bridge = get_bridge()
+    telemetry = getattr(bridge, "latest_telemetry", {}) if bridge else {}
+    cpu_temp = _cpu_temp_c()
+    alerts = manager.check_telemetry(telemetry=telemetry, cpu_temp=cpu_temp)
+    return AlertsResponse(
+        alerts=alerts,
+        active_count=len(alerts),
+        smoothed_values=manager.get_smoothed_values(),
+        ok=True,
     )

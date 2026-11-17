@@ -15,7 +15,9 @@ dependencies = [
   "google-genai>=1.0.0",
   "croniter>=7.0.0",
   "pyserial-asyncio>=0.6",
+  "bleak>=0.21.0",
   "python-multipart>=0.0.33",
+  "pillow>=10.0.0",
   "sherpa-onnx>=2.0.0",
   "sqlite-vec>=0.1.9",
 ]

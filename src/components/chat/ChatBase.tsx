@@ -59,6 +59,10 @@ export interface ChatBaseProps {
   maxHeight?: string;
   /** Size of avatar face. */
   avatarSize?: number;
+  /** Toggle camera / Vision Companion HUD. */
+  onToggleVision?: () => void;
+  /** Screen position of Vision HUD for mascot gaze tracking. */
+  hudPosition?: { x: number; y: number } | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -94,6 +98,8 @@ export function ChatBase({
   minHeight,
   maxHeight,
   avatarSize = 32,
+  onToggleVision,
+  hudPosition,
 }: ChatBaseProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -112,8 +118,8 @@ export function ChatBase({
   // Talking mouth animation.
   const mouthOpen = useTalkingMouth(streaming, latestChunkLength);
 
-  // Gaze tracking.
-  const { gazeX, gazeY } = useGaze(avatarRef);
+  // Gaze tracking (focuses on HUD position when Vision Companion is active).
+  const { gazeX, gazeY } = useGaze(avatarRef, hudPosition);
 
   // -----------------------------------------------------------------------
   // Auto-scroll
@@ -351,6 +357,21 @@ export function ChatBase({
               }}
               disabled={loading || inputDisabled}
             />
+            {onToggleVision && (
+              <button
+                type="button"
+                onClick={onToggleVision}
+                disabled={loading || inputDisabled}
+                aria-label="Open Vision HUD"
+                title="Camera & Vision Companion"
+                className="btn-ghost p-2 rounded-xl text-[var(--muted)] hover:text-potato-500 hover:bg-potato-500/10 transition-colors flex items-center justify-center"
+              >
+                <svg className="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z" />
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M15 13a3 3 0 11-6 0 3 3 0 016 0z" />
+                </svg>
+              </button>
+            )}
             <button
               type="submit"
               disabled={loading || inputDisabled || !input.trim()}

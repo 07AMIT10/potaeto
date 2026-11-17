@@ -34,7 +34,7 @@ describe('CoreClient Hardware & Telemetry API', () => {
     expect(url).toBe('http://core/v1/hardware/telemetry');
     expect(init.credentials).toBe('include');
 
-    expect(data).toEqual({
+    expect(data).toMatchObject({
       connected: true,
       temperature: 24.2,
       humidity: 52.8,

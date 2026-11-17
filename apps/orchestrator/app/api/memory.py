@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 from app.auth.dependencies import AuthContext, get_db, require_device
 from app.db.repositories.memories import Memory, MemoryRepo
+from app.memory.graph import build_memory_graph
 from app.memory.service import MemoryService
 
 router = APIRouter(prefix="/v1/memory", tags=["memory"])
@@ -63,8 +64,42 @@ class MemoryListResponse(BaseModel):
     memories: list[MemoryResponse]
 
 
+class GraphNodeResponse(BaseModel):
+    id: str
+    title: str
+    type: str
+    importance: float
+    confidence: float
+    degree: int
+    project: str
+
+
+class GraphLinkResponse(BaseModel):
+    source: str
+    target: str
+    kind: str
+
+
+class MemoryGraphResponse(BaseModel):
+    nodes: list[GraphNodeResponse]
+    links: list[GraphLinkResponse]
+
+
 class SupersedeRequest(BaseModel):
     content: str = Field(min_length=1)
+
+
+@router.get("/graph", response_model=MemoryGraphResponse)
+def get_memory_graph(
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> MemoryGraphResponse:
+    """Return unified knowledge graph nodes and links for 3D/2D visualization."""
+    result = build_memory_graph(db=db)
+    return MemoryGraphResponse(
+        nodes=[GraphNodeResponse(**n) for n in result["nodes"]],
+        links=[GraphLinkResponse(**l) for l in result["links"]],
+    )
 
 
 @router.get("", response_model=MemoryListResponse)

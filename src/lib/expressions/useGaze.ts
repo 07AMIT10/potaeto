@@ -17,17 +17,18 @@ const SMOOTHING = 0.08;
 // ---------------------------------------------------------------------------
 
 /**
- * Tracks the user's cursor position relative to an avatar SVG element and
- * returns normalized gaze direction values.
+ * Tracks the user's cursor position or a specified target override (such as the Vision Companion HUD)
+ * relative to an avatar element and returns normalized gaze direction values.
  *
- * - `gazeX`: –1 (cursor far left) → 0 (centered) → 1 (cursor far right)
- * - `gazeY`: –1 (cursor above) → 0 (centered) → 1 (cursor below)
+ * - `gazeX`: –1 (target far left) → 0 (centered) → 1 (target far right)
+ * - `gazeY`: –1 (target above) → 0 (centered) → 1 (target below)
  *
- * Uses requestAnimationFrame-throttled mousemove for 60fps smoothness.
- * On touch devices or when the avatar ref is null, returns {0, 0}.
+ * Uses requestAnimationFrame-throttled interpolation for 60fps smoothness.
+ * When `targetOverride` is supplied, pupils smoothly interpolate towards that screen coordinate.
  */
 export function useGaze(
   avatarRef: RefObject<HTMLElement | SVGElement | null>,
+  targetOverride?: { x: number; y: number } | null,
 ): { gazeX: number; gazeY: number } {
   const [gaze, setGaze] = useState({ gazeX: 0, gazeY: 0 });
 
@@ -53,15 +54,38 @@ export function useGaze(
 
     setGaze({ gazeX: cur.x, gazeY: cur.y });
 
-    // Keep running — cursor can move anytime.
+    // Keep running — cursor or HUD can move anytime.
     rafRef.current = requestAnimationFrame(tick);
   }, []);
 
   // -----------------------------------------------------------------------
-  // Mouse event handler.
+  // Target position tracking (override or mouse event).
   // -----------------------------------------------------------------------
   useEffect(() => {
+    // If targetOverride is provided (e.g. Vision Companion HUD screen position),
+    // point gaze directly towards the target.
+    if (targetOverride) {
+      const el = avatarRef.current;
+      if (el) {
+        const rect = el.getBoundingClientRect();
+        const centerX = rect.left + rect.width / 2;
+        const centerY = rect.top + rect.height / 2;
+
+        const dx = targetOverride.x - centerX;
+        const dy = targetOverride.y - centerY;
+
+        const range = 300;
+        targetRef.current = {
+          x: Math.max(-1, Math.min(1, dx / range)),
+          y: Math.max(-1, Math.min(1, dy / range)),
+        };
+      }
+    }
+
     const handleMouseMove = (e: MouseEvent) => {
+      // If target override is active, ignore general mouse cursor
+      if (targetOverride) return;
+
       const el = avatarRef.current;
       if (!el) return;
 
@@ -95,7 +119,7 @@ export function useGaze(
       if (rafRef.current) cancelAnimationFrame(rafRef.current);
       isRunningRef.current = false;
     };
-  }, [avatarRef, tick]);
+  }, [avatarRef, targetOverride, tick]);
 
   return gaze;
 }

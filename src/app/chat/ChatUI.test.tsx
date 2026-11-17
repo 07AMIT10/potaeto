@@ -37,6 +37,7 @@ vi.mock('@/lib/native/notifications', () => ({
 }));
 
 beforeEach(async () => {
+  localStorage.clear();
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   mocks.chatStream.mockReset();
   mocks.listModels.mockResolvedValue({ models: [], activeModel: null });
@@ -80,7 +81,7 @@ describe('ChatUI offline retry deduplication', () => {
     expect(banner).toHaveTextContent(/awaiting reply/i);
 
     // Verify exactly 1 user message in the UI and in IndexedDB outbox
-    expect(screen.getAllByText('Test retry dedup message')).toHaveLength(1);
+    await waitFor(() => expect(screen.getAllByText('Test retry dedup message')).toHaveLength(1));
     expect(await testDb.outbox.count()).toBe(1);
     const outboxEntry = await testDb.outbox.toCollection().first();
     expect(outboxEntry?.idempotencyKey).toBe(originalMessageId);

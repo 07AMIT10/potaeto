@@ -1,0 +1,531 @@
+"""Repository for background task runs, granular task steps, and DAG workflow definitions."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from typing import Any
+
+from app.db.repositories.base import BaseRepo, transaction
+
+
+class TaskRepo(BaseRepo):
+    """Stores and coordinates asynchronous, lease-backed background task runs."""
+
+    table = "task_runs"
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        super().__init__(conn)
+
+    def create_task(
+        self,
+        title: str,
+        *,
+        workflow_id: str | None = None,
+        parent_task_id: str | None = None,
+        user_id: str = "local-user",
+        conversation_id: str | None = None,
+        priority: int = 1,
+        metadata: dict[str, Any] | None = None,
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert a new queued task run."""
+        tid = task_id or f"tsk_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        meta_json = json.dumps(metadata or {})
+
+        with transaction(self.conn):
+            self.conn.execute(
+                """
+                INSERT INTO task_runs (
+                    id, title, workflow_id, parent_task_id, user_id, conversation_id,
+                    status, priority, progress, retry_count, max_retries, metadata_json,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, 0, 2, ?, ?, ?)
+                """,
+                (tid, title, workflow_id, parent_task_id, user_id, conversation_id, priority, meta_json, now, now),
+            )
+
+        return self.get_task(tid) or {}
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        """Fetch a task run by id."""
+        cursor = self.conn.execute(
+            """
+            SELECT id, title, workflow_id, parent_task_id, user_id, conversation_id,
+                   status, priority, progress, lease_owner, lease_until, retry_count,
+                   max_retries, metadata_json, error, started_at, completed_at,
+                   created_at, updated_at
+            FROM task_runs
+            WHERE id = ?
+            """,
+            (task_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+        return self._row_to_task(row)
+
+    def list_tasks(
+        self,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+        user_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List task runs with optional status filtering."""
+        query = "SELECT id, title, workflow_id, parent_task_id, user_id, conversation_id, status, priority, progress, lease_owner, lease_until, retry_count, max_retries, metadata_json, error, started_at, completed_at, created_at, updated_at FROM task_runs WHERE 1=1"
+        params: list[Any] = []
+        if status:
+            query += " AND status = ?"
+            params.append(status)
+        if user_id:
+            query += " AND user_id = ?"
+            params.append(user_id)
+        query += " ORDER BY created_at DESC LIMIT ?"
+        params.append(limit)
+
+        cursor = self.conn.execute(query, params)
+        return [self._row_to_task(row) for row in cursor.fetchall()]
+
+    def claim_task(
+        self,
+        task_id: str,
+        worker_id: str,
+        lease_duration_sec: float = 60.0,
+    ) -> bool:
+        """Atomically claim a queued or expired running task with a lease."""
+        now = time.time()
+        lease_expiry = now + lease_duration_sec
+        with transaction(self.conn):
+            cursor = self.conn.execute(
+                """
+                UPDATE task_runs
+                SET status = 'running',
+                    lease_owner = ?,
+                    lease_until = ?,
+                    started_at = COALESCE(started_at, ?),
+                    updated_at = ?
+                WHERE id = ? AND (
+                    status = 'queued' OR (status = 'running' AND (lease_until IS NULL OR lease_until < ?))
+                )
+                """,
+                (worker_id, lease_expiry, now, now, task_id, now),
+            )
+            return cursor.rowcount > 0
+
+    def renew_lease(
+        self,
+        task_id: str,
+        worker_id: str,
+        lease_duration_sec: float = 60.0,
+    ) -> bool:
+        """Extend lease for an actively running task owned by this worker."""
+        now = time.time()
+        lease_expiry = now + lease_duration_sec
+        with transaction(self.conn):
+            cursor = self.conn.execute(
+                """
+                UPDATE task_runs
+                SET lease_until = ?,
+                    updated_at = ?
+                WHERE id = ? AND lease_owner = ? AND status = 'running'
+                """,
+                (lease_expiry, now, task_id, worker_id),
+            )
+            return cursor.rowcount > 0
+
+    def update_progress(self, task_id: str, progress: int) -> None:
+        """Update integer progress [0, 100]."""
+        clamped = max(0, min(100, int(progress)))
+        now = time.time()
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE task_runs SET progress = ?, updated_at = ? WHERE id = ?",
+                (clamped, now, task_id),
+            )
+
+    def pause_task_approval(self, task_id: str) -> None:
+        """Transition running task to paused_approval."""
+        now = time.time()
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE task_runs SET status = 'paused_approval', updated_at = ? WHERE id = ?",
+                (now, task_id),
+            )
+
+    def resume_task(self, task_id: str) -> None:
+        """Resume task after approval."""
+        now = time.time()
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE task_runs SET status = 'running', updated_at = ? WHERE id = ?",
+                (now, task_id),
+            )
+
+    def complete_task(self, task_id: str, metadata: dict[str, Any] | None = None) -> None:
+        """Mark task completed at 100% progress and clear lease."""
+        now = time.time()
+        with transaction(self.conn):
+            if metadata:
+                self.conn.execute(
+                    """
+                    UPDATE task_runs
+                    SET status = 'completed', progress = 100, completed_at = ?, updated_at = ?,
+                        lease_owner = NULL, lease_until = NULL, metadata_json = ?
+                    WHERE id = ?
+                    """,
+                    (now, now, json.dumps(metadata), task_id),
+                )
+            else:
+                self.conn.execute(
+                    """
+                    UPDATE task_runs
+                    SET status = 'completed', progress = 100, completed_at = ?, updated_at = ?,
+                        lease_owner = NULL, lease_until = NULL
+                    WHERE id = ?
+                    """,
+                    (now, now, task_id),
+                )
+
+    def fail_task(self, task_id: str, error: str) -> None:
+        """Mark task failed and clear lease."""
+        now = time.time()
+        with transaction(self.conn):
+            self.conn.execute(
+                """
+                UPDATE task_runs
+                SET status = 'failed', error = ?, completed_at = ?, updated_at = ?,
+                    lease_owner = NULL, lease_until = NULL
+                WHERE id = ?
+                """,
+                (error, now, now, task_id),
+            )
+
+    def cancel_task(self, task_id: str) -> None:
+        """Cancel queued or running task."""
+        now = time.time()
+        with transaction(self.conn):
+            self.conn.execute(
+                """
+                UPDATE task_runs
+                SET status = 'cancelled', completed_at = ?, updated_at = ?,
+                    lease_owner = NULL, lease_until = NULL
+                WHERE id = ? AND status IN ('queued', 'running', 'paused_approval', 'waiting_approval')
+                """,
+                (now, now, task_id),
+            )
+
+    def recover_orphans(self, now: float | None = None) -> list[dict[str, Any]]:
+        """Recover orphaned running tasks whose lease has expired.
+
+        If retry_count < max_retries: requeue with incremented retry_count.
+        Else: mark failed.
+        """
+        curr = now if now is not None else time.time()
+        recovered = []
+        with transaction(self.conn):
+            cursor = self.conn.execute(
+                """
+                SELECT id, retry_count, max_retries
+                FROM task_runs
+                WHERE status = 'running' AND lease_until IS NOT NULL AND lease_until < ?
+                """,
+                (curr,),
+            )
+            rows = cursor.fetchall()
+            for r in rows:
+                tid = r[0]
+                retries = r[1]
+                max_retries = r[2]
+                if retries < max_retries:
+                    self.conn.execute(
+                        """
+                        UPDATE task_runs
+                        SET status = 'queued',
+                            retry_count = retry_count + 1,
+                            lease_owner = NULL,
+                            lease_until = NULL,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (curr, tid),
+                    )
+                    recovered.append({"id": tid, "action": "requeued", "retry_count": retries + 1})
+                else:
+                    self.conn.execute(
+                        """
+                        UPDATE task_runs
+                        SET status = 'failed',
+                            error = 'Host process terminated unexpectedly; lease expired',
+                            lease_owner = NULL,
+                            lease_until = NULL,
+                            completed_at = ?,
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (curr, curr, tid),
+                    )
+                    recovered.append({"id": tid, "action": "failed", "error": "lease_expired"})
+        return recovered
+
+    @staticmethod
+    def _row_to_task(row: tuple[Any, ...]) -> dict[str, Any]:
+        metadata = {}
+        if row[13]:
+            try:
+                metadata = json.loads(row[13])
+            except Exception:
+                metadata = {}
+        return {
+            "id": row[0],
+            "title": row[1],
+            "workflow_id": row[2],
+            "parent_task_id": row[3],
+            "user_id": row[4],
+            "conversation_id": row[5],
+            "status": row[6],
+            "priority": row[7],
+            "progress": row[8],
+            "lease_owner": row[9],
+            "lease_until": row[10],
+            "retry_count": row[11],
+            "max_retries": row[12],
+            "metadata": metadata,
+            "error": row[14],
+            "started_at": row[15],
+            "completed_at": row[16],
+            "created_at": row[17],
+            "updated_at": row[18],
+        }
+
+
+class TaskStepRepo(BaseRepo):
+    """Stores individual node and tool executions within a task run."""
+
+    table = "task_steps"
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        super().__init__(conn)
+
+    def create_step(
+        self,
+        task_id: str,
+        node_id: str,
+        *,
+        step_key: str | None = None,
+        subagent_role: str | None = None,
+        inputs: dict[str, Any] | None = None,
+        step_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert a pending step."""
+        sid = step_id or f"stp_{uuid.uuid4().hex[:12]}"
+        inputs_json = json.dumps(inputs or {})
+        with transaction(self.conn):
+            self.conn.execute(
+                """
+                INSERT INTO task_steps (
+                    id, task_id, node_id, step_key, subagent_role, status, inputs_json
+                ) VALUES (?, ?, ?, ?, ?, 'pending', ?)
+                """,
+                (sid, task_id, node_id, step_key or node_id, subagent_role, inputs_json),
+            )
+        return self.get_step(sid) or {}
+
+    def get_step(self, step_id: str) -> dict[str, Any] | None:
+        cursor = self.conn.execute(
+            """
+            SELECT id, task_id, node_id, step_key, subagent_role, status,
+                   inputs_json, outputs_json, approval_id, retry_count,
+                   started_at, completed_at, elapsed_sec, error
+            FROM task_steps
+            WHERE id = ?
+            """,
+            (step_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        return self._row_to_step(row)
+
+    def list_steps(self, task_id: str) -> list[dict[str, Any]]:
+        cursor = self.conn.execute(
+            """
+            SELECT id, task_id, node_id, step_key, subagent_role, status,
+                   inputs_json, outputs_json, approval_id, retry_count,
+                   started_at, completed_at, elapsed_sec, error
+            FROM task_steps
+            WHERE task_id = ?
+            ORDER BY rowid ASC
+            """,
+            (task_id,),
+        )
+        return [self._row_to_step(r) for r in cursor.fetchall()]
+
+    def start_step(self, step_id: str) -> None:
+        now = time.time()
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE task_steps SET status = 'running', started_at = ? WHERE id = ?",
+                (now, step_id),
+            )
+
+    def pause_step_approval(self, step_id: str, approval_id: str) -> None:
+        with transaction(self.conn):
+            self.conn.execute(
+                "UPDATE task_steps SET status = 'paused_approval', approval_id = ? WHERE id = ?",
+                (approval_id, step_id),
+            )
+
+    def complete_step(self, step_id: str, outputs: dict[str, Any] | None = None) -> None:
+        now = time.time()
+        step = self.get_step(step_id)
+        started = step.get("started_at") if step else None
+        elapsed = (now - started) if started else None
+        outputs_json = json.dumps(outputs or {})
+        with transaction(self.conn):
+            self.conn.execute(
+                """
+                UPDATE task_steps
+                SET status = 'completed', outputs_json = ?, completed_at = ?, elapsed_sec = ?
+                WHERE id = ?
+                """,
+                (outputs_json, now, elapsed, step_id),
+            )
+
+    def fail_step(self, step_id: str, error: str) -> None:
+        now = time.time()
+        step = self.get_step(step_id)
+        started = step.get("started_at") if step else None
+        elapsed = (now - started) if started else None
+        with transaction(self.conn):
+            self.conn.execute(
+                """
+                UPDATE task_steps
+                SET status = 'failed', error = ?, completed_at = ?, elapsed_sec = ?
+                WHERE id = ?
+                """,
+                (error, now, elapsed, step_id),
+            )
+
+    @staticmethod
+    def _row_to_step(row: tuple[Any, ...]) -> dict[str, Any]:
+        inputs = {}
+        outputs = None
+        if row[6]:
+            try:
+                inputs = json.loads(row[6])
+            except Exception:
+                inputs = {}
+        if row[7]:
+            try:
+                outputs = json.loads(row[7])
+            except Exception:
+                outputs = None
+        return {
+            "id": row[0],
+            "task_id": row[1],
+            "node_id": row[2],
+            "step_key": row[3],
+            "subagent_role": row[4],
+            "status": row[5],
+            "inputs": inputs,
+            "outputs": outputs,
+            "approval_id": row[8],
+            "retry_count": row[9],
+            "started_at": row[10],
+            "completed_at": row[11],
+            "elapsed_sec": row[12],
+            "error": row[13],
+        }
+
+
+class WorkflowDefinitionRepo(BaseRepo):
+    """Stores visual DAG workflow definitions."""
+
+    table = "workflow_definitions"
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        super().__init__(conn)
+
+    def create_definition(
+        self,
+        name: str,
+        description: str = "",
+        dag: dict[str, Any] | None = None,
+        *,
+        enabled: bool = True,
+        user_id: str = "local-user",
+        workflow_id: str | None = None,
+    ) -> dict[str, Any]:
+        wid = workflow_id or f"wf_{uuid.uuid4().hex[:12]}"
+        now = time.time()
+        dag_json = json.dumps(dag or {"nodes": [], "edges": []})
+        with transaction(self.conn):
+            self.conn.execute(
+                """
+                INSERT INTO workflow_definitions (
+                    id, name, description, dag_json, enabled, user_id, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (wid, name, description, dag_json, 1 if enabled else 0, user_id, now, now),
+            )
+        return self.get_definition(wid) or {}
+
+    def get_definition(self, workflow_id: str) -> dict[str, Any] | None:
+        cursor = self.conn.execute(
+            """
+            SELECT id, name, description, dag_json, enabled, user_id, created_at, updated_at
+            FROM workflow_definitions
+            WHERE id = ?
+            """,
+            (workflow_id,),
+        )
+        row = cursor.fetchone()
+        if not row:
+            return None
+        dag = {}
+        if row[3]:
+            try:
+                dag = json.loads(row[3])
+            except Exception:
+                dag = {}
+        return {
+            "id": row[0],
+            "name": row[1],
+            "description": row[2],
+            "dag": dag,
+            "enabled": bool(row[4]),
+            "user_id": row[5],
+            "created_at": row[6],
+            "updated_at": row[7],
+        }
+
+    def list_definitions(self, enabled_only: bool = False) -> list[dict[str, Any]]:
+        query = "SELECT id, name, description, dag_json, enabled, user_id, created_at, updated_at FROM workflow_definitions"
+        params: list[Any] = []
+        if enabled_only:
+            query += " WHERE enabled = 1"
+        query += " ORDER BY created_at DESC"
+        cursor = self.conn.execute(query, params)
+        res = []
+        for r in cursor.fetchall():
+            dag = {}
+            if r[3]:
+                try:
+                    dag = json.loads(r[3])
+                except Exception:
+                    dag = {}
+            res.append({
+                "id": r[0],
+                "name": r[1],
+                "description": r[2],
+                "dag": dag,
+                "enabled": bool(r[4]),
+                "user_id": r[5],
+                "created_at": r[6],
+                "updated_at": r[7],
+            })
+        return res
