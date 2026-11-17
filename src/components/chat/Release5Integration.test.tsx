@@ -299,6 +299,24 @@ describe('Release 5 End-to-End Frontend Integration', () => {
       expect(pathEl).not.toBeNull();
       expect(pathEl?.getAttribute('stroke-dasharray')).toBe('6 4');
     });
+
+    it('seamlessly integrates responsive header actions and overflow menu alongside executive workflows', async () => {
+      render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+      // Verify primary actions are visible
+      expect(screen.getByTestId('open-executive-drawer-btn')).toBeInTheDocument();
+      expect(screen.getByTestId('hands-free-toggle-btn')).toBeInTheDocument();
+
+      // Verify opening overflow menu reveals secondary settings
+      const overflowBtn = screen.getByTestId('header-overflow-btn');
+      fireEvent.click(overflowBtn);
+      expect(screen.getByTestId('header-overflow-menu')).not.toHaveClass('hidden');
+      expect(screen.getByTestId('open-server-settings-btn')).toBeInTheDocument();
+
+      // Close overflow menu
+      fireEvent.click(overflowBtn);
+      expect(screen.getByTestId('header-overflow-menu')).toHaveClass('hidden');
+    });
   });
 
   describe('Pillar 4: Physical Robot Avatar Mirroring & Poke-to-Express', () => {

@@ -126,10 +126,10 @@ function HandsFreeToggle({
     <button
       type="button"
       onClick={onToggle}
-      className={`p-1.5 rounded-lg text-xs font-semibold flex items-center gap-1 transition-all border ${
+      className={`px-2 min-[380px]:px-2.5 py-1 rounded-full text-xs font-semibold flex items-center gap-1.5 transition-all border shrink-0 ${
         enabled
-          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/35 shadow-xs'
-          : 'btn-ghost text-[var(--muted)] border-transparent hover:text-[var(--foreground)]'
+          ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/40 shadow-xs'
+          : 'bg-[var(--card-bg)] text-[var(--muted)] border-[var(--card-border)]/60 hover:text-[var(--foreground)] hover:border-potato-400'
       }`}
       aria-label={enabled ? 'Disable Auto Hands-Free' : 'Enable Auto Hands-Free'}
       title={
@@ -140,7 +140,7 @@ function HandsFreeToggle({
       aria-pressed={enabled}
       data-testid="hands-free-toggle-btn"
     >
-      <span className="relative flex h-2 w-2">
+      <span className="relative flex h-2 w-2 shrink-0">
         {enabled && (
           <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
         )}
@@ -150,7 +150,7 @@ function HandsFreeToggle({
           }`}
         />
       </span>
-      <span className="hidden sm:inline">🎙️ Auto</span>
+      <span className="whitespace-nowrap">🎙️ Auto</span>
     </button>
   );
 }
@@ -213,6 +213,39 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const [isServerSettingsOpen, setIsServerSettingsOpen] = useState<boolean>(false);
   const [isVisionHUDOpen, setIsVisionHUDOpen] = useState<boolean>(false);
   const [hudScreenPosition, setHudScreenPosition] = useState<{ x: number; y: number } | null>(null);
+  const [isOverflowOpen, setIsOverflowOpen] = useState<boolean>(false);
+  const overflowMenuRef = useRef<HTMLDivElement | null>(null);
+  const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
+
+  // Close overflow menu on outside click or Escape
+  useEffect(() => {
+    if (!isOverflowOpen) return;
+    const handleClickOutside = (e: MouseEvent | TouchEvent) => {
+      const target = e.target as Node;
+      if (
+        overflowMenuRef.current &&
+        !overflowMenuRef.current.contains(target) &&
+        overflowBtnRef.current &&
+        !overflowBtnRef.current.contains(target)
+      ) {
+        setIsOverflowOpen(false);
+      }
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsOverflowOpen(false);
+        overflowBtnRef.current?.focus();
+      }
+    };
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('touchstart', handleClickOutside);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('touchstart', handleClickOutside);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [isOverflowOpen]);
 
   const mascot3DGazeTarget = useMemo(() => {
     if (!hudScreenPosition || typeof window === 'undefined') return null;
@@ -525,7 +558,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
 
   // Manage Hands-Free Voice Controller lifecycle
   useEffect(() => {
-    if (!handsFreeMode || viewMode !== 'voice') {
+    if (!handsFreeMode) {
       if (handsFreeControllerRef.current) {
         handsFreeControllerRef.current.stop();
         handsFreeControllerRef.current = null;
@@ -566,7 +599,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         handsFreeControllerRef.current = null;
       }
     };
-  }, [handsFreeMode, viewMode]);
+  }, [handsFreeMode]);
 
   const send = useCallback(() => {
     const text = input.trim();
@@ -678,30 +711,19 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const voiceExpression = useExpression(latestAssistantText, streaming);
   const voiceMouthOpen = useTalkingMouth(streaming, latestChunkLength);
 
-  // Common Header Content with Mode Switch
+  // Common Header Content with Mode Switch & Responsive Overflow
   const headerContent = (
-    <div className="flex items-center justify-between gap-1.5 px-3 sm:px-4 pt-[max(2.4rem,env(safe-area-inset-top,2.4rem))] pb-2 border-b border-[var(--card-border)]/50 min-w-0 bg-[var(--card-bg)]/80 backdrop-blur-sm shrink-0 z-20">
-      <div className="flex items-center gap-1 min-w-0">
-        <Link
-          href="/memory"
-          className="hidden sm:inline-flex btn-ghost p-1.5 text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 text-base"
-          title="Memory governance"
-          aria-label="Memory governance"
-        >
-          🧠
-        </Link>
-        <Link
-          href="/hardware"
-          className="hidden sm:inline-flex btn-ghost p-1.5 text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 text-base"
-          title="Hardware & Sensors"
-          aria-label="Hardware & Sensors"
-        >
-          🔌
-        </Link>
+    <header
+      role="toolbar"
+      aria-label="Chat controls"
+      className="relative flex items-center justify-between gap-1.5 px-2.5 sm:px-4 pt-[max(0.75rem,env(safe-area-inset-top,0.75rem))] pb-2 border-b border-[var(--card-border)]/50 min-w-0 bg-[var(--card-bg)]/85 backdrop-blur-md shrink-0 z-30"
+    >
+      {/* Left: Executive Center trigger & Entity badge */}
+      <div className="flex items-center gap-1.5 min-w-0 shrink-0">
         <button
           type="button"
           onClick={() => setIsExecutiveDrawerOpen(true)}
-          className="btn-ghost p-1.5 text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 text-base"
+          className="btn-ghost p-1.5 text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 text-base rounded-lg"
           title="Executive Center & Workflows"
           aria-label="Potaeto Executive Center"
           aria-expanded={isExecutiveDrawerOpen}
@@ -710,54 +732,191 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         >
           ⚡
         </button>
-        <ModelPicker />
-        <VoicePersonaPicker
-          selectedVoice={selectedVoice}
-          onSelectVoice={handleSelectVoice}
-          onOpenStudio={() => setIsVoiceStudioOpen(true)}
-        />
+
+        <div
+          data-testid="entity-badge"
+          className="inline-flex items-center gap-1 min-w-0 shrink-0 text-xs font-semibold text-[var(--foreground)] bg-[var(--card-border)]/20 px-2 py-1 rounded-full border border-[var(--card-border)]/40"
+          title={`Chatting with ${entityName}`}
+        >
+          <span className="shrink-0 text-xs" aria-hidden>🥔</span>
+          <span className="truncate max-w-[70px] min-[360px]:max-w-[90px] sm:max-w-[130px]">
+            {entityName}
+          </span>
+        </div>
       </div>
 
-      {/* Mode Switch Toggle */}
-      <div className="inline-flex items-center rounded-full bg-[var(--card-border)]/50 p-0.5 text-xs font-medium shrink-0 mx-1 shadow-inner">
+      {/* Center: Mode Switch Toggle (🥔 Voice | 💬 Chat) */}
+      <div
+        role="group"
+        aria-label="View mode toggle"
+        data-testid="chat-mode-toggle"
+        className="inline-flex items-center rounded-full bg-[var(--card-border)]/40 p-0.5 text-xs font-medium shrink-0 shadow-inner border border-[var(--card-border)]/30 mx-1"
+      >
         <button
           type="button"
           onClick={() => handleToggleMode('voice')}
-          className={`px-2.5 py-1 rounded-full transition-all text-xs ${
+          className={`px-2 min-[380px]:px-2.5 py-1 rounded-full transition-all text-xs flex items-center gap-1 whitespace-nowrap ${
             viewMode === 'voice'
               ? 'bg-potato-500 text-white shadow-xs font-semibold'
               : 'text-[var(--muted)] hover:text-[var(--foreground)]'
           }`}
           aria-label="3D Voice Mode"
+          aria-pressed={viewMode === 'voice'}
           title="Switch to Ambient 3D Voice Mode"
         >
-          🥔 Voice
+          <span aria-hidden>🥔</span>
+          <span>Voice</span>
         </button>
         <button
           type="button"
           onClick={() => handleToggleMode('classic')}
-          className={`px-2.5 py-1 rounded-full transition-all text-xs ${
+          className={`px-2 min-[380px]:px-2.5 py-1 rounded-full transition-all text-xs flex items-center gap-1 whitespace-nowrap ${
             viewMode === 'classic'
               ? 'bg-potato-500 text-white shadow-xs font-semibold'
               : 'text-[var(--muted)] hover:text-[var(--foreground)]'
           }`}
           aria-label="Classic Chat Mode"
+          aria-pressed={viewMode === 'classic'}
           title="Switch to Classic Chat Bubble Mode"
         >
-          💬 Chat
+          <span aria-hidden>💬</span>
+          <span>Chat</span>
         </button>
       </div>
 
-      <div className="flex items-center gap-0.5 shrink-0">
-        <ServerConnectionButton onOpenSettings={() => setIsServerSettingsOpen(true)} />
+      {/* Right: HandsFree Toggle + Overflow menu button */}
+      <div className="flex items-center gap-1 shrink-0">
         <HandsFreeToggle enabled={handsFreeMode} onToggle={handleToggleHandsFree} />
-        <ChatSearch messages={messages} onScrollToMessage={scrollToMessage} />
-        <span className="hidden sm:inline-flex">
-          <ChatExport messages={messages} entityName={entityName} />
-        </span>
-        <SoundToggle />
+
+        {/* More / Overflow Menu Button */}
+        <button
+          ref={overflowBtnRef}
+          type="button"
+          onClick={() => setIsOverflowOpen((prev) => !prev)}
+          className={`p-1.5 rounded-lg text-sm text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 flex items-center justify-center border ${
+            isOverflowOpen
+              ? 'bg-potato-500/10 text-potato-600 border-potato-400/40'
+              : 'border-transparent hover:bg-[var(--card-border)]/30'
+          }`}
+          aria-label="More options and settings"
+          aria-expanded={isOverflowOpen}
+          aria-haspopup="true"
+          data-testid="header-overflow-btn"
+          title="More settings and tools"
+        >
+          ⋯
+        </button>
       </div>
-    </div>
+
+      {/* Glassmorphic Overflow Popover Menu */}
+      <div
+        ref={overflowMenuRef}
+        id="chat-header-overflow-menu"
+        data-testid="header-overflow-menu"
+        role="region"
+        aria-label="Additional chat controls"
+        className={`absolute right-2 sm:right-4 top-[calc(100%+0.5rem)] z-50 w-72 max-w-[calc(100vw-1rem)] p-3 rounded-2xl bg-[var(--card-bg)]/95 backdrop-blur-xl border border-[var(--card-border)] shadow-2xl space-y-3 transition-all ${
+          isOverflowOpen ? 'opacity-100 scale-100' : 'hidden pointer-events-none'
+        }`}
+      >
+        {/* Intelligence & Voice Section */}
+        <div className="space-y-1.5">
+          <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted)] px-1">
+            Intelligence & Voice
+          </div>
+          <div className="flex flex-col gap-1.5">
+            {/* Model Picker */}
+            <div className="flex items-center justify-between gap-2 p-1.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)]/50">
+              <span className="text-xs text-[var(--muted)] flex items-center gap-1.5 shrink-0">
+                <span aria-hidden>🤖</span>
+                <span>Model</span>
+              </span>
+              <ModelPicker />
+            </div>
+
+            {/* Voice Persona & Studio */}
+            <div className="flex items-center justify-between gap-2 p-1.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)]/50">
+              <span className="text-xs text-[var(--muted)] flex items-center gap-1.5 shrink-0">
+                <span aria-hidden>🎙️</span>
+                <span>Voice</span>
+              </span>
+              <VoicePersonaPicker
+                selectedVoice={selectedVoice}
+                onSelectVoice={handleSelectVoice}
+                onOpenStudio={() => {
+                  setIsVoiceStudioOpen(true);
+                  setIsOverflowOpen(false);
+                }}
+              />
+            </div>
+
+            {/* Server Connection */}
+            <div className="flex items-center justify-between gap-2 p-1.5 rounded-lg bg-[var(--card)] border border-[var(--card-border)]/50">
+              <span className="text-xs text-[var(--muted)] flex items-center gap-1.5 shrink-0">
+                <span aria-hidden>🌐</span>
+                <span>Server</span>
+              </span>
+              <ServerConnectionButton
+                onOpenSettings={() => {
+                  setIsServerSettingsOpen(true);
+                  setIsOverflowOpen(false);
+                }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Chat Tools Section */}
+        <div className="space-y-1.5 pt-1.5 border-t border-[var(--card-border)]/50">
+          <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted)] px-1">
+            Chat Tools
+          </div>
+          <div className="flex items-center justify-between gap-2 px-1">
+            <div className="flex items-center gap-1">
+              <ChatSearch
+                messages={messages}
+                onScrollToMessage={(i) => {
+                  scrollToMessage(i);
+                  setIsOverflowOpen(false);
+                }}
+              />
+              <ChatExport messages={messages} entityName={entityName} />
+            </div>
+            <div className="flex items-center gap-1.5">
+              <span className="text-[11px] text-[var(--muted)]">Sound:</span>
+              <SoundToggle />
+            </div>
+          </div>
+        </div>
+
+        {/* System Navigation Section */}
+        <div className="space-y-1.5 pt-1.5 border-t border-[var(--card-border)]/50">
+          <div className="text-[10px] font-bold uppercase tracking-wider text-[var(--muted)] px-1">
+            System Navigation
+          </div>
+          <div className="grid grid-cols-2 gap-1.5">
+            <Link
+              href="/memory"
+              onClick={() => setIsOverflowOpen(false)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
+              title="Memory governance"
+            >
+              <span aria-hidden>🧠</span>
+              <span className="truncate">Memory</span>
+            </Link>
+            <Link
+              href="/hardware"
+              onClick={() => setIsOverflowOpen(false)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
+              title="Hardware & Sensors"
+            >
+              <span aria-hidden>🔌</span>
+              <span className="truncate">Hardware</span>
+            </Link>
+          </div>
+        </div>
+      </div>
+    </header>
   );
 
   return (
@@ -888,58 +1047,63 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
           </div>
         </div>
       ) : (
-        <ChatBase
-          messages={messages}
-          entityName={entityName}
-          avatarTemplate={avatarTemplate}
-          loading={loading}
-          streaming={streaming}
-          initialLoading={initialLoading}
-          latestChunkLength={latestChunkLength}
-          input={input}
-          onInputChange={setInput}
-          onSend={send}
-          onReaction={handleReaction}
-          onRegenerate={regenerate}
-          onSpeak={(text) => { void speechPlayer.speak(text, { voice: selectedVoice }); }}
-          headerContent={headerContent}
-          onToggleVision={() => setIsVisionHUDOpen((prev) => !prev)}
-          hudPosition={hudScreenPosition}
-          aboveMessages={
-            <MoodTimeline messages={messages} onClickMessage={scrollToMessage} />
-          }
-          aboveInput={
-            <>
-              {awaitingReply && (
-                <div
-                  role="status"
-                  className="mx-4 mb-2 flex items-center justify-between gap-3 rounded-lg bg-amber-100 dark:bg-amber-900/30 px-3 py-2 text-sm text-amber-800 dark:text-amber-200"
-                >
-                  <span>
-                    {online
-                      ? 'Sent — awaiting reply.'
-                      : 'Saved offline — will send when you reconnect.'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={retryAwaitingReply}
-                    disabled={loading}
-                    className="btn-ghost shrink-0 px-2 py-1 text-xs"
+        <div className="flex-1 flex flex-col h-[100dvh] max-h-[100dvh] overflow-hidden relative">
+          <ChatBase
+            messages={messages}
+            entityName={entityName}
+            avatarTemplate={avatarTemplate}
+            loading={loading}
+            streaming={streaming}
+            initialLoading={initialLoading}
+            latestChunkLength={latestChunkLength}
+            input={input}
+            onInputChange={setInput}
+            onSend={send}
+            onReaction={handleReaction}
+            onRegenerate={regenerate}
+            onSpeak={(text) => { void speechPlayer.speak(text, { voice: selectedVoice }); }}
+            headerContent={headerContent}
+            handsFreeActive={handsFreeMode}
+            onPauseHandsFree={handleToggleHandsFree}
+            onSwitchToVoiceMode={() => handleToggleMode('voice')}
+            onToggleVision={() => setIsVisionHUDOpen((prev) => !prev)}
+            hudPosition={hudScreenPosition}
+            aboveMessages={
+              <MoodTimeline messages={messages} onClickMessage={scrollToMessage} />
+            }
+            aboveInput={
+              <>
+                {awaitingReply && (
+                  <div
+                    role="status"
+                    className="mx-4 mb-2 flex items-center justify-between gap-3 rounded-lg bg-amber-100 dark:bg-amber-900/30 px-3 py-2 text-sm text-amber-800 dark:text-amber-200"
                   >
-                    Retry
-                  </button>
-                </div>
-              )}
-              {!loading && latestAssistantText ? (
-                <QuickReplies
-                  latestAssistantText={latestAssistantText}
-                  onSelect={handleQuickReply}
-                  disabled={loading}
-                />
-              ) : null}
-            </>
-          }
-        />
+                    <span>
+                      {online
+                        ? 'Sent — awaiting reply.'
+                        : 'Saved offline — will send when you reconnect.'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={retryAwaitingReply}
+                      disabled={loading}
+                      className="btn-ghost shrink-0 px-2 py-1 text-xs"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                )}
+                {!loading && latestAssistantText ? (
+                  <QuickReplies
+                    latestAssistantText={latestAssistantText}
+                    onSelect={handleQuickReply}
+                    disabled={loading}
+                  />
+                ) : null}
+              </>
+            }
+          />
+        </div>
       )}
 
       {activeApproval && (

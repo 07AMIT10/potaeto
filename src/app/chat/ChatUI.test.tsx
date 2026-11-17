@@ -141,4 +141,48 @@ describe('ChatUI offline retry deduplication', () => {
       });
     });
   });
+
+  it('renders clean responsive header toolbar with primary actions and interactive overflow popover', async () => {
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    // Primary Left actions: Executive Center trigger and Entity badge
+    expect(screen.getByTestId('open-executive-drawer-btn')).toBeInTheDocument();
+    const entityBadge = screen.getByTestId('entity-badge');
+    expect(entityBadge).toBeInTheDocument();
+    expect(entityBadge).toHaveTextContent('Potaeto');
+
+    // Primary Center action: Mode Switch Toggle
+    expect(screen.getByTestId('chat-mode-toggle')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /3d voice mode/i })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /classic chat mode/i })).toBeInTheDocument();
+
+    // Primary Right action: HandsFree Toggle
+    const handsFreeBtn = screen.getByTestId('hands-free-toggle-btn');
+    expect(handsFreeBtn).toBeInTheDocument();
+    expect(handsFreeBtn).toHaveTextContent(/🎙️ Auto/i);
+
+    // Overflow / More menu trigger
+    const overflowBtn = screen.getByTestId('header-overflow-btn');
+    expect(overflowBtn).toBeInTheDocument();
+    expect(overflowBtn).toHaveAttribute('aria-expanded', 'false');
+
+    const overflowMenu = screen.getByTestId('header-overflow-menu');
+    expect(overflowMenu).toHaveClass('hidden');
+
+    // Click to open overflow popover
+    fireEvent.click(overflowBtn);
+    expect(overflowBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(overflowMenu).not.toHaveClass('hidden');
+
+    // Secondary controls inside overflow menu are accessible
+    expect(screen.getByTestId('voice-persona-picker')).toBeInTheDocument();
+    expect(screen.getByTestId('open-server-settings-btn')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /memory/i })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /hardware/i })).toBeInTheDocument();
+
+    // Press Escape to dismiss overflow popover
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(overflowBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(overflowMenu).toHaveClass('hidden');
+  });
 });

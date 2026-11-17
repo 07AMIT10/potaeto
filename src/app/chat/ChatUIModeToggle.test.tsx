@@ -58,4 +58,34 @@ describe('ChatUI Mode Toggle (3D Voice vs Classic)', () => {
     expect(screen.getByRole('button', { name: /3d voice mode/i })).toHaveClass('font-semibold');
     expect(localStorage.getItem('potaeto_chat_view_mode')).toBe('voice');
   });
+
+  it('keeps Hands-Free button and Executive Center trigger always accessible across mode switches', async () => {
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    const handsFreeBtn = screen.getByTestId('hands-free-toggle-btn');
+    const execBtn = screen.getByTestId('open-executive-drawer-btn');
+    const overflowBtn = screen.getByTestId('header-overflow-btn');
+
+    // All primary controls are accessible in Voice mode
+    expect(handsFreeBtn).toBeInTheDocument();
+    expect(execBtn).toBeInTheDocument();
+    expect(overflowBtn).toBeInTheDocument();
+
+    // Switch to Classic mode
+    fireEvent.click(screen.getByRole('button', { name: /classic chat mode/i }));
+
+    // All primary controls remain accessible and never clipped in Classic mode
+    expect(screen.getByTestId('hands-free-toggle-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('open-executive-drawer-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('header-overflow-btn')).toBeInTheDocument();
+
+    // Toggle Hands-Free while in Classic mode
+    const handsFreeInClassic = screen.getByTestId('hands-free-toggle-btn');
+    fireEvent.click(handsFreeInClassic);
+    expect(handsFreeInClassic).toHaveAttribute('aria-pressed', 'true');
+
+    // Switch back to Voice mode
+    fireEvent.click(screen.getByRole('button', { name: /^3d voice mode$/i }));
+    expect(screen.getByTestId('hands-free-toggle-btn')).toHaveAttribute('aria-pressed', 'true');
+  });
 });

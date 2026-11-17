@@ -94,4 +94,44 @@ describe('ChatUI Hands-Free Mode & Voice Persona Selection', () => {
     expect(voicePicker.value).toBe('supertonic:expressive');
     expect(localStorage.getItem('potaeto_voice_persona')).toBe('supertonic:expressive');
   });
+
+  it('surfaces Hands-Free status indicator banner in Classic mode and allows pausing or switching back to Voice mode', async () => {
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    // Enable Hands-Free in Voice mode first
+    const toggleBtn = screen.getByTestId('hands-free-toggle-btn');
+    fireEvent.click(toggleBtn);
+    expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+
+    // Switch to Classic Chat mode
+    const classicBtn = screen.getByRole('button', { name: /classic chat mode/i });
+    fireEvent.click(classicBtn);
+
+    // Hands-Free toggle button is STILL prominent, visible, and pressed in Classic mode
+    expect(screen.getByTestId('hands-free-toggle-btn')).toBeInTheDocument();
+    expect(screen.getByTestId('hands-free-toggle-btn')).toHaveAttribute('aria-pressed', 'true');
+
+    // Non-intrusive Hands-Free live indicator banner is displayed in Classic mode
+    const liveBanner = screen.getByTestId('classic-hands-free-banner');
+    expect(liveBanner).toBeInTheDocument();
+    expect(liveBanner).toHaveTextContent(/voice listening active/i);
+
+    // Single-tap pause button on banner pauses hands-free
+    const pauseBtn = screen.getByTestId('classic-pause-hands-free-btn');
+    fireEvent.click(pauseBtn);
+    expect(screen.queryByTestId('classic-hands-free-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('hands-free-toggle-btn')).toHaveAttribute('aria-pressed', 'false');
+
+    // Re-enable hands-free via the top bar toggle
+    fireEvent.click(screen.getByTestId('hands-free-toggle-btn'));
+    expect(screen.getByTestId('classic-hands-free-banner')).toBeInTheDocument();
+
+    // Single-tap "3D Voice" button on banner switches back to 3D Voice mode
+    const switchVoiceBtn = screen.getByTestId('classic-switch-voice-btn');
+    fireEvent.click(switchVoiceBtn);
+
+    // Returned to 3D Voice mode: Voice mode button is active and ambient orb status badge is present
+    expect(screen.getByRole('button', { name: /3d voice mode/i })).toHaveClass('font-semibold');
+    expect(screen.getByTestId('hands-free-status-badge')).toBeInTheDocument();
+  });
 });

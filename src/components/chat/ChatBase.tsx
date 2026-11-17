@@ -63,6 +63,12 @@ export interface ChatBaseProps {
   onToggleVision?: () => void;
   /** Screen position of Vision HUD for mascot gaze tracking. */
   hudPosition?: { x: number; y: number } | null;
+  /** Whether Hands-Free voice listening is currently active */
+  handsFreeActive?: boolean;
+  /** Callback to pause Hands-Free listening */
+  onPauseHandsFree?: () => void;
+  /** Callback to switch back to 3D voice mode */
+  onSwitchToVoiceMode?: () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -100,6 +106,9 @@ export function ChatBase({
   avatarSize = 32,
   onToggleVision,
   hudPosition,
+  handsFreeActive = false,
+  onPauseHandsFree,
+  onSwitchToVoiceMode,
 }: ChatBaseProps) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -149,11 +158,61 @@ export function ChatBase({
   return (
     <>
       <div
-        className="flex-1 flex flex-col card overflow-hidden"
+        className={`flex-1 flex flex-col overflow-hidden bg-[var(--card)] ${
+          headerContent
+            ? 'rounded-none sm:rounded-2xl border-0 sm:border sm:border-[var(--card-border)] sm:shadow-sm'
+            : 'card'
+        }`}
         style={containerStyle}
       >
         {/* Header */}
         {headerContent}
+
+        {/* Hands-Free Live Voice Listening Status Banner in Classic Chat mode */}
+        {handsFreeActive && (
+          <div
+            role="status"
+            data-testid="classic-hands-free-banner"
+            className="flex items-center justify-between gap-2 px-3 sm:px-4 py-1.5 bg-emerald-500/10 dark:bg-emerald-500/15 border-b border-emerald-500/20 text-xs text-emerald-800 dark:text-emerald-200 transition-all shrink-0 animate-fade-in"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="relative flex h-2 w-2 shrink-0">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
+              </span>
+              <span className="truncate font-medium">
+                🎙️ Voice listening active (Hands-Free)
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onPauseHandsFree && (
+                <button
+                  type="button"
+                  onClick={onPauseHandsFree}
+                  data-testid="classic-pause-hands-free-btn"
+                  className="px-2 py-0.5 text-xs font-semibold rounded-md hover:bg-emerald-500/20 text-emerald-900 dark:text-emerald-100 transition-colors"
+                  title="Pause Hands-Free voice listening"
+                  aria-label="Pause Hands-Free voice listening"
+                >
+                  Pause
+                </button>
+              )}
+              {onSwitchToVoiceMode && (
+                <button
+                  type="button"
+                  onClick={onSwitchToVoiceMode}
+                  data-testid="classic-switch-voice-btn"
+                  className="px-2.5 py-0.5 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors flex items-center gap-1"
+                  title="Switch back to 3D Voice Mode"
+                  aria-label="Switch back to 3D Voice Mode"
+                >
+                  <span aria-hidden>🥔</span>
+                  <span>3D Voice</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
         {/* Mood timeline / above-messages slot */}
         {aboveMessages}
