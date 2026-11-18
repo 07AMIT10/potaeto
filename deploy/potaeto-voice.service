@@ -8,7 +8,7 @@ WorkingDirectory=%h/potaeto/apps/orchestrator
 EnvironmentFile=%h/potaeto/.env
 Environment=PATH=%h/potaeto/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=%h/potaeto/apps/orchestrator/.venv/bin/uvicorn app.voice.server:app --port 8012
-MemoryMax=1G
+MemoryMax=2G
 CPUQuota=300%
 Nice=10
 Restart=on-failure
