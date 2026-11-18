@@ -1,9 +1,17 @@
 'use client';
 
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { CameraService, listVideoDevices, type VideoDevice } from '@/lib/vision/camera';
 import { computeDHash, shouldSkipInference, hammingDistance } from '@/lib/vision/phash';
 import { captureScreen } from '@/lib/vision/screen';
+import {
+  MAX_UPLOAD_BYTES,
+  isSupportedImageFile,
+  readFileAsDataUrl,
+  stripDataUrlPrefix,
+} from '@/lib/vision/image';
+import { CoreClient } from '@/lib/core/client';
+import type { VisionAnalyzeResult } from '@/lib/core/types';
 
 export interface TelemetryData {
   temperature?: number | null;
@@ -41,17 +49,24 @@ export function VisionCompanionHUD({
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const cameraServiceRef = useRef<CameraService | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const client = useMemo(() => new CoreClient(coreBaseUrl), [coreBaseUrl]);
 
   const [devices, setDevices] = useState<VideoDevice[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>('');
   const [isStreaming, setIsStreaming] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
+  const [captureNote, setCaptureNote] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
   const [lastAnalysis, setLastAnalysis] = useState<string | null>(null);
   const [lastHash, setLastHash] = useState<string | null>(null);
   const [sceneStatus, setSceneStatus] = useState<'live' | 'static'>('live');
   const [prompt, setPrompt] = useState(initialPrompt);
+  const [uploadPreview, setUploadPreview] = useState<string | null>(null);
+  const [uploadBase64, setUploadBase64] = useState<string | null>(null);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   // Initialize camera service singleton
   if (!cameraServiceRef.current) {
@@ -143,23 +158,29 @@ export function VisionCompanionHUD({
     };
   }, [isOpen, selectedDeviceId]);
 
-  // Poll sensor telemetry
+  // Poll sensor telemetry through the authenticated client (cookie or bearer).
   useEffect(() => {
     if (!isOpen) return;
     let active = true;
 
     const fetchTelemetry = async () => {
       try {
-        const base = coreBaseUrl || '';
-        const res = await fetch(`${base}/v1/hardware/telemetry`);
-        if (res.ok) {
-          const data = await res.json();
-          if (active) {
-            setTelemetry(data);
-          }
+        const data = await client.getTelemetry();
+        if (active) {
+          setTelemetry({
+            temperature: data.temperature,
+            temp: data.temperature,
+            humidity: data.humidity,
+            hum: data.humidity,
+            light: data.light,
+            lux: data.light,
+            pressure: data.pressure,
+            color_hex: data.color_hex,
+            robot_state: data.robot_state,
+          });
         }
       } catch {
-        // Fallback gracefully if core hardware server unreachable
+        // Keep the last reading; an unreachable core is not a fatal HUD error.
       }
     };
 
@@ -169,7 +190,7 @@ export function VisionCompanionHUD({
       active = false;
       clearInterval(interval);
     };
-  }, [isOpen, coreBaseUrl]);
+  }, [isOpen, client]);
 
   // Periodic perceptual hash check to monitor scene activity
   useEffect(() => {
@@ -191,52 +212,111 @@ export function VisionCompanionHUD({
     return () => clearInterval(interval);
   }, [isOpen, isStreaming, lastHash]);
 
+  /** Send one captured/uploaded frame through the authenticated vision path. */
+  const submitAnalysis = useCallback(
+    async (imageBase64: string) => {
+      const data: VisionAnalyzeResult = await client.analyzeVision({
+        imageBase64,
+        prompt,
+        includeTelemetry: true,
+      });
+      const description = data.description || '';
+      if (!description) {
+        throw new Error('Vision analysis returned no description');
+      }
+      setLastAnalysis(description);
+      onAnalyze?.({
+        description,
+        imageBase64,
+        telemetry: (data.telemetry as TelemetryData | null) ?? null,
+      });
+    },
+    [client, prompt, onAnalyze],
+  );
+
+  const captureCameraFrame = (): string | null => {
+    if (!videoRef.current || !isStreaming) return null;
+    const frame = cameraServiceRef.current?.captureFrame(videoRef.current);
+    if (!frame) return null;
+    try {
+      const currentHash = computeDHash(videoRef.current);
+      if (shouldSkipInference(lastHash, currentHash)) {
+        setSceneStatus('static');
+      }
+      setLastHash(currentHash);
+    } catch {
+      // Hashing is advisory; the frame is still valid.
+    }
+    return frame.base64 || null;
+  };
+
   // Frame Capture and Vision Analysis
   const handleSnapAndAnalyze = async () => {
     if (analyzing) return;
     setAnalyzing(true);
+    setCaptureNote(null);
     try {
-      let b64 = '';
-      if (videoRef.current && isStreaming) {
-        const frame = cameraServiceRef.current?.captureFrame(videoRef.current);
-        if (frame) {
-          b64 = frame.base64;
-          const currentHash = computeDHash(videoRef.current);
-          if (shouldSkipInference(lastHash, currentHash)) {
-            setSceneStatus('static');
-          }
-          setLastHash(currentHash);
+      let b64 = captureCameraFrame();
+
+      if (!b64) {
+        // Screen capture fallback. Failures are explicit: never submit a blank
+        // placeholder frame as if it were a real screen.
+        try {
+          const screenData = await captureScreen();
+          b64 = stripDataUrlPrefix(screenData);
+        } catch {
+          setCaptureNote('Screen capture unavailable');
+          setLastAnalysis('Error: Screen capture unavailable');
+          return;
         }
       }
 
       if (!b64) {
-        // Screen capture fallback
-        const screenData = await captureScreen();
-        b64 = screenData.includes(',') ? screenData.split(',')[1] : screenData;
+        setLastAnalysis('Error: No image captured');
+        return;
       }
 
-      const base = coreBaseUrl || '';
-      const res = await fetch(`${base}/v1/vision/analyze`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          image_base64: b64,
-          prompt,
-          include_telemetry: true,
-        }),
-      });
+      await submitAnalysis(b64);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLastAnalysis(`Error: ${msg}`);
+    } finally {
+      setAnalyzing(false);
+    }
+  };
 
-      if (!res.ok) {
-        throw new Error(`Vision analysis failed with HTTP ${res.status}`);
-      }
+  const handleUploadChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    // Allow re-selecting the same file later.
+    event.target.value = '';
+    if (!file) return;
 
-      const data = await res.json();
-      setLastAnalysis(data.description || 'Scene analyzed.');
-      onAnalyze?.({
-        description: data.description || '',
-        imageBase64: b64,
-        telemetry: data.telemetry,
-      });
+    if (!isSupportedImageFile(file)) {
+      setUploadError('Please choose an image file');
+      return;
+    }
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setUploadError('Image is too large (max 8 MB)');
+      return;
+    }
+
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      setUploadPreview(dataUrl);
+      setUploadBase64(stripDataUrlPrefix(dataUrl));
+      setUploadError(null);
+      setCaptureNote(null);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setUploadError(msg || 'Could not read image file');
+    }
+  };
+
+  const handleAnalyzeUpload = async () => {
+    if (!uploadBase64 || analyzing) return;
+    setAnalyzing(true);
+    try {
+      await submitAnalysis(uploadBase64);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setLastAnalysis(`Error: ${msg}`);
@@ -306,11 +386,19 @@ export function VisionCompanionHUD({
 
       {/* Viewfinder Stage */}
       <div className="relative aspect-video w-full bg-neutral-950 flex items-center justify-center overflow-hidden">
-        {cameraError ? (
+        {uploadPreview ? (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img
+            data-testid="upload-preview"
+            src={uploadPreview}
+            alt="Selected upload preview"
+            className="w-full h-full object-contain"
+          />
+        ) : cameraError ? (
           <div className="p-4 text-center">
             <span className="text-2xl mb-1 block">📷</span>
             <p className="text-xs text-amber-300 font-medium">{cameraError}</p>
-            <p className="text-[10px] text-white/50 mt-1">Screen capture available as fallback</p>
+            <p className="text-[10px] text-white/50 mt-1">Upload an image if the camera is unavailable</p>
           </div>
         ) : (
           <video
@@ -396,7 +484,64 @@ export function VisionCompanionHUD({
               </>
             )}
           </button>
+
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            disabled={analyzing}
+            className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-semibold transition disabled:opacity-50"
+          >
+            <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1M12 4v12m0-12l-4 4m4-4l4 4" />
+            </svg>
+            <span>Upload image</span>
+          </button>
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            aria-label="Upload image"
+            data-testid="vision-upload-input"
+            onChange={handleUploadChange}
+            className="hidden"
+          />
         </div>
+
+        {uploadPreview && (
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleAnalyzeUpload}
+              disabled={analyzing || !uploadBase64}
+              className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition disabled:opacity-50"
+            >
+              Analyze uploaded image
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setUploadPreview(null);
+                setUploadBase64(null);
+                setUploadError(null);
+              }}
+              className="py-1.5 px-3 rounded-lg bg-white/10 hover:bg-white/20 border border-white/20 text-white text-[11px] transition"
+            >
+              Clear
+            </button>
+          </div>
+        )}
+
+        {uploadError && (
+          <p className="text-[10px] text-amber-300" role="alert">
+            {uploadError}
+          </p>
+        )}
+
+        {captureNote && (
+          <p className="text-[10px] text-amber-300" role="status">
+            {captureNote}
+          </p>
+        )}
 
         {/* Recent Analysis Output */}
         {lastAnalysis && (
