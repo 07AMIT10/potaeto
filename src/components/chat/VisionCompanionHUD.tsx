@@ -491,14 +491,18 @@ export function VisionCompanionHUD({
       style={{ minHeight: '340px' }}
     >
       {/* Top HUD Header */}
-      <div className="flex items-center justify-between px-3.5 py-2.5 border-b border-white/10 bg-white/5 backdrop-blur-md">
-        <div className="flex items-center gap-2">
-          <span className="flex h-2.5 w-2.5 rounded-full bg-emerald-400 animate-pulse" />
-          <span className="text-xs font-bold tracking-wider uppercase text-potato-300">
-            Po Vision HUD
+      <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10 bg-white/5 backdrop-blur-md">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="flex h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
+          <span
+            data-testid="vision-hud-title"
+            title="Vision HUD"
+            className="min-w-0 truncate text-xs font-bold tracking-wider uppercase text-potato-300"
+          >
+            Vision HUD
           </span>
           <span
-            className={`text-[10px] px-1.5 py-0.5 rounded-full font-mono uppercase ${
+            className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded-full font-mono uppercase ${
               sceneStatus === 'static'
                 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                 : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
@@ -508,7 +512,7 @@ export function VisionCompanionHUD({
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           {devices.length > 1 && (
             <select
               value={selectedDeviceId}

@@ -201,6 +201,15 @@ describe('VisionCompanionHUD', () => {
     expect(screen.getByPlaceholderText(/Vision instruction/i)).toBeDefined();
   });
 
+  it('renders the title as Vision HUD without the old Po prefix', () => {
+    installFetch();
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    expect(screen.getByTestId('vision-hud-title')).toHaveTextContent(/^Vision HUD$/i);
+    expect(screen.queryByText(/Po Vision HUD/i)).toBeNull();
+    expect(screen.getByText(/^live$/i)).toBeDefined();
+  });
+
   it('calls onClose when close button is clicked', () => {
     installFetch();
     const handleClose = vi.fn();
