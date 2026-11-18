@@ -258,7 +258,8 @@ describe('Release 5 End-to-End Frontend Integration', () => {
       // Verify HUD viewfinder is mounted with glassmorphism UI
       const hudContainer = await screen.findByTestId('vision-companion-hud');
       expect(hudContainer).toBeInTheDocument();
-      expect(screen.getByText(/Po Vision HUD/i)).toBeInTheDocument();
+      expect(screen.getByTestId('vision-hud-title')).toHaveTextContent(/^Vision HUD$/i);
+      expect(screen.queryByText(/Po Vision HUD/i)).toBeNull();
       expect(screen.getByText(/Snap & Analyze/i)).toBeInTheDocument();
 
       // Mock bounding client rect for HUD container to trigger gaze position
