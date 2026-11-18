@@ -133,6 +133,14 @@ describe('CronsTab', () => {
     expect(screen.getByTestId('job-runs-j1')).toHaveTextContent(/noop/);
   });
 
+  it('shows the history error instead of a fake empty history', async () => {
+    renderTab({ onLoadRuns: vi.fn().mockRejectedValue(new Error('history offline')) });
+    fireEvent.click(screen.getByText('History'));
+
+    expect(await screen.findByTestId('job-runs-error-j1')).toHaveTextContent(/history offline/i);
+    expect(screen.queryByText(/No runs recorded yet/i)).toBeNull();
+  });
+
   it('shows action failures without hiding the job', async () => {
     const onUpdate = vi.fn().mockRejectedValue(new Error('lease busy'));
     renderTab({ onUpdate });

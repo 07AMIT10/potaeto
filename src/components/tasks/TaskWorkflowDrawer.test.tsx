@@ -78,6 +78,7 @@ const { mocks, client } = vi.hoisted(() => {
     executeWorkflow: vi.fn(),
     resolveApproval: vi.fn(),
     listTasks: vi.fn(),
+    getTask: vi.fn(),
     listWorkflows: vi.fn(),
     listDagWorkflows: vi.fn(),
     createDagWorkflow: vi.fn(),
@@ -109,6 +110,7 @@ beforeEach(() => {
   mocks.executeWorkflow.mockReset();
   mocks.resolveApproval.mockReset();
   mocks.listTasks.mockReset();
+  mocks.getTask.mockReset();
   mocks.listWorkflows.mockReset();
   mocks.listDagWorkflows.mockReset();
   mocks.createDagWorkflow.mockReset();
@@ -128,6 +130,7 @@ beforeEach(() => {
   mocks.executeWorkflow.mockResolvedValue(mockWorkflowResponse);
   mocks.resolveApproval.mockResolvedValue({ id: 'appr_1', status: 'approved' });
   mocks.listTasks.mockResolvedValue(mockTasks);
+  mocks.getTask.mockRejectedValue(new Error('task lookup unavailable'));
   mocks.listWorkflows.mockResolvedValue([]);
   mocks.listDagWorkflows.mockResolvedValue([]);
   mocks.getSwarmStatus.mockResolvedValue({
@@ -343,6 +346,28 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     expect(screen.getByTestId('drawer-close-btn')).toBeInTheDocument();
   });
 
+  it('pins the whole tab bar below the header inside the scroll sheet', () => {
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+
+    const sheet = screen.getByTestId('drawer-sheet');
+    const sticky = screen.getByTestId('drawer-sticky-header');
+    const tabList = screen.getByTestId('tab-list');
+
+    // The sheet stays the single vertical scroll container...
+    expect(sheet).toHaveClass('overflow-y-auto');
+    // ...while the header and all five tabs live in one sticky block.
+    expect(sticky).toHaveClass('sticky', 'top-0');
+    expect(sheet).toContainElement(sticky);
+    expect(sticky).toContainElement(tabList);
+    expect(tabList).toHaveClass('grid-cols-2');
+
+    for (const id of ['tab-vitals', 'tab-workflows', 'tab-dag', 'tab-swarms', 'tab-crons']) {
+      expect(screen.getByTestId(id)).toBeInTheDocument();
+    }
+    // Phone layout stays 2x2 with a full-width fifth tab.
+    expect(screen.getByTestId('tab-crons')).toHaveClass('col-span-2', 'sm:col-span-1');
+  });
+
   it('keeps all four tabs reachable on a phone-width tab list', () => {
     render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
     expect(screen.getByTestId('tab-list')).toHaveClass('grid-cols-2');
@@ -486,6 +511,116 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     });
   });
 
+  it('keeps a live DAG run alive when the definitions are refetched', async () => {
+    let emit: (event: unknown) => void = () => undefined;
+    const definition = {
+      id: 'wf1',
+      name: 'Real DAG',
+      description: '',
+      enabled: true,
+      dag: {
+        nodes: [{ id: 'a', type: 'trigger' as const, label: 'Start', position: { x: 20, y: 20 } }],
+        edges: [],
+      },
+    };
+    client.listDagWorkflows = vi.fn().mockResolvedValue([definition]);
+    client.executeDagWorkflow = vi
+      .fn()
+      .mockResolvedValue({ id: 'task1', title: 'Execute: Real DAG', status: 'queued' });
+    client.subscribeTask = vi.fn().mockImplementation((_id: string, cb: (event: unknown) => void) => {
+      emit = cb;
+      return () => undefined;
+    });
+
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-dag'));
+    fireEvent.click(await screen.findByTestId('run-dag-btn'));
+    await waitFor(() => expect(client.subscribeTask).toHaveBeenCalledTimes(1));
+
+    act(() => emit({ type: 'step_progress', step_key: 'Start', data: {} }));
+    expect(await screen.findByTestId('dag-task-status')).toHaveTextContent('running');
+    expect(screen.getByTestId('run-dag-btn')).toHaveTextContent(/Running DAG/i);
+
+    fireEvent.click(screen.getByTestId('dag-refresh-btn'));
+    await waitFor(() => expect(client.listDagWorkflows).toHaveBeenCalledTimes(2));
+
+    // The refetch must not re-enable Run or drop the live task.
+    expect(screen.getByTestId('dag-task-status')).toHaveTextContent('running');
+    expect(screen.getByTestId('run-dag-btn')).toHaveTextContent(/Running DAG/i);
+    expect(screen.getByTestId('run-dag-btn')).toBeDisabled();
+    expect(client.subscribeTask).toHaveBeenCalledTimes(1);
+  });
+
+  it('polls the task when the DAG event stream drops before completion', async () => {
+    client.listDagWorkflows = vi.fn().mockResolvedValue([
+      {
+        id: 'wf1',
+        name: 'Real DAG',
+        description: '',
+        enabled: true,
+        dag: {
+          nodes: [{ id: 'a', type: 'trigger', label: 'Start', position: { x: 20, y: 20 } }],
+          edges: [],
+        },
+      },
+    ]);
+    client.executeDagWorkflow = vi
+      .fn()
+      .mockResolvedValue({ id: 'task1', title: 'Execute: Real DAG', status: 'queued' });
+    client.subscribeTask = vi.fn().mockReturnValue(() => undefined);
+    client.getTask = vi
+      .fn()
+      .mockResolvedValue({ id: 'task1', title: 'Execute: Real DAG', status: 'completed', progress: 100 });
+
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-dag'));
+    fireEvent.click(await screen.findByTestId('run-dag-btn'));
+
+    await waitFor(() => {
+      expect(client.getTask).toHaveBeenCalledWith('task1');
+      expect(screen.getByTestId('dag-task-status')).toHaveTextContent('completed');
+    });
+    expect(screen.getByTestId('run-dag-btn')).toHaveTextContent(/Run DAG Pipeline/i);
+    expect(screen.getByTestId('run-dag-btn')).not.toBeDisabled();
+  });
+
+  it('shows the DAG error instead of the empty state and starter button', async () => {
+    client.listDagWorkflows = vi.fn().mockRejectedValue(new Error('dag offline'));
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-dag'));
+
+    expect(await screen.findByTestId('dag-error')).toHaveTextContent(/dag offline/i);
+    expect(screen.queryByTestId('dag-empty')).toBeNull();
+    expect(screen.queryByTestId('create-starter-dag-btn')).toBeNull();
+  });
+
+  it('does not close the Executive Center when Escape closes the cron dialog', async () => {
+    const onClose = vi.fn();
+    render(<TaskWorkflowDrawer isOpen onClose={onClose} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-crons'));
+
+    fireEvent.click(screen.getByRole('button', { name: /new job/i }));
+    const cronDialog = screen.getByRole('dialog', { name: /new cron job/i });
+
+    // The nested dialog owns Escape: close it, not the outer sheet.
+    fireEvent.keyDown(cronDialog, { key: 'Escape' });
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: /new cron job/i })).toBeNull()
+    );
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId('task-workflow-drawer')).toBeInTheDocument();
+
+    // A nested native cancel (the dialog element's own Escape) is also contained.
+    fireEvent.click(screen.getByRole('button', { name: /new job/i }));
+    fireEvent(screen.getByTestId('task-workflow-drawer'), new Event('cancel'));
+    expect(onClose).not.toHaveBeenCalled();
+
+    // After the nested dialog closes, Escape closes the Executive Center again.
+    fireEvent.keyDown(screen.getByRole('dialog', { name: /new cron job/i }), { key: 'Escape' });
+    fireEvent.keyDown(screen.getByTestId('task-workflow-drawer'), { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it('creates a starter DAG when the core has no definitions', async () => {
     client.listDagWorkflows = vi.fn().mockResolvedValue([]);
     client.createDagWorkflow = vi.fn().mockResolvedValue({
@@ -542,6 +677,7 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     client.listTasks = vi.fn().mockRejectedValue(new Error('tasks offline'));
     render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
     expect(await screen.findByTestId('tasks-error')).toHaveTextContent(/tasks offline/i);
+    expect(screen.queryByText(/No active background tasks/i)).toBeNull();
   });
 
   it('renders real swarm status and an error state', async () => {

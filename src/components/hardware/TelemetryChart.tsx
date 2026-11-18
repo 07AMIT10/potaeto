@@ -24,6 +24,34 @@ const COLORS = ['#f97316', '#0ea5e9', '#22c55e', '#a855f7', '#eab308', '#ef4444'
 const MAX_POINTS = 2000;
 const PAD = 8;
 
+/**
+ * Alert metrics come from the core under the raw firmware/alert names, while
+ * the history API exposes canonical chart names. Map them so an alert actually
+ * lands on its series (`temperature`/`cpu_temp` → `temp`).
+ */
+const ALERT_FIELD_ALIASES: Record<string, string> = {
+  temperature: 'temp',
+  temp: 'temp',
+  tempc: 'temp',
+  cpu_temp: 'temp',
+  humidity: 'hum',
+  hum: 'hum',
+  pressure: 'press',
+  presshpa: 'press',
+  press: 'press',
+  proximity: 'prox',
+  prox: 'prox',
+  a: 'light',
+  light: 'light',
+  snd: 'sound',
+  sound: 'sound',
+};
+
+export function canonicalAlertField(field: string): string {
+  const normalized = field.trim().toLowerCase();
+  return ALERT_FIELD_ALIASES[normalized] ?? field.trim();
+}
+
 function colorFor(field: string, fields: string[]): string {
   const index = Math.max(0, fields.indexOf(field));
   return COLORS[index % COLORS.length];
@@ -79,6 +107,19 @@ export function TelemetryChart({
     if (min === max) return { min: min - 1, max: max + 1 };
     return { min, max };
   }, [visible]);
+
+  const windowAlerts = useMemo(
+    () =>
+      alerts
+        .map((alert) => ({ ...alert, field: canonicalAlertField(alert.field) }))
+        .filter(
+          (alert) =>
+            fields.includes(alert.field) &&
+            alert.t >= timeExtent.min &&
+            alert.t <= timeExtent.max,
+        ),
+    [alerts, fields, timeExtent],
+  );
 
   const fieldExtents = useMemo(() => {
     const result: Record<string, { min: number; max: number }> = {};
@@ -226,9 +267,7 @@ export function TelemetryChart({
                 opacity={field === activeField ? 1 : 0.55}
               />
             ))}
-            {alerts
-              .filter((alert) => fields.includes(alert.field))
-              .map((alert, index) => {
+            {windowAlerts.map((alert, index) => {
                 const x = Math.min(100 - PAD, Math.max(PAD, xFor(alert.t)));
                 return (
                   <circle

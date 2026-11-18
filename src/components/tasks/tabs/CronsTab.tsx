@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { CreateJobInput, JobInfo, JobRunInfo, UpdateJobPatch } from '@/lib/core/types';
 
 export interface CronsTabProps {
@@ -16,6 +16,11 @@ export interface CronsTabProps {
   onRefresh: () => void;
   /** Optional server-side cron preview; the drawer supplies the core call. */
   onPreview?: (schedule: string, timezone: string) => Promise<string[]>;
+  /**
+   * Notify the parent shell when the create/edit dialog opens or closes so a
+   * nested Escape does not close the whole Executive Center.
+   */
+  onNestedDialogChange?: (open: boolean) => void;
 }
 
 const TEMPLATES: Record<string, { label: string; workflow: Record<string, unknown> }> = {
@@ -92,12 +97,18 @@ export function CronsTab({
   onLoadRuns,
   onRefresh,
   onPreview,
+  onNestedDialogChange,
 }: CronsTabProps) {
   const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
+  const [historyErrors, setHistoryErrors] = useState<Record<string, string | null>>({});
   const [dialog, setDialog] = useState<DialogState>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [pendingJobId, setPendingJobId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+
+  const dialogRootRef = useRef<HTMLDivElement | null>(null);
+  const nameInputRef = useRef<HTMLInputElement | null>(null);
+  const restoreFocusRef = useRef<HTMLElement | null>(null);
 
   const [name, setName] = useState('');
   const [schedule, setSchedule] = useState('0 8 * * *');
@@ -110,7 +121,55 @@ export function CronsTab({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
 
+  // Let the drawer know a nested dialog owns Escape/focus while it is open.
+  useEffect(() => {
+    onNestedDialogChange?.(dialog !== null);
+  }, [dialog, onNestedDialogChange]);
+
+  useEffect(() => () => onNestedDialogChange?.(false), [onNestedDialogChange]);
+
+  // Move focus into the dialog and restore it to the trigger when closed.
+  useEffect(() => {
+    if (!dialog) {
+      const target = restoreFocusRef.current;
+      restoreFocusRef.current = null;
+      target?.focus?.();
+      return;
+    }
+    nameInputRef.current?.focus();
+  }, [dialog]);
+
+  const handleDialogKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeDialog();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+
+    const root = dialogRootRef.current;
+    if (!root) return;
+    const focusable = Array.from(
+      root.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+      )
+    );
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement;
+    if (event.shiftKey && active === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && active === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+
   const openCreate = () => {
+    restoreFocusRef.current = document.activeElement as HTMLElement | null;
     setDialog({ mode: 'create' });
     setName('');
     setSchedule('0 8 * * *');
@@ -123,6 +182,7 @@ export function CronsTab({
   };
 
   const openEdit = (job: JobInfo) => {
+    restoreFocusRef.current = document.activeElement as HTMLElement | null;
     setDialog({ mode: 'edit', job });
     setName(job.name);
     setSchedule(job.schedule ?? '');
@@ -248,10 +308,14 @@ export function CronsTab({
     }
     setExpandedJobId(job.id);
     setActionError(null);
+    setHistoryErrors((prev) => ({ ...prev, [job.id]: null }));
     try {
       await onLoadRuns(job.id);
+      setHistoryErrors((prev) => ({ ...prev, [job.id]: null }));
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Could not load run history');
+      const message = err instanceof Error ? err.message : 'Could not load run history';
+      setActionError(message);
+      setHistoryErrors((prev) => ({ ...prev, [job.id]: message }));
     }
   };
 
@@ -342,6 +406,7 @@ export function CronsTab({
         {jobs.map((job) => {
           const isExpanded = expandedJobId === job.id;
           const jobRuns = runs[job.id];
+          const historyError = historyErrors[job.id];
           const isPending = pendingJobId === job.id;
           const isPendingDelete = confirmDeleteId === job.id;
 
@@ -483,7 +548,15 @@ export function CronsTab({
                   <div className="text-[10px] uppercase tracking-wider text-[var(--muted)]">
                     Run history
                   </div>
-                  {jobRuns === undefined ? (
+                  {historyError ? (
+                    <div
+                      role="alert"
+                      data-testid={`job-runs-error-${job.id}`}
+                      className="text-xs text-rose-700 dark:text-rose-300 break-words"
+                    >
+                      ⚠️ Run history unavailable: {historyError}
+                    </div>
+                  ) : jobRuns === undefined ? (
                     <div className="text-xs text-[var(--muted)]">Loading run history…</div>
                   ) : jobRuns.length === 0 ? (
                     <div className="text-xs text-[var(--muted)]">No runs recorded yet.</div>
@@ -531,14 +604,10 @@ export function CronsTab({
           onClick={(event) => {
             if (event.target === event.currentTarget) closeDialog();
           }}
-          onKeyDown={(event) => {
-            if (event.key === 'Escape') {
-              event.stopPropagation();
-              closeDialog();
-            }
-          }}
+          onKeyDown={handleDialogKeyDown}
         >
           <div
+            ref={dialogRootRef}
             role="dialog"
             aria-modal="true"
             aria-label={dialog.mode === 'create' ? 'New cron job' : 'Edit cron job'}
@@ -576,6 +645,7 @@ export function CronsTab({
                   </label>
                   <input
                     id="cron-name"
+                    ref={nameInputRef}
                     value={name}
                     onChange={(event) => setName(event.target.value)}
                     placeholder="Morning digest"
