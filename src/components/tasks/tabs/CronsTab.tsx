@@ -274,6 +274,24 @@ export function CronsTab({
     }
   };
 
+  /**
+   * Enter in the form must never create a job with whatever schedule happens
+   * to be in the input. Only an explicit submit control saves; text fields
+   * and selects swallow Enter so the user can finish editing first.
+   */
+  const handleFormKeyDown = (event: React.KeyboardEvent<HTMLFormElement>) => {
+    if (event.key !== 'Enter') return;
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    // Let the workflow editor insert newlines normally.
+    if (target instanceof HTMLTextAreaElement) return;
+    // The explicit Save/Create control owns submission.
+    if (target instanceof HTMLButtonElement) return;
+    if (target instanceof HTMLInputElement || target instanceof HTMLSelectElement) {
+      event.preventDefault();
+    }
+  };
+
   const handleToggle = async (job: JobInfo) => {
     setActionError(null);
     setPendingJobId(job.id);
@@ -627,7 +645,11 @@ export function CronsTab({
               </button>
             </div>
 
-            <form onSubmit={(event) => void handleSubmit(event)} className="flex flex-col min-h-0">
+            <form
+              onSubmit={(event) => void handleSubmit(event)}
+              onKeyDown={handleFormKeyDown}
+              className="flex flex-col min-h-0"
+            >
               <div className="px-4 py-3 space-y-3 overflow-y-auto max-h-[60dvh]">
                 {formError && (
                   <div
@@ -663,6 +685,9 @@ export function CronsTab({
                       value={schedule}
                       onChange={(event) => setSchedule(event.target.value)}
                       placeholder="0 8 * * *"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       className="w-full text-sm font-mono px-3 py-2 rounded-lg bg-[var(--background)] border border-[var(--card-border)]"
                     />
                   </div>
@@ -675,6 +700,9 @@ export function CronsTab({
                       value={timezone}
                       onChange={(event) => setTimezone(event.target.value)}
                       placeholder="UTC"
+                      autoCapitalize="none"
+                      autoCorrect="off"
+                      spellCheck={false}
                       className="w-full text-sm font-mono px-3 py-2 rounded-lg bg-[var(--background)] border border-[var(--card-border)]"
                     />
                   </div>
@@ -739,6 +767,8 @@ export function CronsTab({
                       setTemplate('custom');
                     }}
                     rows={8}
+                    autoCapitalize="none"
+                    autoCorrect="off"
                     spellCheck={false}
                     className="w-full text-[11px] font-mono px-3 py-2 rounded-lg bg-[var(--background)] border border-[var(--card-border)]"
                   />
