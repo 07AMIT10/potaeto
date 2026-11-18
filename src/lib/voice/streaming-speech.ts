@@ -78,6 +78,8 @@ export class StreamingSpeechPlayer {
   private playedAny = false;
   private collectedText = '';
   private detectedEngine: string | null = null;
+  private playbackDone = true;
+  private playbackResolvers: Array<() => void> = [];
 
   constructor(options: StreamingSpeechOptions = {}) {
     this.options = options;
@@ -111,11 +113,14 @@ export class StreamingSpeechPlayer {
     this.playedAny = false;
     this.collectedText = '';
     this.detectedEngine = null;
+    this.playbackDone = true;
+    this.playbackResolvers = [];
     this.abortController = new AbortController();
     this.player =
       this.options.player ??
       new GaplessAudioPlayer({
         sampleRate: DEFAULT_SAMPLE_RATE,
+        onEnded: () => this.markPlaybackDone(),
       });
 
     if (!this.isSupported()) {
@@ -171,6 +176,16 @@ export class StreamingSpeechPlayer {
       } catch {
         // The WAV fallback already best-effort failed; do not throw at the caller.
       }
+      return;
+    }
+
+    // Wait for scheduled audio to finish when we own the gapless player, so
+    // hands-free turns do not start listening over our own speech.
+    if (!this.options.player && this.player && !this.playbackDone) {
+      await new Promise<void>((resolve) => {
+        if (this.playbackDone) resolve();
+        else this.playbackResolvers.push(resolve);
+      });
     }
   }
 
@@ -189,6 +204,7 @@ export class StreamingSpeechPlayer {
     this.resolveDrain();
     this.usingFallback = false;
     this.collectedText = '';
+    this.markPlaybackDone();
 
     try {
       this.player?.interrupt();
@@ -352,11 +368,19 @@ export class StreamingSpeechPlayer {
   private enqueuePcm(samples: Int16Array): void {
     if (!this.player || samples.length === 0) return;
     try {
+      this.playbackDone = false;
       this.player.enqueueChunk(samples);
       this.playedAny = true;
     } catch {
       this.activateFallback('audio');
     }
+  }
+
+  private markPlaybackDone(): void {
+    this.playbackDone = true;
+    const resolvers = this.playbackResolvers;
+    this.playbackResolvers = [];
+    for (const resolve of resolvers) resolve();
   }
 
   private noteEngine(engine: string | null): void {
