@@ -1,19 +1,11 @@
 'use client';
 
-/**
- * Minimal swarm status contract rendered by the tab. The drawer passes the
- * mapped `GET /v1/swarms/status` response; no placeholder values are added in
- * the component.
- */
-export interface SwarmStatusView {
-  max_concurrency: number;
-  active_slots: number;
-  available_slots?: number;
-  subagents: Array<{ role: string; status: string; task_id?: string }>;
-}
+import type { SwarmStatus } from '@/lib/core/types';
+
+export type { SwarmStatus };
 
 export interface SwarmsTabProps {
-  status: SwarmStatusView | null;
+  status: SwarmStatus | null;
   loading: boolean;
   error: string | null;
   onRefresh: () => void;

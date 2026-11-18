@@ -29,6 +29,7 @@ import type {
   PushStatus,
   ScheduledTimerItem,
   SyncResponse,
+  SwarmStatus,
   TaskRun,
   TaskSummary,
   TelemetryData,
@@ -112,6 +113,20 @@ interface WireMemoryItem {
 }
 interface WireMemoryListResponse {
   memories: WireMemoryItem[];
+}
+interface WireSwarmStatus {
+  host_concurrency?: {
+    active_subagents?: number;
+    max_concurrency?: number;
+    available_slots?: number;
+    queued_tasks?: number;
+  };
+  active_instances?: Array<{
+    subagent_id?: string;
+    role?: string;
+    status?: string;
+    task_id?: string;
+  }>;
 }
 interface WireTelemetryResponse {
   connected: boolean;
@@ -416,6 +431,22 @@ export class CoreClient {
       `/v1/workflows/dag/${encodeURIComponent(id)}/execute`,
       { method: 'POST' }
     );
+  }
+
+  /** Fetch the live swarm coordinator concurrency and active subagent rows. */
+  async getSwarmStatus(): Promise<SwarmStatus> {
+    const wire = await this.requestJson<WireSwarmStatus>('/v1/swarms/status');
+    const host = wire.host_concurrency ?? {};
+    return {
+      max_concurrency: host.max_concurrency ?? 0,
+      active_slots: host.active_subagents ?? 0,
+      available_slots: host.available_slots ?? 0,
+      subagents: (wire.active_instances ?? []).map((instance) => ({
+        role: instance.role ?? 'unknown',
+        status: instance.status ?? 'unknown',
+        ...(instance.task_id ? { task_id: instance.task_id } : {}),
+      })),
+    };
   }
 
   /**

@@ -301,6 +301,14 @@ export interface TaskRun {
   progress?: number | null;
 }
 
+/** Live swarm coordinator status from `GET /v1/swarms/status`. */
+export interface SwarmStatus {
+  max_concurrency: number;
+  active_slots: number;
+  available_slots?: number;
+  subagents: Array<{ role: string; status: string; task_id?: string }>;
+}
+
 export interface WorkflowExecutionResponse {
   workflow: string;
   status: 'completed' | 'failed' | 'running' | string;

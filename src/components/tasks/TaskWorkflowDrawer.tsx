@@ -6,6 +6,7 @@ import type {
   ApprovalRequest,
   DagWorkflowDefinition,
   MonitorStatus,
+  SwarmStatus,
   TaskRun,
   TaskSummary,
   TelemetryData,
@@ -81,6 +82,11 @@ export function TaskWorkflowDrawer({
   const [dagError, setDagError] = useState<string | null>(null);
   const [dagTask, setDagTask] = useState<TaskRun | null>(null);
   const dagUnsubscribeRef = useRef<(() => void) | null>(null);
+
+  // Swarm coordinator status
+  const [swarmStatus, setSwarmStatus] = useState<SwarmStatus | null>(null);
+  const [swarmLoading, setSwarmLoading] = useState<boolean>(false);
+  const [swarmError, setSwarmError] = useState<string | null>(null);
 
   const handleNodeMove = (nodeId: string, newPos: { x: number; y: number }) => {
     setDagNodes((prev) =>
@@ -228,6 +234,33 @@ export function TaskWorkflowDrawer({
     if (!isOpen) return;
     void fetchDags();
   }, [isOpen, fetchDags]);
+
+  // 7. Load live swarm status on open and poll while the tab is visible
+  const fetchSwarmStatus = useCallback(async () => {
+    setSwarmLoading(true);
+    try {
+      const status = await client.getSwarmStatus();
+      setSwarmStatus(status);
+      setSwarmError(null);
+    } catch (err) {
+      setSwarmError(err instanceof Error ? err.message : 'Failed to query swarm status');
+    } finally {
+      setSwarmLoading(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void fetchSwarmStatus();
+  }, [isOpen, fetchSwarmStatus]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'swarms') return;
+    const interval = setInterval(() => {
+      void fetchSwarmStatus();
+    }, 4000);
+    return () => clearInterval(interval);
+  }, [isOpen, activeTab, fetchSwarmStatus]);
 
   // Keep the editable canvas in sync with the selected stored definition.
   useEffect(() => {
@@ -531,10 +564,10 @@ export function TaskWorkflowDrawer({
 
             {activeTab === 'swarms' && (
               <SwarmsTab
-                status={null}
-                loading={false}
-                error={null}
-                onRefresh={() => undefined}
+                status={swarmStatus}
+                loading={swarmLoading}
+                error={swarmError}
+                onRefresh={() => void fetchSwarmStatus()}
               />
             )}
           </div>

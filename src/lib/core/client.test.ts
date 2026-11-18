@@ -124,6 +124,26 @@ describe('CoreClient', () => {
     unsubscribe();
   });
 
+  it('maps the nested swarm status wire shape', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        jsonResponse({
+          host_concurrency: { active_subagents: 1, max_concurrency: 2, available_slots: 1 },
+          active_instances: [{ subagent_id: 'sub_1', role: 'sub_coder', status: 'running', task_id: 't1' }],
+        })
+      )
+    );
+    const client = new CoreClient({ baseUrl: 'http://core' });
+    const status = await client.getSwarmStatus();
+    expect(status).toEqual({
+      max_concurrency: 2,
+      active_slots: 1,
+      available_slots: 1,
+      subagents: [{ role: 'sub_coder', status: 'running', task_id: 't1' }],
+    });
+  });
+
   it('maps the sync wire shape to camelCase', async () => {
     vi.stubGlobal(
       'fetch',

@@ -470,6 +470,23 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     expect(await screen.findByTestId('tasks-error')).toHaveTextContent(/tasks offline/i);
   });
 
+  it('renders real swarm status and an error state', async () => {
+    client.getSwarmStatus = vi
+      .fn()
+      .mockResolvedValueOnce({
+        max_concurrency: 2,
+        active_slots: 1,
+        subagents: [{ role: 'sub_research', status: 'running', task_id: 't9' }],
+      })
+      .mockRejectedValueOnce(new Error('swarm offline'));
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-swarms'));
+    expect(await screen.findByText(/1 \/ 2/)).toBeInTheDocument();
+    expect(screen.getByText('sub_research')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('swarm-refresh-btn'));
+    expect(await screen.findByText(/swarm offline/)).toBeInTheDocument();
+  });
+
   it('switches to Active Swarms & Tasks tab and renders subagent roster & lease health', async () => {
     render(<TaskWorkflowDrawer isOpen={true} onClose={() => {}} pollIntervalMs={60000} />);
 
