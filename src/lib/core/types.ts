@@ -113,12 +113,16 @@ export interface CatalogModel {
   protocol: string;
   pricing: Record<string, unknown> | null;
   retention: string | null;
+  releasedAt?: string | null;
+  featured?: boolean;
 }
 
 export interface ModelCatalog {
   models: CatalogModel[];
   activeModel: string | null;
   activeProvider: string | null;
+  fetchedAt?: string | null;
+  stale?: boolean;
 }
 
 export interface ProviderStat {

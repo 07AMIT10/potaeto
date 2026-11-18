@@ -79,6 +79,10 @@ class OpenRouterProvider(OpenAICompatibleProvider):
         if self._owns_client:
             await self._client.aclose()
 
+    def invalidate_cache(self) -> None:
+        """Drop the cached discovery payload so the next call refetches."""
+        self._cache.invalidate(self.name)
+
     async def list_models(self) -> list[ModelInfo]:
         cached = self._cache.get(self.name)
         if cached is not None:

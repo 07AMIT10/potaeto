@@ -115,6 +115,10 @@ class ModelInfo:
     pricing: dict[str, Any] | None = None
     retention: str | None = None
     base_url: str | None = None
+    #: ISO-8601 date or datetime (UTC) when the provider published a release.
+    released_at: str | None = None
+    #: Provider-highlighted model (OpenCode Go's ``go.featured`` flag).
+    featured: bool = False
 
 
 @dataclass(frozen=True)

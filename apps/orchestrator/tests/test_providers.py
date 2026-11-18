@@ -327,6 +327,19 @@ def test_catalog_cache_ttl_and_stale_serving():
     assert cache.get_stale("p") is None
 
 
+def test_openrouter_invalidate_cache_clears_entries():
+    from app.catalog.cache import CatalogCache
+
+    cache = CatalogCache()
+    cache.set("openrouter", [ModelInfo("openrouter", "m")], ttl_sec=3600)
+    provider = OpenRouterProvider(api_key="k", cache=cache)
+
+    provider.invalidate_cache()
+
+    assert cache.get("openrouter") is None
+    assert cache.get_stale("openrouter") is None
+
+
 def test_catalog_cache_sqlite_persistence(db):
     from app.catalog.cache import CatalogCache
 
@@ -416,6 +429,50 @@ def test_normalize_models_dev_flat_shape():
     assert models[0].context_length == 1000000
     assert models[0].max_output_tokens == 65536
     assert models[0].supports_tools is True
+
+
+def test_opencode_release_date_and_featured():
+    from app.catalog.normalize import opencode_model_to_info
+
+    info = opencode_model_to_info(
+        {
+            "id": "m",
+            "name": "M",
+            "release_date": "2026-10-01",
+            "go": {"featured": True},
+        }
+    )
+    assert info.released_at == "2026-10-01"
+    assert info.featured is True
+
+
+def test_openrouter_created_date():
+    from app.catalog.normalize import openrouter_model_to_info
+
+    info = openrouter_model_to_info(
+        {"id": "m", "name": "M", "created": 1760000000}
+    )
+    assert info.released_at is not None
+    assert info.released_at.startswith("2025-10-09")
+    assert info.featured is False
+
+
+def test_models_dev_release_date_prefers_release_date_then_last_updated():
+    from app.catalog.normalize import normalize_models_dev
+
+    payload = {
+        "opencode-go": {
+            "models": {
+                "a": {"name": "A", "release_date": "2026-09-01", "last_updated": "2026-08-01"},
+                "b": {"name": "B", "last_updated": "2026-07-01"},
+                "c": {"name": "C"},
+            }
+        }
+    }
+    models = {m.id: m for m in normalize_models_dev(payload)}
+    assert models["a"].released_at == "2026-09-01"
+    assert models["b"].released_at == "2026-07-01"
+    assert models["c"].released_at is None
 
 
 class _CatalogProvider:
