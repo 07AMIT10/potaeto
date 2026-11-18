@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from croniter import croniter  # type: ignore
 
 from app.db.repositories.base import dump_json, new_id
+from app.db.repositories.job_runs import JobRunRepo
 from app.db.repositories.jobs import Job, JobRepo
 from app.workflows.engine import WorkflowEngine
 
@@ -73,6 +74,14 @@ def _load_zone(name: str) -> ZoneInfo:
         raise ValueError(f"unknown timezone: {name!r}") from exc
 
 
+def _clean_schedule(schedule: str) -> str:
+    """Strip a cron expression and require the 5-field form used everywhere."""
+    schedule = schedule.strip()
+    if len(schedule.split()) != 5:
+        raise ValueError(f"invalid cron schedule: {schedule!r} (expected 5 fields)")
+    return schedule
+
+
 def _next_after(moment: datetime, schedule: str, zone: ZoneInfo) -> datetime:
     """Return the first cron occurrence strictly after `moment`, in UTC."""
     local = moment.astimezone(zone)
@@ -87,6 +96,23 @@ def _encode_output(output: Any) -> str | None:
     if output is None:
         return None
     return output if isinstance(output, str) else dump_json(output)
+
+
+def preview_next_runs(schedule: str, timezone: str, *, count: int = 3) -> list[str]:
+    """Return the next `count` occurrences as ISO-8601 strings in `timezone`.
+
+    Each value carries the schedule zone's UTC offset, so the client can render
+    it without knowing the zone. An invalid cron expression or timezone raises
+    ``ValueError`` (the API maps that to 422).
+    """
+    schedule = _clean_schedule(schedule)
+    zone = _load_zone(timezone)
+    iterator = croniter(schedule, datetime.now(zone))
+    try:
+        occurrences = [iterator.get_next(datetime) for _ in range(count)]
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"invalid cron schedule: {schedule!r}") from exc
+    return [occurrence.isoformat() for occurrence in occurrences]
 
 
 class Scheduler:
@@ -112,11 +138,11 @@ class Scheduler:
         schedule: str,
         timezone: str,
         workflow_json: dict[str, Any],
+        *,
+        enabled: bool = True,
     ) -> Job:
         """Persist a job and compute its first timezone-aware `next_run`."""
-        schedule = schedule.strip()
-        if len(schedule.split()) != 5:
-            raise ValueError(f"invalid cron schedule: {schedule!r} (expected 5 fields)")
+        schedule = _clean_schedule(schedule)
         zone = _load_zone(timezone)
         next_run = _next_after(datetime.now(UTC), schedule, zone)
         return self.jobs.create(
@@ -124,9 +150,77 @@ class Scheduler:
             schedule=schedule,
             timezone=timezone,
             workflow=workflow_json,
-            next_run=_to_db(next_run),
+            enabled=enabled,
+            next_run=_to_db(next_run) if enabled else None,
             misfire_policy="run_once",
         )
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        name: str | None = None,
+        schedule: str | None = None,
+        timezone: str | None = None,
+        workflow_json: dict[str, Any] | None = None,
+        enabled: bool | None = None,
+    ) -> Job:
+        """Edit a job, revalidating its schedule and resetting the lease.
+
+        A disabled job keeps `next_run` empty, and re-enabling recomputes it from
+        the current time rather than the last stored occurrence, so an old window
+        never fires on enable. A schedule or timezone change also recomputes.
+        """
+        job = self.jobs.require(self.jobs.get(job_id), "job", job_id)
+        fields: dict[str, Any] = {"lease_owner": None, "lease_until": None}
+        if name is not None:
+            fields["name"] = name
+        if workflow_json is not None:
+            fields["workflow_json"] = workflow_json
+
+        effective_schedule = job.schedule
+        effective_timezone = job.timezone
+        if schedule is not None:
+            effective_schedule = _clean_schedule(schedule)
+            fields["schedule"] = effective_schedule
+        if timezone is not None:
+            effective_timezone = timezone
+            fields["timezone"] = effective_timezone
+
+        was_enabled = bool(job.enabled)
+        will_be_enabled = was_enabled if enabled is None else bool(enabled)
+        if enabled is not None:
+            fields["enabled"] = 1 if will_be_enabled else 0
+
+        # Validate eagerly: a disabled job's edited cron must still be rejected
+        # before it is stored, even though no `next_run` is written for it.
+        upcoming: str | None = None
+        if effective_schedule:
+            zone = _load_zone(effective_timezone) if effective_timezone else ZoneInfo("UTC")
+            upcoming = _to_db(_next_after(datetime.now(UTC), effective_schedule, zone))
+
+        reschedule = (
+            schedule is not None or timezone is not None or was_enabled != will_be_enabled
+        )
+        if not will_be_enabled:
+            fields["next_run"] = None
+        elif reschedule:
+            if upcoming is None or not effective_timezone:
+                raise ValueError("cannot schedule a job without a cron schedule and timezone")
+            fields["next_run"] = upcoming
+
+        return self.jobs.update(job_id, **fields)
+
+    def delete_job(self, job_id: str) -> None:
+        """Delete a job and its run history in one transaction.
+
+        `job_runs.job_id` is a plain foreign key (no cascade), so the runs must
+        be removed first or the delete fails.
+        """
+        with self.jobs.write_transaction():
+            self.jobs.require(self.jobs.get(job_id), "job", job_id)
+            JobRunRepo(self.db).delete_for_job(job_id)
+            self.db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
     def lease_due(self, now: datetime | str | None = None) -> list[Job]:
         """Claim every enabled job due at `now`, returning only won claims."""
@@ -162,13 +256,75 @@ class Scheduler:
                     leased.append(job)
         return leased
 
-    def complete(self, job_id: str, status: str, output: Any) -> Job:
-        """Record a run, release the lease, and move `next_run` into the future."""
+    def lease_job(self, job_id: str, now: datetime | str | None = None) -> Job | None:
+        """Claim one due job; `None` means not due, disabled, or already leased."""
+        now_text = _normalize_now(now)
+        lease_until = _to_db(
+            _parse_db(now_text) + timedelta(seconds=self.lease_seconds)
+        )
+        with self.jobs.write_transaction():
+            claimed = self.db.execute(
+                """
+                UPDATE jobs SET lease_owner = ?, lease_until = ?
+                WHERE id = ? AND enabled = 1 AND next_run IS NOT NULL
+                  AND next_run <= ?
+                  AND (lease_until IS NULL OR lease_until < ?)
+                """,
+                (self.owner, lease_until, job_id, now_text, now_text),
+            )
+            if claimed.rowcount != 1:
+                return None
+            return self.jobs.get(job_id)
+
+    def claim_job(self, job_id: str, now: datetime | str | None = None) -> Job | None:
+        """Claim an enabled job for a manual run, even before it is due.
+
+        The lease guard is identical to :meth:`lease_due`; only the due-time
+        predicate is dropped, so "run now" still cannot double-run a job the
+        worker already holds (and never claims a disabled job).
+        """
+        now_text = _normalize_now(now)
+        lease_until = _to_db(
+            _parse_db(now_text) + timedelta(seconds=self.lease_seconds)
+        )
+        with self.jobs.write_transaction():
+            claimed = self.db.execute(
+                """
+                UPDATE jobs SET lease_owner = ?, lease_until = ?
+                WHERE id = ? AND enabled = 1
+                  AND (lease_until IS NULL OR lease_until < ?)
+                """,
+                (self.owner, lease_until, job_id, now_text),
+            )
+            if claimed.rowcount != 1:
+                return None
+            return self.jobs.get(job_id)
+
+    def complete(
+        self,
+        job_id: str,
+        status: str,
+        output: Any,
+        *,
+        advance_next_run: bool = True,
+    ) -> Job:
+        """Record a run, release the lease, and advance `next_run` into the future.
+
+        A manual run of a job that is not yet due passes
+        ``advance_next_run=False``: the run is recorded, but the pending scheduled
+        occurrence is preserved instead of being consumed by the manual trigger.
+        """
         with self.jobs.write_transaction():
             job = self.jobs.require(self.jobs.get(job_id), "job", job_id)
             finished_at = datetime.now(UTC)
-            next_run: str | None = None
-            if job.schedule and job.timezone:
+            next_run: str | None = job.next_run if not advance_next_run else None
+            # Surface the failure reason in its own column so the history view
+            # does not have to parse the output payload.
+            error: str | None = None
+            if status == "error" and isinstance(output, dict):
+                raw_error = output.get("error")
+                error = None if raw_error is None else str(raw_error)
+            if advance_next_run and job.schedule and job.timezone:
                 # Re-run the schedule from the later of "now" and the occurrence
                 # just completed: a missed window fires once, then advances.
                 base = finished_at
@@ -179,17 +335,19 @@ class Scheduler:
                 )
             self.db.execute(
                 """
-                INSERT INTO job_runs (id, job_id, status, started_at, finished_at, output)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO job_runs (id, job_id, status, started_at, finished_at, output, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id("jr"),
                     job_id,
                     status,
-                    # `started_at` names the scheduled occurrence this run covers.
-                    job.next_run,
+                    # For a scheduled run this names the occurrence it covers; a
+                    # manual run has no scheduled occurrence, so it starts now.
+                    job.next_run if advance_next_run else _to_db(finished_at),
                     _to_db(finished_at),
                     _encode_output(output),
+                    error,
                 ),
             )
             self.db.execute(
@@ -253,6 +411,44 @@ class JobRunner:
             except Exception:  # a bad job must not stop the loop
                 logger.exception("scheduler: job run failed")
             await asyncio.sleep(interval_sec)
+
+    async def run_job_now(self, job_id: str) -> Job:
+        """Execute `job_id` immediately under the scheduler's lease.
+
+        The lease is the single-flight gate: a job the worker already holds is
+        returned untouched instead of being executed twice. A job that is not yet
+        due is claimed anyway, but its pending scheduled occurrence is preserved.
+        Disabled jobs are rejected so "run now" cannot bypass the enable switch.
+        """
+        job = self.scheduler.jobs.require(
+            self.scheduler.jobs.get(job_id), "job", job_id
+        )
+        if not job.enabled:
+            raise ValueError(f"job {job_id!r} is disabled")
+
+        now_text = _normalize_now(None)
+        was_due = job.next_run is not None and job.next_run <= now_text
+        claimed = (
+            self.scheduler.lease_job(job_id)
+            if was_due
+            else self.scheduler.claim_job(job_id)
+        )
+        if claimed is None:
+            # Another worker holds a live lease; never double-run the job.
+            return self.scheduler.jobs.require(
+                self.scheduler.jobs.get(job_id), "job", job_id
+            )
+        try:
+            status, output = await self._execute(claimed)
+        except Exception as exc:  # noqa: BLE001 - always release the lease
+            status, output = (
+                "error",
+                {"error": f"{type(exc).__name__}: {exc}", "steps": []},
+            )
+        advance = claimed.next_run is not None and claimed.next_run <= now_text
+        return self.scheduler.complete(
+            job_id, status, output, advance_next_run=advance
+        )
 
     async def _execute(self, job: Job) -> tuple[str, dict[str, Any]]:
         workflow = job.workflow_json

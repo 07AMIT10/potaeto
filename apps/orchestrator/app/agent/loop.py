@@ -25,23 +25,16 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from app.agent.context import DEFAULT_TOKEN_BUDGET, ContextBuilder
-from app.db.repositories.base import transaction
 from app.db.repositories.approvals import ApprovalRepo
+from app.db.repositories.base import transaction
 from app.db.repositories.conversations import ConversationRepo
 from app.db.repositories.messages import Message, MessageRepo
 from app.db.repositories.sync import SyncRepo
 from app.db.repositories.tool_calls import ToolCallRepo
 from app.db.repositories.usage import UsageRepo, normalize_usage
 from app.memory.service import MemoryService
-from app.memory.tools import MemoryTools
 from app.providers.base import ChatMessage, ChatRequest, StreamEvent
-from app.tools.arduino import ArduinoTools
-from app.tools.lens_mcp import LensResearchTools
-from app.tools.monitor import MonitorTools
 from app.tools.registry import ApprovalRequiredError, ToolRegistry
-from app.tools.robot import RobotTools
-from app.tools.run_command import run_command
-from app.tools.vision import VisionTools
 
 logger = logging.getLogger(__name__)
 
@@ -259,22 +252,21 @@ class AgentLoop:
             self.tools = self.registry.as_tool_map()
         else:
             if tools is None:
-                # Memory governance, read-only host/network monitors, Lens MCP research,
-                # Arduino hardware controls, robot embodiment, and sandboxed run_command (approval-gated).
-                self.tools = {
-                    **MemoryTools(db, default_scope=self.memory_scope).as_tool_map(),
-                    **MonitorTools(db).as_tool_map(),
-                    **LensResearchTools().as_tool_map(),
-                    **ArduinoTools().as_tool_map(),
-                    **RobotTools().as_tool_map(),
-                    **VisionTools().as_tool_map(),
-                    "run_command": run_command,
-                }
+                # The factory imports this module, so the reuse must be lazy.
+                from app.agent.factory import build_tool_registry
+
+                self.registry = build_tool_registry(
+                    db, memory_scope=self.memory_scope
+                )
+                # Keep an injected approval repo authoritative (tests and hosts
+                # may supply their own); otherwise the factory's repo stands.
+                self.registry.approval_repo = self.approval_repo
+                self.tools = self.registry.as_tool_map()
             else:
                 self.tools = dict(tools)
-            self.registry = ToolRegistry.from_tool_map(
-                self.tools, approval_repo=self.approval_repo
-            )
+                self.registry = ToolRegistry.from_tool_map(
+                    self.tools, approval_repo=self.approval_repo
+                )
         self.model = model
         # A cap must be sent explicitly: OpenRouter interprets a missing
         # ``max_tokens`` as the model maximum and can reject the request.

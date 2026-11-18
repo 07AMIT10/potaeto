@@ -8,12 +8,13 @@ import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.agent.factory import build_agent_loop, choices_from_state
+from app.agent.factory import build_agent_loop, build_tool_registry, choices_from_state
 from app.agent.loop import TurnQueue
 from app.agent.swarm import SwarmCoordinator
 from app.agent.tasks import TaskEngine
@@ -41,7 +42,7 @@ from app.hardware.arduino import ArduinoBridge
 from app.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
 from app.memory.indexer import MemoryIndexer
 from app.model_selection import read_active_selection, select_providers
-from app.providers.registry import ProviderRegistry, first_model_info
+from app.providers.registry import ProviderRegistry, build_provider, first_model_info
 from app.scheduler.runner import JobRunner, Notify, Scheduler
 from app.security.ratelimit import RateLimiter
 from app.telegram.bot import TelegramBot
@@ -148,6 +149,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.telegram_bot = None
     app.state.scheduler = Scheduler(db)
     app.state.job_runner = None
+    # "Run now" must work even when the background poll is disabled, so the
+    # router can build the same runner on demand.
+    app.state.job_runner_factory = partial(_build_job_runner, app)
     app.state.job_notify_client = None
     app.state.swarm_coordinator = SwarmCoordinator()
     app.state.task_engine = TaskEngine(db, swarm_coordinator=app.state.swarm_coordinator)
@@ -248,9 +252,29 @@ def _start_telegram_bot(app: FastAPI) -> asyncio.Task | None:
     return asyncio.create_task(bot.run_forever(), name="telegram-bot")
 
 
+def _build_job_runner(app: FastAPI) -> JobRunner:
+    """Build the runner shared by the background loop and "run now".
+
+    The runner gets the same tools as a chat turn and the active provider chain,
+    so scheduled `tool` and `llm` steps execute for real instead of failing on an
+    empty registry. A missing provider leaves `provider=None`; LLM steps then
+    record a clear error instead of pretending they ran.
+    """
+    state = app.state
+    choices = choices_from_state(state)
+    return JobRunner(
+        state.scheduler,
+        _telegram_notify(app),
+        registry=build_tool_registry(
+            state.db, memory_scope=state.settings.memory_scope
+        ),
+        provider=build_provider(choices) if choices else None,
+    )
+
+
 def _start_job_runner(app: FastAPI) -> asyncio.Task:
     """Start the durable job runner as an optional background task."""
-    runner = JobRunner(app.state.scheduler, _telegram_notify(app))
+    runner = app.state.job_runner or _build_job_runner(app)
     app.state.job_runner = runner
     logger.info("scheduler: job runner started")
     return asyncio.create_task(runner.run_forever(), name="job-runner")
