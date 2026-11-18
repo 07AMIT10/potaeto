@@ -7,8 +7,9 @@ import json
 import logging
 import sqlite3
 import time
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from typing import Any
 
 from app.providers.base import ModelInfo
 
@@ -23,6 +24,19 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+@dataclass
+class CatalogSnapshot:
+    """One provider's catalog plus its freshness metadata."""
+
+    models: list[ModelInfo]
+    fetched_at: str | None
+    stale: bool
+
+
+# (expires_at, models, etag, fetched_at)
+_Entry = tuple[float, list[ModelInfo], str | None, str | None]
+
+
 class CatalogCache:
     """Caches ``list_models`` results per provider with a per-provider TTL.
 
@@ -30,19 +44,23 @@ class CatalogCache:
     known result even after expiry so callers can serve stale on a network
     failure. An optional ETag is stored for conditional fetches.
 
+    ``get_snapshot``/``get_stale_snapshot`` wrap the same entries with the
+    ``fetched_at`` timestamp and a ``stale`` flag so the API can tell the client
+    how old the catalog is.
+
     When a ``sqlite3.Connection`` is provided, ``set`` upserts each model into
     the ``model_catalog`` table and ``get``/``get_stale`` fall back to it when
     the in-memory entry is absent (e.g. after a restart).
     """
 
     def __init__(self, db: sqlite3.Connection | None = None) -> None:
-        self._entries: dict[str, tuple[float, list[ModelInfo], str | None]] = {}
+        self._entries: dict[str, _Entry] = {}
         self._db = db
 
     def get(self, provider: str) -> list[ModelInfo] | None:
         entry = self._entries.get(provider)
         if entry is not None:
-            expires_at, models, _ = entry
+            expires_at, models, _, _ = entry
             if time.monotonic() < expires_at:
                 return models
             return None  # expired in-memory entry
@@ -53,6 +71,28 @@ class CatalogCache:
         if entry is not None:
             return entry[1]
         return self._load(provider)
+
+    def get_snapshot(self, provider: str) -> CatalogSnapshot | None:
+        """Return a fresh (unexpired) snapshot, or ``None`` on a miss/expiry."""
+        entry = self._entries.get(provider)
+        if entry is not None:
+            expires_at, models, _, fetched_at = entry
+            if time.monotonic() < expires_at:
+                return CatalogSnapshot(
+                    models=list(models), fetched_at=fetched_at, stale=False
+                )
+            return None  # expired in-memory entry
+        return self._load_snapshot(provider)
+
+    def get_stale_snapshot(self, provider: str) -> CatalogSnapshot | None:
+        """Return the last known snapshot even after expiry (``stale=True``)."""
+        entry = self._entries.get(provider)
+        if entry is not None:
+            _, models, _, fetched_at = entry
+            return CatalogSnapshot(
+                models=list(models), fetched_at=fetched_at, stale=True
+            )
+        return self._load_snapshot(provider)
 
     def get_etag(self, provider: str) -> str | None:
         entry = self._entries.get(provider)
@@ -67,8 +107,14 @@ class CatalogCache:
         ttl_sec: float,
         etag: str | None = None,
     ) -> None:
-        self._entries[provider] = (time.monotonic() + ttl_sec, list(models), etag)
-        self._persist(provider, models, etag)
+        fetched_at = _now_iso()
+        self._entries[provider] = (
+            time.monotonic() + ttl_sec,
+            list(models),
+            etag,
+            fetched_at,
+        )
+        self._persist(provider, models, etag, fetched_at)
 
     def invalidate(self, provider: str | None = None) -> None:
         if provider is None:
@@ -146,11 +192,14 @@ class CatalogCache:
             pass
 
     def _persist(
-        self, provider: str, models: list[ModelInfo], etag: str | None
+        self,
+        provider: str,
+        models: list[ModelInfo],
+        etag: str | None,
+        fetched_at: str,
     ) -> None:
         if self._db is None:
             return
-        fetched = _now_iso()
         try:
             self._db.execute(
                 "DELETE FROM model_catalog WHERE provider = ?", (provider,)
@@ -160,19 +209,23 @@ class CatalogCache:
                     "INSERT OR REPLACE INTO model_catalog"
                     " (provider, model_id, payload_json, fetched_at, etag)"
                     " VALUES (?, ?, ?, ?, ?)",
-                    (provider, model.id, json.dumps(asdict(model)), fetched, etag),
+                    (provider, model.id, json.dumps(asdict(model)), fetched_at, etag),
                 )
             self._db.commit()
         except sqlite3.Error:
             pass
 
     def _load(self, provider: str) -> list[ModelInfo] | None:
+        snapshot = self._load_snapshot(provider)
+        return snapshot.models if snapshot is not None else None
+
+    def _load_snapshot(self, provider: str) -> CatalogSnapshot | None:
         if self._db is None:
             return None
         try:
             rows = self._db.execute(
-                "SELECT payload_json, etag FROM model_catalog WHERE provider = ?"
-                " ORDER BY model_id",
+                "SELECT payload_json, etag, fetched_at FROM model_catalog"
+                " WHERE provider = ? ORDER BY model_id",
                 (provider,),
             ).fetchall()
         except sqlite3.Error:
@@ -181,13 +234,16 @@ class CatalogCache:
             return None
         models: list[ModelInfo] = []
         etag: str | None = None
-        for payload, row_etag in rows:
+        fetched_at: str | None = None
+        for payload, row_etag, row_fetched_at in rows:
             try:
                 models.append(ModelInfo(**json.loads(payload)))
             except (TypeError, ValueError):
                 continue
             if etag is None and row_etag:
                 etag = row_etag
+            if fetched_at is None and row_fetched_at:
+                fetched_at = row_fetched_at
         if not models:
             return None
         # Repopulate the in-memory entry so repeated gets avoid SQLite.
@@ -195,8 +251,9 @@ class CatalogCache:
             time.monotonic() + _SQLITE_RELOAD_TTL_SEC,
             models,
             etag,
+            fetched_at,
         )
-        return models
+        return CatalogSnapshot(models=list(models), fetched_at=fetched_at, stale=True)
 
     def _load_etag(self, provider: str) -> str | None:
         if self._db is None:

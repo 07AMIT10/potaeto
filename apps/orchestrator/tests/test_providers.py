@@ -327,6 +327,19 @@ def test_catalog_cache_ttl_and_stale_serving():
     assert cache.get_stale("p") is None
 
 
+def test_openrouter_invalidate_cache_clears_entries():
+    from app.catalog.cache import CatalogCache
+
+    cache = CatalogCache()
+    cache.set("openrouter", [ModelInfo("openrouter", "m")], ttl_sec=3600)
+    provider = OpenRouterProvider(api_key="k", cache=cache)
+
+    provider.invalidate_cache()
+
+    assert cache.get("openrouter") is None
+    assert cache.get_stale("openrouter") is None
+
+
 def test_catalog_cache_sqlite_persistence(db):
     from app.catalog.cache import CatalogCache
 

@@ -16,11 +16,11 @@ import logging
 import sqlite3
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.auth.dependencies import AuthContext, get_db, require_device
-from app.catalog.cache import CatalogCache
+from app.catalog.cache import CatalogCache, CatalogSnapshot
 from app.db.repositories.usage import UsageRepo
 from app.model_selection import (
     apply_model_selection,
@@ -72,6 +72,10 @@ class ModelCatalogResponse(BaseModel):
     models: list[ModelInfoResponse]
     active_model: str | None = None
     active_provider: str | None = None
+    #: Oldest provider fetch time (UTC ISO-8601), or ``None`` when unknown.
+    fetched_at: str | None = None
+    #: True when any provider catalog could only be served from cache.
+    stale: bool = False
 
 
 class ActiveModelRequest(BaseModel):
@@ -108,15 +112,27 @@ class ProviderUsageSummaryResponse(BaseModel):
 
 
 async def _provider_models(
-    provider: Any, db: sqlite3.Connection | None = None
-) -> list[ModelInfo]:
+    provider: Any,
+    db: sqlite3.Connection | None = None,
+    refresh: bool = False,
+) -> CatalogSnapshot:
     name = getattr(provider, "name", "unknown")
+    if refresh:
+        invalidate = getattr(provider, "invalidate_cache", None)
+        if callable(invalidate):
+            invalidate()
+        if db is not None and name:
+            CatalogCache(db=db).invalidate(name)
+
     try:
         models = await asyncio.wait_for(provider.list_models(), CATALOG_TIMEOUT_SEC)
         if models:
-            if db is not None:
-                CatalogCache(db=db).set(name, models, ttl_sec=3600.0)
-            return models
+            cache = CatalogCache(db=db)
+            cache.set(name, models, ttl_sec=3600.0)
+            snapshot = cache.get_snapshot(name)
+            if snapshot is not None:
+                return snapshot
+            return CatalogSnapshot(models=list(models), fetched_at=None, stale=False)
     except TimeoutError:
         logger.warning("model catalog fetch for %s timed out", name)
     except Exception as exc:  # noqa: BLE001 - one bad provider must not hide the rest
@@ -129,15 +145,15 @@ async def _provider_models(
 
     # Stale-while-error fallback: return last cached entries rather than raising error
     cache = getattr(provider, "_cache", None)
-    if cache is not None and hasattr(cache, "get_stale"):
-        stale = cache.get_stale(name)
-        if stale:
-            return stale
+    if cache is not None and hasattr(cache, "get_stale_snapshot"):
+        snapshot = cache.get_stale_snapshot(name)
+        if snapshot is not None and snapshot.models:
+            return snapshot
     if db is not None and name:
-        stale = CatalogCache(db=db).get_stale(name)
-        if stale:
-            return stale
-    return []
+        snapshot = CatalogCache(db=db).get_stale_snapshot(name)
+        if snapshot is not None and snapshot.models:
+            return snapshot
+    return CatalogSnapshot(models=[], fetched_at=None, stale=True)
 
 
 @router.get("/models/usage", response_model=ProviderUsageSummaryResponse)
@@ -154,21 +170,31 @@ async def get_models_usage(
 async def list_models(
     request: Request,
     ctx: Annotated[AuthContext, Depends(require_device)],
+    refresh: bool = Query(False, description="Bypass caches and refetch providers"),
 ) -> ModelCatalogResponse:
     """Return the normalized catalog for every configured provider."""
     registry = getattr(request.app.state, "providers", None)
     names = registry.names() if registry is not None else []
     providers = [registry.get(name) for name in names]
     db = getattr(request.app.state, "db", None)
-    results = await asyncio.gather(
-        *(_provider_models(provider, db=db) for provider in providers if provider is not None)
+    snapshots = await asyncio.gather(
+        *(
+            _provider_models(provider, db=db, refresh=refresh)
+            for provider in providers
+            if provider is not None
+        )
     )
-    models = [ModelInfoResponse.from_info(info) for batch in results for info in batch]
+    models = [
+        ModelInfoResponse.from_info(info) for batch in snapshots for info in batch.models
+    ]
+    fetched_times = [snap.fetched_at for snap in snapshots if snap.fetched_at]
     active = read_active_selection(request.app.state.db)
     return ModelCatalogResponse(
         models=models,
         active_model=request.app.state.model or None,
         active_provider=(active[1] or None) if active else None,
+        fetched_at=min(fetched_times) if fetched_times else None,
+        stale=any(snap.stale for snap in snapshots),
     )
 
 

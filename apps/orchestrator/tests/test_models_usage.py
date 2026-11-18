@@ -144,3 +144,111 @@ def test_models_endpoint_stale_while_error(client, paired_device, api_db):
     body = response.json()
     model_ids = [m["id"] for m in body["models"]]
     assert "cached_model_1" in model_ids
+    assert body["stale"] is True
+
+
+def test_catalog_reports_fetched_at_and_stale(client, paired_device):
+    """The first catalog fetch is fresh; a later failure serves the cached copy as stale."""
+    from app.providers.registry import ProviderRegistry
+
+    class FlakyProvider:
+        name = "flaky_freshness"
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def list_models(self):
+            self.calls += 1
+            if self.calls > 1:
+                raise ConnectionError("offline")
+            return [ModelInfo(provider="flaky_freshness", id="m1", name="M1")]
+
+    registry = ProviderRegistry()
+    registry.register(FlakyProvider())
+    client.app.state.providers = registry
+    headers = {"Authorization": f"Bearer {paired_device.token}"}
+
+    first = client.get("/v1/models", headers=headers).json()
+    assert first["fetched_at"] is not None
+    assert first["stale"] is False
+    assert [m["id"] for m in first["models"]] == ["m1"]
+
+    second = client.get("/v1/models", headers=headers).json()
+    assert second["fetched_at"] == first["fetched_at"]
+    assert second["stale"] is True
+    assert [m["id"] for m in second["models"]] == ["m1"]
+
+
+def test_models_refresh_invalidates_provider_and_cache(client, paired_device, api_db):
+    """`?refresh=true` clears the provider cache and the persisted catalog first."""
+    from app.providers.registry import ProviderRegistry
+
+    class RefreshProvider:
+        name = "refreshable"
+
+        def __init__(self) -> None:
+            self.invalidations = 0
+
+        def invalidate_cache(self) -> None:
+            self.invalidations += 1
+
+        async def list_models(self):
+            return [ModelInfo(provider="refreshable", id="fresh", name="Fresh")]
+
+    cache = CatalogCache(db=api_db)
+    cache.set(
+        "refreshable",
+        [ModelInfo(provider="refreshable", id="stale", name="Stale")],
+        ttl_sec=3600,
+    )
+
+    provider = RefreshProvider()
+    registry = ProviderRegistry()
+    registry.register(provider)
+    client.app.state.providers = registry
+    headers = {"Authorization": f"Bearer {paired_device.token}"}
+
+    body = client.get("/v1/models?refresh=true", headers=headers).json()
+    assert provider.invalidations == 1
+    assert [m["id"] for m in body["models"]] == ["fresh"]
+    assert body["stale"] is False
+
+    cached_ids = [
+        row["model_id"]
+        for row in api_db.execute("SELECT model_id FROM model_catalog").fetchall()
+    ]
+    assert cached_ids == ["fresh"]
+
+
+def test_catalog_snapshot_exposes_fetched_at_and_staleness(db):
+    """Snapshots carry the persisted fetched_at and a TTL-derived stale flag."""
+    cache = CatalogCache(db=db)
+    cache.set("snapshot_provider", [ModelInfo("snapshot_provider", "m")], ttl_sec=-1)
+
+    stale = cache.get_stale_snapshot("snapshot_provider")
+    assert stale is not None
+    assert stale.stale is True
+    assert stale.fetched_at is not None
+    assert stale.models[0].id == "m"
+    assert cache.get_snapshot("snapshot_provider") is None  # expired
+
+    cache.set("snapshot_provider", [ModelInfo("snapshot_provider", "m")], ttl_sec=3600)
+    fresh = cache.get_snapshot("snapshot_provider")
+    assert fresh is not None
+    assert fresh.stale is False
+    assert fresh.fetched_at is not None
+
+    cache.invalidate("snapshot_provider")
+    assert cache.get_snapshot("snapshot_provider") is None
+    assert cache.get_stale_snapshot("snapshot_provider") is None
+
+
+def test_catalog_snapshot_in_memory_without_db():
+    """An in-memory cache still reports when the entry was stored."""
+    cache = CatalogCache()
+    cache.set("p", [ModelInfo("p", "m")], ttl_sec=3600)
+    snapshot = cache.get_snapshot("p")
+    assert snapshot is not None
+    assert snapshot.stale is False
+    assert snapshot.fetched_at is not None
+    assert cache.get_stale_snapshot("p").stale is True
