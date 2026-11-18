@@ -811,6 +811,7 @@ export class CoreClient {
         conversation_id: input.conversationId,
         message: input.message,
         client_message_id: input.clientMessageId,
+        voice_mode: input.voiceMode ?? false,
       }),
     });
     if (!response.ok) {

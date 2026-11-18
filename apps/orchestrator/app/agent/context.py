@@ -101,6 +101,7 @@ class ContextBuilder:
         user_message: str,
         *,
         tools_enabled: bool = True,
+        voice_mode: bool = False,
     ) -> list[TextMessage]:
         entity = self.entities.get(entity_id) if self.entities else None
         memories = (
@@ -114,7 +115,10 @@ class ContextBuilder:
             else []
         )
         system_prompt = build_system_prompt(
-            entity, memories, tools_enabled=tools_enabled
+            entity,
+            memories,
+            tools_enabled=tools_enabled,
+            voice_mode=voice_mode,
         )
 
         existing_summary = self._summary(conversation_id) if self.conn else None

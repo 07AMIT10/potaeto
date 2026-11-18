@@ -38,20 +38,51 @@ def _model_sample_rate(model_path: Path) -> int | None:
     return int(rate) if isinstance(rate, (int, float)) and rate > 0 else None
 
 
+#: Emoji, pictographs, dingbats, arrows, and other visual-only glyphs. Speech
+#: engines either drop them or read their Unicode names ("grinning face with
+#: smiling eyes"), so they never belong in synthesized audio. Ordinary
+#: punctuation (``.,;:!?'"-()%``) is deliberately preserved.
+_NON_SPEECH_SYMBOL_RE = re.compile(
+    "["
+    "\U0001F000-\U0001FAFF"  # emoji, pictographs, flags, skin tones
+    "\u2190-\u21FF"  # arrows
+    "\u2300-\u23FF"  # technical symbols (hourglass, stopwatch, ...)
+    "\u2500-\u257F"  # box drawing
+    "\u25A0-\u25FF"  # geometric shapes (squares, triangles, ...)
+    "\u2600-\u27BF"  # miscellaneous symbols + dingbats
+    "\u2B00-\u2BFF"  # supplemental symbols and arrows
+    "\u200B-\u200F"  # zero-width joiners and direction marks
+    "\u20E3"  # combining enclosing keycap
+    "\uFE00-\uFE0F"  # variation selectors (emoji presentation)
+    "\uFEFF"  # zero-width no-break space
+    "]"
+)
+
+
 def sanitize_speech_text(text: str) -> str:
     """Sanitize text for speech synthesis by stripping emotive action tags and markdown symbols.
 
-    Prevents TTS engines (like Piper) from speaking literal words like 'asterisk'.
+    Prevents TTS engines (like Piper) from speaking literal words like
+    'asterisk', and drops emojis/pictographs that Kokoro would vocalize as
+    symbol names. Ordinary punctuation is preserved.
     """
-    # 1. Strip emotive action tags like *waves happily* or *smiles*
-    cleaned = re.sub(r"(?<!\*)\*[^\s*](?:[^*\n]{0,118}[^\s*])?\*(?!\*)", "", text)
-    # 2. Strip markdown headers (e.g. #, ##)
+    # 1. Strip emojis, pictographs, and other visual-only symbols.
+    cleaned = _NON_SPEECH_SYMBOL_RE.sub("", text)
+    # 2. Strip emotive action tags like *waves happily* or *smiles*
+    cleaned = re.sub(r"(?<!\*)\*[^\s*](?:[^*\n]{0,118}[^\s*])?\*(?!\*)", "", cleaned)
+    # 3. Strip markdown headers (e.g. #, ##)
     cleaned = re.sub(r"#+\s*", "", cleaned)
-    # 3. Strip bold/italic/strikethrough markers: **, __, ~~, `
+    # 4. Strip bold/italic/strikethrough markers: **, __, ~~, `
     cleaned = re.sub(r"[*_~`]", "", cleaned)
-    # 4. Collapse whitespace
+    # 5. Drop the space an emoji leaves in front of punctuation ("done 👍.")
+    cleaned = re.sub(r"\s+([.,!?;:])", r"\1", cleaned)
+    # 6. Collapse whitespace
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned if cleaned else text
+    if cleaned:
+        return cleaned
+    # Markdown-only text such as "*yawns*" keeps its historical fallback, but
+    # emoji-only text must synthesize nothing instead of the original glyphs.
+    return text if re.search(r"\w", text) else ""
 
 
 def _write_fallback_wav(

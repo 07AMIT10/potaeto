@@ -41,6 +41,11 @@ export interface ChatStreamInput {
   message: string;
   /** Client-generated ULID used as the server-side message id (dedupe). */
   clientMessageId?: string;
+  /**
+   * True when the UI is in voice/hands-free mode and will speak the reply.
+   * Asks the model for emoji-free, spoken-style output.
+   */
+  voiceMode?: boolean;
 }
 
 export type PushStatus = 'applied' | 'duplicate' | 'conflict' | 'unsupported' | 'error';

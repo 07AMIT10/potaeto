@@ -36,6 +36,9 @@ class ChatStreamRequest(BaseModel):
     conversation_id: str = Field(min_length=1)
     message: str = Field(min_length=1)
     client_message_id: str | None = Field(default=None, min_length=1)
+    #: True when the client is in voice/hands-free mode and will speak the
+    #: reply; asks the model for emoji-free, spoken-style output.
+    voice_mode: bool = False
 
 
 class PrimaryAgentResponse(BaseModel):
@@ -185,6 +188,7 @@ async def chat_stream(
                 req.message,
                 channel="app",
                 client_message_id=req.client_message_id,
+                voice_mode=req.voice_mode,
             ),
             release=lambda: loop.release_turn(req.conversation_id),
         ),

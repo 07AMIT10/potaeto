@@ -18,6 +18,7 @@ from app.voice.parallel_tts import (
     compute_engine_cache_key,
     merge_short_units,
 )
+from app.voice.tts import sanitize_speech_text
 
 
 def test_clause_0_first_sentence_priority() -> None:
@@ -582,3 +583,37 @@ def test_unversioned_parallel_cache_with_a_bad_header_is_ignored(tmp_path: Path)
     with wave.open(str(manager.cache_path_for(text, speed=1.0)), "rb") as wf:
         assert wf.getframerate() == engine.sample_rate
     manager.shutdown(wait=True)
+# ---------------------------------------------------------------------------
+# Speech sanitizer: emojis and visual-only symbols never reach the engine
+# ---------------------------------------------------------------------------
+
+
+def test_sanitize_speech_text_strips_emojis_between_words() -> None:
+    assert sanitize_speech_text("Hello 👋 there") == "Hello there"
+    assert sanitize_speech_text("Family 👨‍👩‍👧‍👦 time") == "Family time"
+
+
+def test_sanitize_speech_text_strips_emoji_before_punctuation() -> None:
+    assert sanitize_speech_text("Great job ✅🎉!") == "Great job!"
+    assert sanitize_speech_text("Done 👍. Next ❤️?") == "Done. Next?"
+
+
+def test_sanitize_speech_text_strips_visual_only_symbols() -> None:
+    assert sanitize_speech_text("Next → step") == "Next step"
+    assert sanitize_speech_text("Box ┌───┐ here") == "Box here"
+
+
+def test_sanitize_speech_text_preserves_normal_punctuation() -> None:
+    spoken = "Wait... really? Yes! (2 of 3) — 50% done; fine, thanks."
+    assert sanitize_speech_text(spoken) == spoken
+
+
+def test_sanitize_speech_text_emoji_only_synthesizes_nothing() -> None:
+    assert sanitize_speech_text("👋🎉") == ""
+
+
+def test_sanitize_speech_text_unaffected_by_new_rules() -> None:
+    # Existing markdown/action-tag behaviour is unchanged.
+    assert sanitize_speech_text("Hello *waves* there") == "Hello there"
+    assert sanitize_speech_text("### Status: `ok`") == "Status: ok"
+    assert sanitize_speech_text("*yawns*") == "*yawns*"

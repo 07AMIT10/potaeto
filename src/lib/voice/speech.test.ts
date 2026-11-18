@@ -31,6 +31,16 @@ Enjoy! [model-restriction-2026]
     expect(cleaned).not.toContain('###');
   });
 
+  it('strips emojis and visual-only symbols but keeps punctuation', () => {
+    expect(cleanSpeechText('Hello 👋 there')).toBe('Hello there');
+    expect(cleanSpeechText('Great job ✅🎉!')).toBe('Great job!');
+    expect(cleanSpeechText('Next → step ┌───┐')).toBe('Next step');
+    expect(cleanSpeechText('Wait... really? Yes! (2 of 3) — 50% done; fine, thanks.')).toBe(
+      'Wait... really? Yes! (2 of 3) — 50% done; fine, thanks.'
+    );
+    expect(cleanSpeechText('👋🎉')).toBe('');
+  });
+
   it('returns false when text is empty or whitespace', async () => {
     const res = await player.speak('   ');
     expect(res).toBe(false);
