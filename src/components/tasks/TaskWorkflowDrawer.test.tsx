@@ -1,6 +1,7 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskWorkflowDrawer } from './TaskWorkflowDrawer';
+import type { CoreClient } from '@/lib/core/client';
 import type { MonitorStatus, TelemetryData, WorkflowExecutionResponse } from '@/lib/core/types';
 
 const mockMonitorStatus: MonitorStatus = {
@@ -61,21 +62,26 @@ const mockWorkflowResponse: WorkflowExecutionResponse = {
   },
 };
 
-const mocks = vi.hoisted(() => ({
-  getMonitorStatus: vi.fn(),
-  getTelemetry: vi.fn(),
-  executeWorkflow: vi.fn(),
-  resolveApproval: vi.fn(),
-}));
+const { mocks, client } = vi.hoisted(() => {
+  const mocked = {
+    getMonitorStatus: vi.fn(),
+    getTelemetry: vi.fn(),
+    executeWorkflow: vi.fn(),
+    resolveApproval: vi.fn(),
+    listTasks: vi.fn(),
+    listWorkflows: vi.fn(),
+    listDagWorkflows: vi.fn(),
+    createDagWorkflow: vi.fn(),
+    executeDagWorkflow: vi.fn(),
+    getSwarmStatus: vi.fn(),
+    subscribeTask: vi.fn(),
+  };
+  return { mocks: mocked, client: mocked as unknown as CoreClient };
+});
 
 vi.mock('@/components/providers/CoreProvider', () => ({
   useCore: () => ({
-    client: {
-      getMonitorStatus: mocks.getMonitorStatus,
-      getTelemetry: mocks.getTelemetry,
-      executeWorkflow: mocks.executeWorkflow,
-      resolveApproval: mocks.resolveApproval,
-    },
+    client,
     online: true,
   }),
   coreBaseUrl: () => '',
@@ -223,6 +229,16 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     // Click on dialog backdrop (not on the sheet)
     fireEvent.click(dialog);
     expect(handleClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders a single scrollable sheet without the swipe carousel', () => {
+    const { container } = render(
+      <TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />
+    );
+    expect(container.querySelector('.Drawer-scroller')).toBeNull();
+    const sheet = screen.getByTestId('drawer-sheet');
+    expect(sheet).toHaveClass('overflow-y-auto');
+    expect(screen.getByTestId('drawer-close-btn')).toBeInTheDocument();
   });
 
   it('switches to Visual DAG tab and renders interactive DAG canvas', async () => {

@@ -152,7 +152,6 @@ export function TaskWorkflowDrawer({
   const client = propClient || fallbackClient || new CoreClient({ baseUrl: coreBaseUrl() });
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const scrollerRef = useRef<HTMLDivElement | null>(null);
   const sheetRef = useRef<HTMLElement | null>(null);
 
   const [activeTab, setActiveTab] = useState<'vitals' | 'workflows' | 'dag' | 'swarms'>('vitals');
@@ -227,10 +226,9 @@ export function TaskWorkflowDrawer({
     return () => clearInterval(interval);
   }, [isOpen, fetchStatus, pollIntervalMs]);
 
-  // 2. Native dialog show/close lifecycle and CSS scroll-snap tracking
+  // 2. Native dialog show/close lifecycle
   useEffect(() => {
     const dialog = dialogRef.current;
-    const scroller = scrollerRef.current;
     if (!dialog) return;
 
     if (isOpen) {
@@ -240,26 +238,9 @@ export function TaskWorkflowDrawer({
         } else {
           dialog.setAttribute('open', '');
         }
-
-        // Scroll sheet into view with Modern Web Guidance fallback
-        if (scroller && typeof scroller.scrollTo === 'function') {
-          if (typeof window !== 'undefined' && !window.CSS?.supports?.('scroll-initial-target', 'nearest')) {
-            scroller.scrollTo({ left: scroller.offsetWidth || 380, behavior: 'instant' as ScrollBehavior });
-            requestAnimationFrame(() => {
-              requestAnimationFrame(() => {
-                scroller?.scrollTo({ left: 0, behavior: 'smooth' });
-              });
-            });
-          } else {
-            scroller.scrollTo({ left: 0, behavior: 'smooth' });
-          }
-        }
       }
     } else {
       if (dialog.open) {
-        if (scroller && typeof scroller.scrollTo === 'function') {
-          scroller.scrollTo({ left: scroller.offsetWidth || 380, behavior: 'smooth' });
-        }
         if (typeof dialog.close === 'function') {
           dialog.close();
         } else {
@@ -346,12 +327,12 @@ export function TaskWorkflowDrawer({
       onKeyDown={handleKeyDown}
       data-testid="task-workflow-drawer"
     >
-      <div className="Drawer-scroller" ref={scrollerRef}>
-        <nav
-          className="Drawer-sheet flex flex-col w-full h-[100svh] bg-[var(--card)] text-[var(--foreground)] border-r border-[var(--card-border)] shadow-2xl"
-          ref={sheetRef}
-          aria-label="Executive Center Sheet"
-        >
+      <nav
+        className="Drawer-sheet overflow-y-auto flex flex-col w-full min-h-dvh bg-[var(--card)] text-[var(--foreground)]"
+        ref={sheetRef}
+        data-testid="drawer-sheet"
+        aria-label="Executive Center Sheet"
+      >
           {/* Header with Safe Area Padding */}
           <div className="pt-[max(2.5rem,env(safe-area-inset-top,2.5rem))] pb-3.5 px-4 sm:px-6 border-b border-[var(--card-border)] bg-[var(--card)]/95 backdrop-blur-md sticky top-0 z-10 flex items-center justify-between gap-3">
             <div className="space-y-0.5">
@@ -446,7 +427,7 @@ export function TaskWorkflowDrawer({
           </div>
 
           {/* Drawer Body with Safe Area Bottom Padding */}
-          <div className="flex-1 overflow-y-auto p-4 sm:p-5 pb-[max(2.5rem,env(safe-area-inset-bottom,2rem))] space-y-6">
+          <div className="flex-1 p-4 sm:p-5 pb-[max(2.5rem,env(safe-area-inset-bottom,2rem))] space-y-6">
             {activeTab === 'vitals' && (
               <div className="space-y-6 animate-fade-in" data-testid="vitals-tab-content">
                 {/* Vitals Summary Card */}
@@ -1052,7 +1033,6 @@ export function TaskWorkflowDrawer({
             )}
           </div>
         </nav>
-      </div>
     </dialog>
   );
 }
