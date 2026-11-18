@@ -76,6 +76,74 @@ describe('CoreClient', () => {
     });
   });
 
+  it('lists tasks with a status filter and limit', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([]));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+    await client.listTasks('running', 20);
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks?status=running&limit=20');
+  });
+
+  it('lists, creates, and executes visual DAG workflows', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) =>
+      jsonResponse(url.endsWith('/execute') ? { id: 't1', title: 'Execute', status: 'queued' } : url.endsWith('dag') && url.includes('?') ? [] : [])
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    await client.listDagWorkflows();
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/workflows/dag');
+
+    await client.createDagWorkflow({
+      name: 'Starter DAG',
+      description: 'test',
+      nodes: [],
+      edges: [],
+    });
+    expect(fetchMock.mock.calls[1][0]).toBe('http://core/v1/workflows/dag');
+    expect((fetchMock.mock.calls[1][1] as RequestInit).method).toBe('POST');
+
+    await client.executeDagWorkflow('wf1');
+    expect(fetchMock.mock.calls[2][0]).toBe('http://core/v1/workflows/dag/wf1/execute');
+    expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe('POST');
+  });
+
+  it('subscribes to a task event stream and unsubscribes', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      sseResponse(
+        'event: step_progress\ndata: {"type":"step_progress","task_id":"t1","step_key":"Start","data":{}}\n\n'
+      )
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    const events: unknown[] = [];
+    const unsubscribe = client.subscribeTask('t1', (event) => events.push(event));
+    await vi.waitFor(() => expect(events).toHaveLength(1));
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks/t1/stream');
+    unsubscribe();
+  });
+
+  it('maps the nested swarm status wire shape', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        jsonResponse({
+          host_concurrency: { active_subagents: 1, max_concurrency: 2, available_slots: 1 },
+          active_instances: [{ subagent_id: 'sub_1', role: 'sub_coder', status: 'running', task_id: 't1' }],
+        })
+      )
+    );
+    const client = new CoreClient({ baseUrl: 'http://core' });
+    const status = await client.getSwarmStatus();
+    expect(status).toEqual({
+      max_concurrency: 2,
+      active_slots: 1,
+      available_slots: 1,
+      subagents: [{ role: 'sub_coder', status: 'running', task_id: 't1' }],
+    });
+  });
+
   it('maps the sync wire shape to camelCase', async () => {
     vi.stubGlobal(
       'fetch',

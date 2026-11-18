@@ -180,7 +180,7 @@ def test_monitor_status_endpoint(test_client):
     assert "cpu_pct" in data
     assert "memory_rss_mb" in data
     assert isinstance(data["active_tasks"], list)
-    assert len(data["active_tasks"]) >= 1
+    assert data["active_tasks"] == []
     assert isinstance(data["scheduled_timers"], list)
     assert len(data["scheduled_timers"]) >= 1
     assert isinstance(data["pending_approvals"], list)
@@ -204,3 +204,9 @@ def test_workflow_briefing_excludes_retracted(test_client):
     assert active.id in ids
     assert hidden.id not in ids
     assert data["recent_memories_count"] == len(ids)
+
+
+def test_monitor_status_has_no_synthetic_active_tasks(test_client):
+    client, _, _ = test_client
+    body = client.get("/v1/monitor/status").json()
+    assert body["active_tasks"] == []

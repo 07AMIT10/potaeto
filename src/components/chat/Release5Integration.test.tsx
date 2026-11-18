@@ -102,6 +102,13 @@ const mocks = vi.hoisted(() => ({
   getTelemetry: vi.fn(),
   executeWorkflow: vi.fn(),
   resolveApproval: vi.fn(),
+  listTasks: vi.fn(),
+  listWorkflows: vi.fn(),
+  listDagWorkflows: vi.fn(),
+  createDagWorkflow: vi.fn(),
+  executeDagWorkflow: vi.fn(),
+  getSwarmStatus: vi.fn(),
+  subscribeTask: vi.fn(),
 }));
 
 const mockClient = {
@@ -117,6 +124,13 @@ const mockClient = {
   getTelemetry: mocks.getTelemetry,
   executeWorkflow: mocks.executeWorkflow,
   resolveApproval: mocks.resolveApproval,
+  listTasks: mocks.listTasks,
+  listWorkflows: mocks.listWorkflows,
+  listDagWorkflows: mocks.listDagWorkflows,
+  createDagWorkflow: mocks.createDagWorkflow,
+  executeDagWorkflow: mocks.executeDagWorkflow,
+  getSwarmStatus: mocks.getSwarmStatus,
+  subscribeTask: mocks.subscribeTask,
 };
 
 vi.mock('@/components/providers/CoreProvider', () => ({
@@ -158,6 +172,11 @@ describe('Release 5 End-to-End Frontend Integration', () => {
     mocks.getMemories.mockResolvedValue([]);
     mocks.getMonitorStatus.mockResolvedValue(mockMonitorStatus);
     mocks.getTelemetry.mockResolvedValue(mockTelemetry);
+    mocks.listTasks.mockResolvedValue([]);
+    mocks.listWorkflows.mockResolvedValue([]);
+    mocks.listDagWorkflows.mockResolvedValue([]);
+    mocks.getSwarmStatus.mockResolvedValue({ max_concurrency: 2, active_slots: 0, subagents: [] });
+    mocks.subscribeTask.mockReturnValue(() => undefined);
 
     testDb = new LocalDb('test-release5-e2e-db');
     await Promise.all([testDb.messages.clear(), testDb.outbox.clear(), testDb.meta.clear()]);

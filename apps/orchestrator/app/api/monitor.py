@@ -135,28 +135,9 @@ def get_monitor_status(
         logger.warning("Failed to query scheduled jobs for monitor: %s", exc)
 
     # 4. Active tasks
+    # Real background tasks are served by `GET /v1/tasks`; the monitor response
+    # keeps this field for compatibility but no longer fabricates rows.
     active_tasks: list[ActiveTask] = []
-    # Always report core background supervisor tasks
-    active_tasks.append(
-        ActiveTask(
-            id="task_memory_consolidation",
-            name="Cognitive Memory Consolidation",
-            status="running",
-            progress=75,
-            details="Indexing vector memory nodes and maintaining RRF graph",
-            started_at=datetime.now(timezone.utc).isoformat(),
-        )
-    )
-    active_tasks.append(
-        ActiveTask(
-            id="task_telemetry_watchdog",
-            name="Hardware & Sensor Watchdog",
-            status="running",
-            progress=90,
-            details="Polling Arduino BLE Sense telemetry boundaries",
-            started_at=datetime.now(timezone.utc).isoformat(),
-        )
-    )
 
     now_iso = datetime.now(timezone.utc).isoformat()
     return MonitorStatusResponse(
