@@ -360,6 +360,22 @@ describe('VisionCompanionHUD', () => {
     expect(calls.some(([url]) => url.includes('/vision/analyze'))).toBe(false);
   });
 
+  it('falls back to a FileReader preview when object URLs are unavailable', async () => {
+    Object.defineProperty(URL, 'createObjectURL', {
+      value: undefined,
+      configurable: true,
+    });
+    installFetch();
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile()] },
+    });
+
+    const preview = await screen.findByTestId('upload-preview');
+    expect(preview.getAttribute('src')).toMatch(/^data:image\/png;base64,/);
+  });
+
   it('downscales and sends bounded base64 on Analyze, then releases the preview', async () => {
     const handleAnalyze = vi.fn();
     const calls = installFetch();

@@ -8,6 +8,7 @@ import {
   MAX_UPLOAD_BYTES,
   isSupportedImageFile,
   prepareImageForUpload,
+  readFileAsDataUrl,
   stripDataUrlPrefix,
 } from '@/lib/vision/image';
 import { CoreClient } from '@/lib/core/client';
@@ -85,6 +86,7 @@ export function VisionCompanionHUD({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const uploadPreviewUrlRef = useRef<string | null>(null);
   const uploadOpRef = useRef(0);
+  const uploadSelectionRef = useRef(0);
 
   const client = useMemo(() => new CoreClient(coreBaseUrl), [coreBaseUrl]);
 
@@ -148,8 +150,10 @@ export function VisionCompanionHUD({
   useEffect(() => {
     if (isOpen) return;
     uploadOpRef.current += 1;
+    uploadSelectionRef.current += 1;
     releaseSelectedUpload();
     setUploadError(null);
+    setUploadInterrupted(false);
     setPreparingUpload(false);
     setAnalyzing(false);
   }, [isOpen, releaseSelectedUpload]);
@@ -158,6 +162,7 @@ export function VisionCompanionHUD({
   useEffect(() => {
     return () => {
       uploadOpRef.current += 1;
+      uploadSelectionRef.current += 1;
       releasePreviewUrl();
     };
   }, [releasePreviewUrl]);
@@ -383,7 +388,7 @@ export function VisionCompanionHUD({
     }
   };
 
-  const handleUploadChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     // Allow re-selecting the same file later and clear the restart hint now
     // that the picker returned.
@@ -391,6 +396,9 @@ export function VisionCompanionHUD({
     clearUploadPendingFlag();
     setUploadInterrupted(false);
     if (!file) return;
+
+    const selection = uploadSelectionRef.current + 1;
+    uploadSelectionRef.current = selection;
 
     // Any new selection replaces the previous one.
     releaseSelectedUpload();
@@ -405,18 +413,28 @@ export function VisionCompanionHUD({
     }
 
     let previewUrl: string | null = null;
-    try {
-      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+      try {
         previewUrl = URL.createObjectURL(file);
+      } catch {
+        previewUrl = null;
       }
-    } catch {
-      previewUrl = null;
     }
 
     if (!previewUrl) {
-      setUploadError('Could not preview this image. Try a JPEG or PNG.');
-      return;
+      // Compatibility path for WebViews without object URLs: preview with a
+      // transient data URL instead of rejecting the upload outright.
+      try {
+        previewUrl = await readFileAsDataUrl(file);
+      } catch (err: unknown) {
+        if (uploadSelectionRef.current !== selection) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        setUploadError(msg || 'Could not read image file');
+        return;
+      }
     }
+
+    if (uploadSelectionRef.current !== selection) return;
 
     uploadPreviewUrlRef.current = previewUrl;
     setUploadPreview(previewUrl);
