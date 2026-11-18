@@ -40,6 +40,9 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Caddy proxies /v1/voice/* straight to this worker, so core's CORS middleware
+# never sees these responses. The phone WebView reads the engine/audio metadata
+# from custom headers, which a cross-origin browser only exposes when listed.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.cors_origins),
@@ -47,6 +50,16 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "X-TTS-Engine",
+        "X-TTS-Cache",
+        "X-TTS-Words",
+        "X-TTS-Model-Loaded",
+        "X-TTS-Wire",
+        "X-Audio-Rate",
+        "X-Audio-Channels",
+        "X-Audio-Format",
+    ],
 )
 
 app.include_router(voice_router)
