@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
+from app.agent.factory import build_tool_registry
 from app.config import Settings
 from app.db.repositories.job_runs import JobRunRepo
 from app.db.repositories.jobs import JobRepo
@@ -411,3 +412,76 @@ async def test_api_created_job_fires_once_through_the_app_runner(
         "SELECT * FROM job_runs WHERE job_id = ?", (job_id,)
     ).fetchone()
     assert run["status"] == "success"
+
+
+# -- production runner wiring ---------------------------------------------
+
+
+def test_runner_has_tools_and_provider(db):
+    registry = build_tool_registry(db, memory_scope="project:Anveshak")
+    assert "memory_search" in registry.as_tool_map()
+    runner = JobRunner(Scheduler(db), registry=registry, provider=object())
+    assert runner.registry is registry
+    assert runner.provider is not None
+
+
+async def test_failed_run_persists_error(db):
+    async def notify(text: str) -> None:
+        raise RuntimeError("telegram is down")
+
+    s = Scheduler(db)
+    job = s.create_job(
+        "j", "0 8 * * *", "UTC", {"steps": [{"type": "notify", "text": "x"}]}
+    )
+    [completed] = await JobRunner(s, notify).run_once(now=job.next_run)
+
+    assert completed.id == job.id
+    run = JobRunRepo(db).latest_for_job(job.id)
+    assert run is not None
+    assert run.status == "error"
+    assert "telegram is down" in (run.error or "")
+    # The full output stays available for the history view.
+    assert "telegram is down" in (run.output or "")
+
+
+async def test_successful_run_has_no_error(db):
+    s = Scheduler(db)
+    job = s.create_job(
+        "j", "0 8 * * *", "UTC", {"steps": [{"type": "noop"}]}
+    )
+    await JobRunner(s).run_once(now=job.next_run)
+
+    run = JobRunRepo(db).latest_for_job(job.id)
+    assert run is not None
+    assert run.status == "success"
+    assert run.error is None
+
+
+def test_production_runner_is_wired_to_tools_and_the_active_provider(monkeypatch):
+    from app import main as main_module
+
+    class FakeProvider:
+        name = "fake"
+
+        def stream_chat(self, request):  # pragma: no cover - never streamed here
+            raise AssertionError("the wiring test does not run a model")
+
+    class FakeRegistry:
+        def names(self):
+            return ["fake"]
+
+        def get(self, name):
+            return FakeProvider() if name == "fake" else None
+
+    monkeypatch.setattr(
+        main_module.ProviderRegistry,
+        "from_settings",
+        classmethod(lambda cls, settings: FakeRegistry()),
+    )
+    app = create_app(Settings(db_path=":memory:", scheduler_enabled=True))
+    with TestClient(app):
+        runner = app.state.job_runner
+        assert runner is not None
+        assert "memory_search" in runner.registry.as_tool_map()
+        assert runner.provider is not None
+        assert runner.provider.name == "fake"

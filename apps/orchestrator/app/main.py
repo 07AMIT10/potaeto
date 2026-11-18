@@ -14,7 +14,7 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.agent.factory import build_agent_loop, choices_from_state
+from app.agent.factory import build_agent_loop, build_tool_registry, choices_from_state
 from app.agent.loop import TurnQueue
 from app.agent.swarm import SwarmCoordinator
 from app.agent.tasks import TaskEngine
@@ -42,7 +42,7 @@ from app.hardware.arduino import ArduinoBridge
 from app.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
 from app.memory.indexer import MemoryIndexer
 from app.model_selection import read_active_selection, select_providers
-from app.providers.registry import ProviderRegistry, first_model_info
+from app.providers.registry import ProviderRegistry, build_provider, first_model_info
 from app.scheduler.runner import JobRunner, Notify, Scheduler
 from app.security.ratelimit import RateLimiter
 from app.telegram.bot import TelegramBot
@@ -253,8 +253,23 @@ def _start_telegram_bot(app: FastAPI) -> asyncio.Task | None:
 
 
 def _build_job_runner(app: FastAPI) -> JobRunner:
-    """Build the runner shared by the background loop and "run now"."""
-    return JobRunner(app.state.scheduler, _telegram_notify(app))
+    """Build the runner shared by the background loop and "run now".
+
+    The runner gets the same tools as a chat turn and the active provider chain,
+    so scheduled `tool` and `llm` steps execute for real instead of failing on an
+    empty registry. A missing provider leaves `provider=None`; LLM steps then
+    record a clear error instead of pretending they ran.
+    """
+    state = app.state
+    choices = choices_from_state(state)
+    return JobRunner(
+        state.scheduler,
+        _telegram_notify(app),
+        registry=build_tool_registry(
+            state.db, memory_scope=state.settings.memory_scope
+        ),
+        provider=build_provider(choices) if choices else None,
+    )
 
 
 def _start_job_runner(app: FastAPI) -> asyncio.Task:

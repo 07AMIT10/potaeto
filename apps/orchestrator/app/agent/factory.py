@@ -13,11 +13,45 @@ from typing import Any
 from app.agent.context import compute_context_budget
 from app.agent.loop import AgentLoop, TurnQueue
 from app.config import Settings
+from app.db.repositories.approvals import ApprovalRepo
+from app.memory.tools import MemoryTools
 from app.providers.registry import (
     ProviderChoice,
     build_provider,
     first_model_info,
 )
+from app.tools.arduino import ArduinoTools
+from app.tools.lens_mcp import LensResearchTools
+from app.tools.monitor import MonitorTools
+from app.tools.registry import ToolRegistry
+from app.tools.robot import RobotTools
+from app.tools.run_command import run_command
+from app.tools.vision import VisionTools
+
+
+def build_tool_registry(
+    db: sqlite3.Connection, *, memory_scope: str = "global"
+) -> ToolRegistry:
+    """Build the standard agent tool set for a connection and memory scope.
+
+    The chat loop and the scheduler's job runner share this set: memory
+    governance, host/network monitors, Lens research, Arduino controls, robot
+    embodiment, vision, and the sandboxed `run_command` (approval-gated). The
+    approval repo is bound to the same connection, so a scheduled tool call is
+    governed exactly like a chat tool call.
+    """
+    return ToolRegistry.from_tool_map(
+        {
+            **MemoryTools(db, default_scope=memory_scope).as_tool_map(),
+            **MonitorTools(db).as_tool_map(),
+            **LensResearchTools().as_tool_map(),
+            **ArduinoTools().as_tool_map(),
+            **RobotTools().as_tool_map(),
+            **VisionTools().as_tool_map(),
+            "run_command": run_command,
+        },
+        approval_repo=ApprovalRepo(db),
+    )
 
 
 def choices_from_state(state: Any) -> list[ProviderChoice]:

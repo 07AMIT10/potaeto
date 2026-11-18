@@ -318,6 +318,12 @@ class Scheduler:
             job = self.jobs.require(self.jobs.get(job_id), "job", job_id)
             finished_at = datetime.now(UTC)
             next_run: str | None = job.next_run if not advance_next_run else None
+            # Surface the failure reason in its own column so the history view
+            # does not have to parse the output payload.
+            error: str | None = None
+            if status == "error" and isinstance(output, dict):
+                raw_error = output.get("error")
+                error = None if raw_error is None else str(raw_error)
             if advance_next_run and job.schedule and job.timezone:
                 # Re-run the schedule from the later of "now" and the occurrence
                 # just completed: a missed window fires once, then advances.
@@ -329,8 +335,8 @@ class Scheduler:
                 )
             self.db.execute(
                 """
-                INSERT INTO job_runs (id, job_id, status, started_at, finished_at, output)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO job_runs (id, job_id, status, started_at, finished_at, output, error)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     new_id("jr"),
@@ -341,6 +347,7 @@ class Scheduler:
                     job.next_run if advance_next_run else _to_db(finished_at),
                     _to_db(finished_at),
                     _encode_output(output),
+                    error,
                 ),
             )
             self.db.execute(
