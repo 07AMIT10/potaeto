@@ -326,7 +326,7 @@ export function CronsTab({
         </div>
       )}
 
-      {!loading && jobs.length === 0 && (
+      {!loading && !error && jobs.length === 0 && (
         <div className="card p-5 text-center space-y-3" data-testid="crons-empty">
           <p className="text-sm font-medium text-[var(--foreground)]">No scheduled jobs</p>
           <p className="text-xs text-[var(--muted)]">

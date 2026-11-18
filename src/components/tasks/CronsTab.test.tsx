@@ -77,11 +77,16 @@ describe('CronsTab', () => {
     expect(screen.getByText(/boom/)).toBeInTheDocument();
   });
 
-  it('renders an honest empty state and a server error banner', () => {
-    renderTab({ jobs: [], error: 'core offline' });
+  it('renders an honest empty state', () => {
+    renderTab({ jobs: [] });
     expect(screen.getByText(/No scheduled jobs/i)).toBeInTheDocument();
-    expect(screen.getByTestId('crons-error')).toHaveTextContent(/core offline/i);
     expect(screen.getByRole('button', { name: /create job/i })).toBeInTheDocument();
+  });
+
+  it('shows a server error banner instead of the empty state', () => {
+    renderTab({ jobs: [], error: 'core offline' });
+    expect(screen.getByTestId('crons-error')).toHaveTextContent(/core offline/i);
+    expect(screen.queryByText(/No scheduled jobs/i)).toBeNull();
   });
 
   it('creates a job from the dialog with a workflow template', async () => {
@@ -126,6 +131,14 @@ describe('CronsTab', () => {
     expect(screen.getByTestId('job-runs-j1')).toHaveTextContent(/error/i);
     expect(screen.getByTestId('job-runs-j1')).toHaveTextContent(/tool exploded/i);
     expect(screen.getByTestId('job-runs-j1')).toHaveTextContent(/noop/);
+  });
+
+  it('shows action failures without hiding the job', async () => {
+    const onUpdate = vi.fn().mockRejectedValue(new Error('lease busy'));
+    renderTab({ onUpdate });
+    fireEvent.click(screen.getByRole('switch', { name: /enabled/i }));
+    expect(await screen.findByTestId('crons-action-error')).toHaveTextContent(/lease busy/i);
+    expect(screen.getByText('Morning digest')).toBeInTheDocument();
   });
 
   it('deletes only after an explicit confirmation', async () => {

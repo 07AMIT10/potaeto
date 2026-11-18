@@ -294,61 +294,36 @@ export function TaskWorkflowDrawer({
   }, [isOpen, fetchJobs]);
 
   const handleCreateJob = async (input: CreateJobInput) => {
-    try {
-      await client.createJob(input);
-      await fetchJobs();
-    } catch (err) {
-      setJobsError(err instanceof Error ? err.message : 'Failed to create the job');
-      throw err;
-    }
+    await client.createJob(input);
+    await fetchJobs();
   };
 
   const handleUpdateJob = async (id: string, patch: UpdateJobPatch) => {
-    try {
-      const updated = await client.updateJob(id, patch);
-      setJobs((prev) => prev.map((job) => (job.id === id ? updated : job)));
-      setJobsError(null);
-    } catch (err) {
-      setJobsError(err instanceof Error ? err.message : 'Failed to update the job');
-      throw err;
-    }
+    const updated = await client.updateJob(id, patch);
+    setJobs((prev) => prev.map((job) => (job.id === id ? updated : job)));
   };
 
   const handleDeleteJob = async (id: string) => {
-    try {
-      await client.deleteJob(id);
-      setJobs((prev) => prev.filter((job) => job.id !== id));
-      setJobRuns((prev) => {
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
-      setJobsError(null);
-    } catch (err) {
-      setJobsError(err instanceof Error ? err.message : 'Failed to delete the job');
-      throw err;
-    }
+    await client.deleteJob(id);
+    setJobs((prev) => prev.filter((job) => job.id !== id));
+    setJobRuns((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
   };
 
   const handleRunJob = async (id: string) => {
-    try {
-      const updated = await client.runJob(id);
-      setJobs((prev) => prev.map((job) => (job.id === id ? updated : job)));
-      setJobsError(null);
-    } catch (err) {
-      setJobsError(err instanceof Error ? err.message : 'Failed to run the job');
-      throw err;
-    }
+    const updated = await client.runJob(id);
+    setJobs((prev) => prev.map((job) => (job.id === id ? updated : job)));
   };
 
   const handleLoadJobRuns = async (id: string) => {
     try {
       const history = await client.getJobRuns(id);
       setJobRuns((prev) => ({ ...prev, [id]: history }));
-      setJobsError(null);
     } catch (err) {
       setJobRuns((prev) => ({ ...prev, [id]: [] }));
-      setJobsError(err instanceof Error ? err.message : 'Failed to load run history');
       throw err;
     }
   };
