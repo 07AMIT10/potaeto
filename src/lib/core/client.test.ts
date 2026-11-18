@@ -140,6 +140,31 @@ describe('CoreClient', () => {
     });
   });
 
+  it('requests a refreshed catalog and maps freshness', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        models: [
+          { provider: 'p', id: 'm', name: 'M', released_at: '2026-10-01', featured: true },
+        ],
+        active_model: 'm',
+        active_provider: 'p',
+        fetched_at: '2026-11-18T00:00:00Z',
+        stale: false,
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+    const catalog = await client.listModels(true);
+    expect(fetchMock).toHaveBeenCalledWith(
+      expect.stringContaining('?refresh=true'),
+      expect.anything()
+    );
+    expect(catalog.models[0].releasedAt).toBe('2026-10-01');
+    expect(catalog.models[0].featured).toBe(true);
+    expect(catalog.fetchedAt).toBe('2026-11-18T00:00:00Z');
+    expect(catalog.stale).toBe(false);
+  });
+
   it('surfaces non-2xx responses as a typed error', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({}, 401)));
     const client = new CoreClient({ baseUrl: 'http://core' });

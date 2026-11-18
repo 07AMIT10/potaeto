@@ -81,11 +81,15 @@ interface WireCatalogModel {
   protocol: string;
   pricing: Record<string, unknown> | null;
   retention: string | null;
+  released_at?: string | null;
+  featured?: boolean;
 }
 interface WireModelCatalog {
   models: WireCatalogModel[];
   active_model: string | null;
   active_provider: string | null;
+  fetched_at?: string | null;
+  stale?: boolean;
 }
 interface WireMemoryItem {
   id: string;
@@ -177,8 +181,9 @@ export class CoreClient {
   }
 
   /** Normalized provider catalog for the model picker (no keys). */
-  async listModels(): Promise<ModelCatalog> {
-    const wire = await this.requestJson<WireModelCatalog>('/v1/models');
+  async listModels(refresh = false): Promise<ModelCatalog> {
+    const qs = refresh ? '?refresh=true' : '';
+    const wire = await this.requestJson<WireModelCatalog>(`/v1/models${qs}`);
     const models: CatalogModel[] = wire.models.map((model) => ({
       provider: model.provider,
       id: model.id,
@@ -189,11 +194,15 @@ export class CoreClient {
       protocol: model.protocol,
       pricing: model.pricing,
       retention: model.retention,
+      releasedAt: model.released_at ?? null,
+      featured: model.featured ?? false,
     }));
     return {
       models,
       activeModel: wire.active_model,
       activeProvider: wire.active_provider,
+      fetchedAt: wire.fetched_at ?? null,
+      stale: wire.stale ?? false,
     };
   }
 
