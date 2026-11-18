@@ -33,6 +33,8 @@ from app.voice.duplex import DuplexSession
 from app.voice.kokoro_tts import (
     DEFAULT_VOICE,
     KokoroTts,
+    accepts_opus,
+    encode_opus,
     log_engine_report,
     wav_bytes,
     write_wav_file,
@@ -263,7 +265,7 @@ def prewarm_tts() -> float:
 
 
 @router.post("/synthesize")
-def synthesize(request: SynthesizeRequest) -> Response:
+def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
     """Synthesize text to speech using Kokoro, SuperTonic, or Piper TTS with SHA-256 hash caching and parallel sentence synthesis."""
     started = time.perf_counter()
     engine_name, voice, sample_rate = resolve_engine(request, fallback_manager=_tts_manager)
@@ -335,7 +337,20 @@ def synthesize(request: SynthesizeRequest) -> Response:
         headers["ETag"] = f'W/"{hashlib.sha256(content).hexdigest()}"'
     headers["Cache-Control"] = "public, max-age=86400"
 
-    return Response(content=content, media_type="audio/wav", headers=headers)
+    # Optional wire compression: only when the client asks for Ogg/Opus and the
+    # host has ffmpeg with libopus. WAV remains the guaranteed fallback.
+    media_type = "audio/wav"
+    response_body = content
+    wire = "wav"
+    if accepts_opus(http_request.headers.get("accept")):
+        encoded = encode_opus(content)
+        if encoded is not None:
+            response_body = encoded
+            media_type = "audio/ogg"
+            wire = "opus"
+    headers["X-TTS-Wire"] = wire
+
+    return Response(content=response_body, media_type=media_type, headers=headers)
 
 
 @router.post("/transcribe")

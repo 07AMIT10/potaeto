@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import io
 import logging
 import math
+import os
 import re
 import shutil
 import struct
+import subprocess
+import tempfile
 import threading
 import time
 import wave
 from pathlib import Path
 from typing import Any
+
+# Ask ONNX Runtime not to busy-spin between inference calls. Set before the
+# runtime initializes; it only affects the TTS worker process.
+os.environ.setdefault("ORT_DISABLE_SPINNING", "1")
 
 try:
     import numpy as np
@@ -196,6 +204,82 @@ def wav_bytes(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
     return buffer.getvalue()
 
 
+def build_session_options() -> Any:
+    """Build tuned ONNX Runtime session options for low-latency inference.
+
+    Two to four intra-op threads, one inter-op thread, and no spinning keep the
+    TTS worker responsive without starving the rest of the orchestrator. Returns
+    ``None`` when onnxruntime is not installed.
+    """
+    try:
+        import onnxruntime as ort
+    except ImportError:
+        return None
+    try:
+        options = ort.SessionOptions()
+        cpu_count = os.cpu_count() or 2
+        options.intra_op_num_threads = max(2, min(4, max(2, cpu_count // 2)))
+        options.inter_op_num_threads = 1
+        options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+        return options
+    except Exception as exc:  # noqa: BLE001 - tuning is best-effort
+        logger.debug("Could not build ONNX session options: %s", exc)
+        return None
+
+
+def accepts_opus(accept_header: str | None) -> bool:
+    """True when the client explicitly accepts Ogg/Opus audio."""
+    if not accept_header:
+        return False
+    lowered = accept_header.lower()
+    return "audio/ogg" in lowered or "audio/opus" in lowered
+
+
+def encode_opus(wav_data: bytes, bitrate: str = "32k") -> bytes | None:
+    """Encode WAV bytes to Ogg/Opus with ffmpeg, or return None when unavailable."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="tts-opus-") as tmp:
+        source = Path(tmp) / "in.wav"
+        target = Path(tmp) / "out.ogg"
+        try:
+            source.write_bytes(wav_data)
+            result = subprocess.run(
+                [
+                    ffmpeg,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-i",
+                    str(source),
+                    "-c:a",
+                    "libopus",
+                    "-b:a",
+                    bitrate,
+                    "-f",
+                    "ogg",
+                    str(target),
+                ],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            logger.warning("Opus encoding failed (%s); keeping WAV", exc)
+            return None
+
+        if result.returncode != 0 or not target.exists():
+            logger.warning(
+                "Opus encoding failed (ffmpeg exit %s); keeping WAV", result.returncode
+            )
+            return None
+        return target.read_bytes()
+
+
 class KokoroTts:
     """Kokoro-82M Text-to-Speech Engine with 24kHz Studio Synthesis and Voice Blending."""
 
@@ -240,6 +324,7 @@ class KokoroTts:
         self._voice_lock = threading.Lock()
         self._voice_cache: dict[str, Any] = {}
         self.kokoro_available = False
+        self.session_options = build_session_options()
         init_started = time.perf_counter()
         self._init_engine()
         self.load_ms = (time.perf_counter() - init_started) * 1000.0
@@ -277,7 +362,15 @@ class KokoroTts:
         """Initialize Kokoro ONNX model if installed and model files exist."""
         if _HAS_KOKORO_ONNX and self.model_path.exists() and self.voices_path.exists():
             try:
-                self._kokoro = Kokoro(str(self.model_path), str(self.voices_path))
+                kokoro_params = inspect.signature(Kokoro.__init__).parameters
+                if self.session_options is not None and "session_options" in kokoro_params:
+                    self._kokoro = Kokoro(
+                        str(self.model_path),
+                        str(self.voices_path),
+                        session_options=self.session_options,
+                    )
+                else:
+                    self._kokoro = Kokoro(str(self.model_path), str(self.voices_path))
                 self.kokoro_available = True
                 # Pre-cache voice style arrays in memory to prevent NpzFile zip concurrency race
                 with self._voice_lock:

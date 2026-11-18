@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import io
+import sys
+import types
 import wave
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -11,6 +13,8 @@ import numpy as np
 import pytest
 from app.voice.kokoro_tts import (
     KokoroTts,
+    accepts_opus,
+    build_session_options,
     format_voice_key,
     parse_voice_blend,
 )
@@ -218,6 +222,61 @@ def test_prewarm_synthesizes_once_and_swallows_failures(monkeypatch: pytest.Monk
 
     monkeypatch.setattr(voice_module, "get_kokoro_tts", lambda: BrokenEngine())
     voice_module.prewarm_tts()  # must not raise
+
+
+def test_accepts_opus() -> None:
+    assert accepts_opus("audio/ogg")
+    assert accepts_opus("audio/opus, audio/wav;q=0.5")
+    assert not accepts_opus("audio/wav")
+    assert not accepts_opus(None)
+
+
+def test_build_session_options_tunes_onnx_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    class FakeOptions:
+        def __init__(self) -> None:
+            self.intra_op_num_threads = 0
+            self.inter_op_num_threads = 0
+            self.entries: dict[str, str] = {}
+
+        def add_session_config_entry(self, key: str, value: str) -> None:
+            self.entries[key] = value
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", types.SimpleNamespace(SessionOptions=FakeOptions))
+    options = build_session_options()
+
+    assert options is not None
+    assert 2 <= options.intra_op_num_threads <= 4
+    assert options.inter_op_num_threads == 1
+    assert options.entries["session.intra_op.allow_spinning"] == "0"
+    assert options.entries["session.inter_op.allow_spinning"] == "0"
+
+
+def test_synthesize_falls_back_to_wav_when_ffmpeg_is_absent(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An Opus-accepting client still gets WAV when ffmpeg is unavailable."""
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    import app.api.voice as voice_module
+
+    voice_module._kokoro_tts = None
+    voice_module._tts_manager = None
+    voice_module._parallel_managers.clear()
+    monkeypatch.setattr("app.voice.kokoro_tts.shutil.which", lambda _name: None)
+
+    try:
+        response = client.post(
+            "/v1/voice/synthesize",
+            json={"text": "Hello opus fallback", "engine": "kokoro"},
+            headers={"Accept": "audio/ogg, audio/*;q=0.9"},
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "audio/wav"
+        assert response.headers["x-tts-wire"] == "wav"
+        assert response.content[:4] == b"RIFF"
+    finally:
+        voice_module._kokoro_tts = None
+        voice_module._tts_manager = None
+        voice_module._parallel_managers.clear()
 
 
 def test_voice_api_synthesize_kokoro(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
