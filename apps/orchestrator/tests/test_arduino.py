@@ -348,3 +348,131 @@ def test_find_available_port_fallback():
     port = ArduinoBridge.find_available_port("/dev/nonexistent_mock_port")
     assert port is not None
 
+
+def test_port_env_override(monkeypatch):
+    """POTAETO_ARDUINO_PORT overrides the canonical symlink at construction time."""
+    monkeypatch.setenv("POTAETO_ARDUINO_PORT", "/dev/ttyACM1")
+    bridge = ArduinoBridge()
+    assert bridge.port == "/dev/ttyACM1"
+
+
+def test_port_explicit_argument_beats_env(monkeypatch):
+    """An explicit port argument wins over the environment override."""
+    monkeypatch.setenv("POTAETO_ARDUINO_PORT", "/dev/ttyACM1")
+    bridge = ArduinoBridge(port="/dev/ttyACM9")
+    assert bridge.port == "/dev/ttyACM9"
+
+
+@pytest.mark.asyncio
+async def test_connect_sends_handshake(monkeypatch):
+    """connect() opens the port and sends a ping handshake with a short timeout."""
+    bridge = ArduinoBridge(port="/dev/null")
+    sent: list[tuple[str, dict | None, float | None]] = []
+
+    async def fake_open_serial_connection(url, baudrate):  # noqa: ANN001
+        return asyncio.StreamReader(), _FakeWriter()
+
+    async def fake_send_command(cmd, params=None, *, cmd_id=None, timeout=None):  # noqa: ANN001
+        sent.append((cmd, params, timeout))
+        bridge.protocol_version = 1
+        bridge.last_command_at = time.time()
+        return {"ok": True, "id": cmd_id, "result": "pong"}
+
+    import serial_asyncio
+
+    monkeypatch.setattr(serial_asyncio, "open_serial_connection", fake_open_serial_connection)
+    monkeypatch.setattr(bridge, "send_command", fake_send_command)
+
+    assert await bridge.connect() is True
+    assert bridge.is_connected is True
+    assert sent and sent[0][0] == "ping"
+    assert sent[0][2] is not None and sent[0][2] <= 2.0
+    assert bridge.last_error is None
+    assert bridge.protocol_version == 1
+    await bridge.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_handshake_timeout_records_error_but_keeps_port_open(monkeypatch):
+    """A failed handshake sets last_error yet leaves the port open for retries."""
+    bridge = ArduinoBridge(port="/dev/null")
+
+    async def fake_open_serial_connection(url, baudrate):  # noqa: ANN001
+        return asyncio.StreamReader(), _FakeWriter()
+
+    async def fake_send_command(cmd, params=None, *, cmd_id=None, timeout=None):  # noqa: ANN001
+        return {"ok": False, "error": "Command cmd_x timed out after 1.0s"}
+
+    import serial_asyncio
+
+    monkeypatch.setattr(serial_asyncio, "open_serial_connection", fake_open_serial_connection)
+    monkeypatch.setattr(bridge, "send_command", fake_send_command)
+
+    assert await bridge.connect() is True
+    assert bridge.is_connected is True
+    assert bridge.last_error is not None
+    assert "timed out" in bridge.last_error.lower()
+    await bridge.disconnect()
+
+
+class _FakeWriter:
+    """Minimal StreamWriter stand-in for connect() tests."""
+
+    def write(self, data: bytes) -> None:
+        return None
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+def test_telemetry_updates_last_seen_and_clears_error():
+    """Ingested telemetry timestamps the frame and clears stale errors."""
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.last_error = "stale handshake error"
+
+    bridge.handle_line(json.dumps({"evt": "telemetry", "v": 1, "tempC": 21.0, "hum": 40.0}))
+
+    assert bridge.last_telemetry_at is not None
+    assert bridge.last_telemetry_at <= time.time()
+    assert bridge.protocol_version == 1
+    assert bridge.last_error is None
+
+
+def test_ack_updates_last_command_at():
+    """A correlated ACK records last_command_at and clears last_error."""
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.connected = True
+    bridge.last_error = "previous failure"
+
+    async def scenario() -> None:
+        async def ack() -> None:
+            await asyncio.sleep(0.01)
+            bridge.handle_line(json.dumps({"id": "cmd_ping", "ok": True, "v": 1}))
+
+        task = asyncio.create_task(ack())
+        res = await bridge.send_command("ping", cmd_id="cmd_ping", timeout=1.0)
+        await task
+        assert res["ok"] is True
+
+    asyncio.run(scenario())
+    assert bridge.last_command_at is not None
+    assert bridge.protocol_version == 1
+    assert bridge.last_error is None
+
+
+def test_command_timeout_records_last_error():
+    """A command timeout is surfaced through last_error."""
+    bridge = ArduinoBridge(port="/dev/null", timeout=0.01)
+    bridge.connected = True
+
+    res = asyncio.run(bridge.send_command("led", {"r": 1, "g": 2, "b": 3}))
+    assert res["ok"] is False
+    assert bridge.last_error is not None
+    assert "timed out" in bridge.last_error.lower()
+

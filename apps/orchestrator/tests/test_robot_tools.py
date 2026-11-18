@@ -28,6 +28,12 @@ class MockUnifiedBridge:
     def __init__(self, connected: bool = True) -> None:
         self._connected = connected
         self.dispatched_actions: list[tuple[str, dict]] = []
+        self.usb_bridge = type("MockUsb", (), {"is_connected": connected, "port": "/dev/ttyACM1"})()
+        self.ble_bridge = type("MockBle", (), {"is_connected": False})()
+        self.last_telemetry_at: float | None = 1760000000.0 if connected else None
+        self.last_command_at: float | None = 1760000001.0 if connected else None
+        self.last_error: str | None = None
+        self.protocol_version: int | None = 1 if connected else None
 
     @property
     def is_connected(self) -> bool:
@@ -205,3 +211,57 @@ async def test_robot_rest_api_endpoints():
         assert res_st.json()["connected"] is True
         assert res_st.json()["active_transport"] == "usb"
         assert res_st.json()["telemetry"]["s_pan"] == 90
+
+
+@pytest.mark.asyncio
+async def test_status_reports_handshake_and_last_seen_fields():
+    """Status distinguishes an open port from a responding firmware."""
+    mock = MockUnifiedBridge(connected=True)
+    set_unified_bridge(mock)  # type: ignore[arg-type]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        body = (await client.get("/v1/hardware/status")).json()
+
+    assert body["transport"] == "usb"
+    assert body["usb_connected"] is True
+    assert body["ble_connected"] is False
+    assert body["port"] == "/dev/ttyACM1"
+    assert body["last_telemetry_at"] == 1760000000.0
+    assert body["last_command_at"] == 1760000001.0
+    assert "last_error" in body
+    assert body["protocol_version"] == 1
+
+
+@pytest.mark.asyncio
+async def test_status_reports_protocol_error_for_telemetry_only_firmware():
+    """Telemetry-only firmware shows port open but a handshake error, not 'ok'."""
+    mock = MockUnifiedBridge(connected=True)
+    mock.last_command_at = None
+    mock.protocol_version = None
+    mock.last_error = "Handshake failed: command timed out after 1.0s"
+    set_unified_bridge(mock)  # type: ignore[arg-type]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        body = (await client.get("/v1/hardware/status")).json()
+
+    assert body["connected"] is True
+    assert body["protocol_version"] is None
+    assert "handshake failed" in body["last_error"].lower()
+
+
+@pytest.mark.asyncio
+async def test_telemetry_includes_last_seen_and_protocol_fields():
+    """Telemetry response carries last_telemetry_at, last_error, and protocol_version."""
+    mock = MockUnifiedBridge(connected=True)
+    set_unified_bridge(mock)  # type: ignore[arg-type]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        body = (await client.get("/v1/hardware/telemetry")).json()
+
+    assert body["last_telemetry_at"] == 1760000000.0
+    assert body["protocol_version"] == 1
+    assert "last_error" in body
+

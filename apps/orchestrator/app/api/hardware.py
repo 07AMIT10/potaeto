@@ -40,6 +40,9 @@ class TelemetryResponse(BaseModel):
     is_waving: bool | None = None
     transport: str | None = None
     raw: dict[str, Any] | None = None
+    last_telemetry_at: float | None = None
+    last_error: str | None = None
+    protocol_version: int | None = None
     ok: bool = True
 
 
@@ -177,6 +180,9 @@ def get_telemetry() -> TelemetryResponse:
         is_waving=latest.get("is_waving"),
         transport=latest.get("transport"),
         raw=latest if latest else None,
+        last_telemetry_at=getattr(bridge, "last_telemetry_at", None),
+        last_error=getattr(bridge, "last_error", None),
+        protocol_version=getattr(bridge, "protocol_version", None),
         ok=True,
     )
 
