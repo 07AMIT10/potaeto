@@ -236,9 +236,43 @@ def test_run_now_does_not_double_run_a_leased_job(client, auth_headers):
     assert response.status_code == 200, response.text
     assert response.json()["attempt_count"] == 0
     assert response.json()["last_run_status"] is None
-    assert client.get(
-        f"/v1/jobs/{created['id']}/runs", headers=auth_headers
-    ).json()["runs"] == []
+    assert (
+        client.get(f"/v1/jobs/{created['id']}/runs", headers=auth_headers).json()[
+            "runs"
+        ]
+        == []
+    )
+
+
+def test_run_now_does_not_double_run_a_due_leased_job(client, auth_headers, api_db):
+    created = _create_job(client, auth_headers)
+    # Make the job due and let the worker win the lease first.
+    JobRepo(api_db).update(created["id"], next_run="2000-01-01 00:00:00")
+    [leased] = client.app.state.scheduler.lease_due()
+    assert leased.id == created["id"]
+
+    response = client.post(f"/v1/jobs/{created['id']}/run", headers=auth_headers)
+    assert response.status_code == 200, response.text
+    assert response.json()["attempt_count"] == 0
+    assert (
+        client.get(f"/v1/jobs/{created['id']}/runs", headers=auth_headers).json()[
+            "runs"
+        ]
+        == []
+    )
+
+
+def test_run_now_of_a_due_job_advances_the_schedule(client, auth_headers, api_db):
+    created = _create_job(client, auth_headers)
+    JobRepo(api_db).update(created["id"], next_run="2000-01-01 00:00:00")
+
+    response = client.post(f"/v1/jobs/{created['id']}/run", headers=auth_headers)
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["last_run_status"] == "success"
+    assert body["attempt_count"] == 1
+    assert body["next_run"] is not None
+    assert body["next_run"] > "2000-01-01 00:00:00"
 
 
 def test_run_now_unknown_and_disabled_jobs(client, auth_headers):
