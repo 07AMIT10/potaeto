@@ -69,6 +69,80 @@ def test_retract_preserves_prior_state(db):
     assert row.valid_to_before_retract is None
 
 
+def test_restore_active_memory(db):
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    svc.retract(m.id)
+    assert svc.search("u1", "tea") == []
+    restored = svc.restore(m.id)
+    assert restored.status == "active"
+    assert restored.valid_to is None
+    assert restored.status_before_retract is None
+    assert restored.valid_to_before_retract is None
+    assert restored.retracted_at is None
+    assert m.id in [r.id for r in svc.search("u1", "tea")]
+
+
+def test_restore_expired_memory_stays_expired(db):
+    svc = MemoryService(db)
+    m = svc.add(
+        "u1", "e1", "fact", "Alex used Provider C", "user", None, 0.9,
+        "global", "normal", True, valid_to="2000-01-01 00:00:00",
+    )
+    svc.retract(m.id)
+    restored = svc.restore(m.id)
+    assert restored.status == "active"
+    assert restored.valid_to == "2000-01-01 00:00:00"
+    assert svc.search("u1", "Provider") == []
+
+
+def test_restore_superseded_memory_stays_superseded(db):
+    svc = MemoryService(db)
+    old = svc.add("u1", "e1", "fact", "Alex uses Provider A", "user", None, 0.9, "global", "normal", True)
+    new = svc.add("u1", "e1", "fact", "Alex uses Provider B", "user", None, 0.9, "global", "normal", True)
+    svc.supersede(old.id, new.id)
+    svc.retract(old.id)
+    restored = svc.restore(old.id)
+    assert restored.status == "superseded"
+    assert svc.recall(old.id).status == "superseded"
+    assert svc.recall(new.id).supersedes == old.id
+
+
+def test_retract_is_idempotent(db):
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    svc.retract(m.id)
+    first = svc.recall(m.id)
+    svc.retract(m.id)
+    second = svc.recall(m.id)
+    assert second.status == "retracted"
+    assert second.status_before_retract == "active"
+    assert second.retracted_at == first.retracted_at
+    assert second.valid_to == first.valid_to
+    assert svc.restore(m.id).status == "active"
+
+
+def test_restore_requires_a_retracted_memory(db):
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    with pytest.raises(ValueError):
+        svc.restore(m.id)
+    svc.retract(m.id)
+    svc.restore(m.id)
+    with pytest.raises(ValueError):
+        svc.restore(m.id)
+
+
+def test_restore_refuses_rows_without_recorded_state(db):
+    """A row retracted before pre-retract state existed is never resurrected."""
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    svc.repo.update(m.id, status="retracted", valid_to="2026-01-01 00:00:00")
+    with pytest.raises(ValueError):
+        svc.restore(m.id)
+    assert svc.recall(m.id).status == "retracted"
+
+
 def test_supersede_hides_old_fact(db):
     svc = MemoryService(db)
     old = _add(svc, "Alex uses Provider A")
