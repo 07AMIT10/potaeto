@@ -28,6 +28,14 @@ export interface SpeechStream {
 }
 
 /**
+ * Emoji, pictographs, dingbats, arrows, and other visual-only glyphs. Speech
+ * engines either drop them or read their Unicode names aloud. Ordinary
+ * punctuation (`.,;:!?'"-()%`) is deliberately preserved.
+ */
+const NON_SPEECH_SYMBOLS =
+  /[\u{1F000}-\u{1FAFF}\u{2190}-\u{21FF}\u{2300}-\u{23FF}\u{2500}-\u{257F}\u{25A0}-\u{25FF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{200B}-\u{200F}\u{20E3}\u{FE00}-\u{FE0F}\u{FEFF}]/gu;
+
+/**
  * Clean markdown symbols, headers, bullet points, memory citations, and tags
  * so speech synthesizers speak natural conversational dialogue.
  */
@@ -36,6 +44,8 @@ export function cleanSpeechText(raw: string): string {
   return raw
     // Strip reasoning tags e.g. <think>...</think>
     .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    // Strip emojis/pictographs and other visual-only symbols
+    .replace(NON_SPEECH_SYMBOLS, '')
     // Strip markdown links [label](url) -> label
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     // Strip bracketed memory citations & system tags like [potaeto-oss-repository-live-2026-11-13] or [tag-1]
@@ -58,6 +68,8 @@ export function cleanSpeechText(raw: string): string {
     .replace(/^>\s+/gm, '')
     // Remove remaining HTML tags
     .replace(/<[^>]+>/g, '')
+    // Drop the space an emoji leaves in front of punctuation ("done 👍.")
+    .replace(/\s+([.,!?;:])/g, '$1')
     // Normalize spaces and line breaks to smooth dialogue
     .replace(/\s+/g, ' ')
     .trim();

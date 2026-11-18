@@ -185,6 +185,41 @@ async def test_tools_are_omitted_for_a_non_tool_model(db):
     assert "tool calls are unavailable" in system.lower()
 
 
+async def test_voice_mode_adds_spoken_output_instructions(db):
+    provider = CaptureProvider()
+    loop = AgentLoop(db, provider, model="m")
+    conv = loop.ensure_conversation("u1", "e1")
+    _ = [e async for e in loop.run(conv, "hello", "app", voice_mode=True)]
+
+    system = provider.requests[0].messages[0].content
+    assert "Voice mode" in system
+    assert "emoji" in system.lower()
+    assert "markdown" in system.lower()
+
+
+async def test_text_mode_prompt_has_no_voice_instructions(db):
+    provider = CaptureProvider()
+    loop = AgentLoop(db, provider, model="m")
+    conv = loop.ensure_conversation("u1", "e1")
+    _ = [e async for e in loop.run(conv, "hello", "app")]
+
+    system = provider.requests[0].messages[0].content
+    assert "Voice mode" not in system
+
+
+def test_voice_mode_instruction_is_optional_in_the_prompt_builder():
+    from app.agent.prompts import build_system_prompt
+
+    entity = type("Entity", (), {"name": "Potaeto", "persona_json": {}})()
+
+    text_prompt = build_system_prompt(entity, [])
+    voice_prompt = build_system_prompt(entity, [], voice_mode=True)
+
+    assert "Voice mode" not in text_prompt
+    assert "Voice mode" in voice_prompt
+    assert text_prompt != voice_prompt
+
+
 async def test_tools_are_sent_to_a_tool_capable_model(db):
     provider = CaptureProvider()
     loop = AgentLoop(db, provider, model="m", supports_tools=True)
@@ -741,6 +776,26 @@ def test_chat_stream_streams_sse(client, paired_device, api_db):
     body = response.text
     assert "event: token" in body
     assert "event: done" in body
+
+
+def test_chat_stream_voice_mode_reaches_the_prompt(client, paired_device, api_db):
+    """The HTTP body's ``voice_mode`` selects the spoken-output prompt."""
+    from app.providers.registry import ProviderRegistry
+
+    provider = CaptureProvider()
+    registry = ProviderRegistry()
+    registry.register(provider)
+    client.app.state.providers = registry
+    client.app.state.model = "test-model"
+
+    conv = ConversationRepo(api_db).ensure_conversation(paired_device.user_id, "e1")
+    response = client.post(
+        "/v1/chat/stream",
+        json={"conversation_id": conv.id, "message": "hello", "voice_mode": True},
+        headers={"Authorization": f"Bearer {paired_device.token}"},
+    )
+    assert response.status_code == 200
+    assert "Voice mode" in provider.requests[0].messages[0].content
 
 
 def test_chat_stream_sends_configured_max_output_tokens(

@@ -73,7 +73,23 @@ describe('CoreClient', () => {
       conversation_id: 'c1',
       message: 'hello',
       client_message_id: 'ulid1',
+      voice_mode: false,
     });
+  });
+
+  it('sends voice_mode when the UI is speaking the reply', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(sseResponse('event: done\ndata: {}\n\n'));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core/' });
+    for await (const _event of client.chatStream({
+      conversationId: 'c1',
+      message: 'hello',
+      voiceMode: true,
+    })) {
+      // drain
+    }
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(JSON.parse(init.body as string).voice_mode).toBe(true);
   });
 
   it('lists tasks with a status filter and limit', async () => {

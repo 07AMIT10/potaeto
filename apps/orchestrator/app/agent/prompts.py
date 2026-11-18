@@ -13,6 +13,18 @@ from datetime import UTC, datetime
 # ~400 tokens at the chars/4 estimate; longer nodes get a recall marker.
 MEMORY_NODE_CHAR_CAP = 1_600
 
+#: Appended to the system prompt only for voice/hands-free turns. The reply is
+#: read aloud by Kokoro/Piper, which either skips emoji or speaks their Unicode
+#: names and renders markdown as literal punctuation.
+VOICE_MODE_INSTRUCTION = (
+    "Voice mode: your reply is spoken aloud by a text-to-speech engine. "
+    "Answer in natural, concise spoken sentences. Do not use emojis, "
+    "emoticons, markdown formatting, headings, bullet or numbered lists, "
+    "tables, code blocks, or visual-only symbols. Write numbers, units, and "
+    "abbreviations the way a person would say them, and avoid wording that "
+    "only makes sense on screen."
+)
+
 
 def render_memory_nodes(memories) -> str:
     """Render retrieved memories with their ids, capped per node."""
@@ -30,12 +42,22 @@ def render_memory_nodes(memories) -> str:
     return "\n".join(lines)
 
 
-def build_system_prompt(entity, memories, *, tools_enabled: bool = True) -> str:
+def build_system_prompt(
+    entity,
+    memories,
+    *,
+    tools_enabled: bool = True,
+    voice_mode: bool = False,
+) -> str:
     """Assemble the pinned persona, safety/tool instructions, and memory block.
 
     ``tools_enabled`` must be false for a model whose catalog entry says it
     cannot call tools: promising tools the request does not carry makes the
     model emit prose about calling them or fail outright.
+
+    ``voice_mode`` appends spoken-output rules so a turn the client will read
+    aloud contains no emoji or visual-only formatting. Text/chat turns keep the
+    original prompt unchanged.
     """
     name = (getattr(entity, "name", None) or "Potaeto").strip() or "Potaeto"
     persona_json = getattr(entity, "persona_json", None) or {}
@@ -53,6 +75,7 @@ def build_system_prompt(entity, memories, *, tools_enabled: bool = True) -> str:
         if tools_enabled
         else "Answer directly; tool calls are unavailable for this model.\n\n"
     )
+    voice_block = f"{VOICE_MODE_INSTRUCTION}\n\n" if voice_mode else ""
 
     return (
         f"You are {name}, the personal AI agent for Potaeto. "
@@ -60,6 +83,7 @@ def build_system_prompt(entity, memories, *, tools_enabled: bool = True) -> str:
         "Answer truthfully and concisely. When an answer uses a remembered "
         "fact, cite its memory id (for example [mem_1234]). If you are unsure, "
         "say so rather than inventing a fact.\n\n"
+        f"{voice_block}"
         f"{tools_block}"
         f"Relevant memories:\n{render_memory_nodes(memories)}"
     )

@@ -75,6 +75,8 @@ describe('ChatUI offline retry deduplication', () => {
     expect(firstCallArgs.message).toBe('Test retry dedup message');
     const originalMessageId = firstCallArgs.clientMessageId;
     expect(originalMessageId).toBeTruthy();
+    // Voice view is the default, so the server is asked for spoken output.
+    expect(firstCallArgs.voiceMode).toBe(true);
 
     // Awaiting reply banner is shown with retry button
     const banner = await screen.findByRole('status');
@@ -184,5 +186,26 @@ describe('ChatUI offline retry deduplication', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(overflowBtn).toHaveAttribute('aria-expanded', 'false');
     expect(overflowMenu).toHaveClass('hidden');
+  });
+});
+
+describe('ChatUI voice-mode signal', () => {
+  it('does not ask for spoken output in classic text mode', async () => {
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield { type: 'token', data: { text: 'text reply' } };
+      yield { type: 'done', data: { message_id: 'asst-text' } };
+    });
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    // Switch from the default voice view to classic text chat.
+    fireEvent.click(screen.getByRole('button', { name: /classic chat mode/i }));
+
+    const input = await screen.findByPlaceholderText(/message potaeto/i);
+    fireEvent.change(input, { target: { value: 'Plain text question' } });
+    fireEvent.click(screen.getByRole('button', { name: /^send$/i }));
+
+    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(1));
+    expect(mocks.chatStream.mock.calls[0][0].voiceMode).toBe(false);
   });
 });

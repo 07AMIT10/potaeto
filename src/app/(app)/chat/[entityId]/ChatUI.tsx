@@ -455,6 +455,9 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
 
       const messageId = clientMessageId ?? ulid();
       const now = new Date().toISOString();
+      // A voice/hands-free turn is spoken by Kokoro, so ask the model for
+      // emoji-free, spoken-style output. Classic text chat stays unchanged.
+      const voiceMode = viewMode === 'voice' || handsFreeMode;
 
       if (addUser) {
         setMessages((m) => [...m, { role: 'user', parts: text }]);
@@ -496,7 +499,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       }
 
       try {
-        for await (const event of client.chatStream({ conversationId, message: text, clientMessageId: messageId })) {
+        for await (const event of client.chatStream({ conversationId, message: text, clientMessageId: messageId, voiceMode })) {
           if (event.type === 'token') {
             const chunk = typeof event.data.text === 'string' ? event.data.text : '';
             full += chunk;
@@ -580,7 +583,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         setLoading(false);
       }
     },
-    [client, db, conversationId, entityId, selectedVoice, speechSpeed, getStreamingSpeech]
+    [client, db, conversationId, entityId, selectedVoice, speechSpeed, getStreamingSpeech, viewMode, handsFreeMode]
   );
 
   const streamTurnRef = useRef(streamTurn);

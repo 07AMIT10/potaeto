@@ -305,17 +305,21 @@ class AgentLoop:
         channel: str = "app",
         *,
         client_message_id: str | None = None,
+        voice_mode: bool = False,
     ) -> AsyncIterator[AgentEvent]:
         """Stream one turn, serialized per conversation via the turn queue.
 
         ``client_message_id`` (a client-generated ULID) is used as the persisted
         user-message id when supplied, so a retried chat request or a sync push
         of the same message does not create a second row.
+
+        ``voice_mode`` marks a hands-free/voice turn whose reply will be spoken
+        aloud; it only changes the system prompt, never stored history.
         """
         lock = self.queue.lock(conversation_id)
         async with lock:
             async for event in self._run_turn(
-                conversation_id, user_message, channel, client_message_id
+                conversation_id, user_message, channel, client_message_id, voice_mode
             ):
                 yield event
 
@@ -325,6 +329,7 @@ class AgentLoop:
         user_message: str,
         channel: str,
         client_message_id: str | None,
+        voice_mode: bool = False,
     ) -> AsyncIterator[AgentEvent]:
         started = time.perf_counter()
         conversation = self.conversations.get(conversation_id)
@@ -345,6 +350,7 @@ class AgentLoop:
             conversation_id,
             user_message,
             tools_enabled=self.tools_enabled,
+            voice_mode=voice_mode,
         )
         chat_messages = [ChatMessage(role=m.role, content=m.content) for m in context]
 
