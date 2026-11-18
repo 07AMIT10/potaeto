@@ -298,7 +298,7 @@ export class StreamingSpeechPlayer {
         if (done) break;
         if (!value || value.byteLength === 0) continue;
 
-        let bytes = value;
+        let bytes: Uint8Array = value;
         if (carry) {
           bytes = concatBytes(carry, bytes);
           carry = null;
