@@ -126,6 +126,34 @@ MAX_HISTORY_WINDOW_SEC = 7 * 24 * 60 * 60.0
 #: Sub-five-second buckets add no visible detail at 2 Hz telemetry and make a
 #: long window (hundreds of thousands of buckets) expensive to group in SQL.
 MIN_HISTORY_BUCKET = 5
+#: Legacy firmware emits pressure in kPa (for example 91.8); table_robot_v3
+#: emits hPa (918). `/telemetry` rescales any value below 200 by 10, so the
+#: history aggregation must use the same rule or the chart shows a value
+#: one decimal place off from the live card (and a step after a flash).
+PRESSURE_KPA_THRESHOLD = 200.0
+PRESSURE_KPA_SCALE = 10.0
+
+
+def _history_numeric_sql(key: str) -> str:
+    """Return the numeric JSON node for ``key``, skipping strings/booleans."""
+    return (
+        f"CASE WHEN json_type(payload_json, '$.{key}') IN ('integer', 'real') "
+        f"THEN json_extract(payload_json, '$.{key}') END"
+    )
+
+
+def _history_pressure_sql(key: str) -> str:
+    """Return a pressure reading normalized to hPa row by row.
+
+    The scaling happens before ``AVG`` so a bucket that mixes kPa and hPa
+    frames averages comparable values instead of mixing units.
+    """
+    value = f"json_extract(payload_json, '$.{key}')"
+    return (
+        f"CASE WHEN json_type(payload_json, '$.{key}') IN ('integer', 'real') "
+        f"THEN (CASE WHEN {value} < {PRESSURE_KPA_THRESHOLD} "
+        f"THEN {value} * {PRESSURE_KPA_SCALE} ELSE {value} END) END"
+    )
 
 
 def _history_aggregate_sql(name: str) -> str | None:
@@ -138,12 +166,10 @@ def _history_aggregate_sql(name: str) -> str | None:
     if not sources:
         return None
     # Only numeric JSON nodes are averaged; strings and booleans are skipped so
-    # the result matches the previous Python-side normalization.
-    candidates = ", ".join(
-        f"CASE WHEN json_type(payload_json, '$.{key}') IN ('integer', 'real') "
-        f"THEN json_extract(payload_json, '$.{key}') END"
-        for key in sources
-    )
+    # the result matches the previous Python-side normalization. Pressure is
+    # unit-normalized per row (kPa -> hPa) to match the live telemetry endpoint.
+    builder = _history_pressure_sql if name == "press" else _history_numeric_sql
+    candidates = ", ".join(builder(key) for key in sources)
     return f"AVG(COALESCE({candidates}))"
 
 
