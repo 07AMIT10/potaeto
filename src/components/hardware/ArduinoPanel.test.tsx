@@ -187,6 +187,22 @@ describe('ArduinoPanel', () => {
     expect(screen.getByTestId('hardware-port')).not.toHaveTextContent('/dev/');
   });
 
+  it('keeps a live link connected when fresh telemetry outlives a command error', async () => {
+    mocks.getHardwareStatus.mockResolvedValue({
+      ...mockStatusConnected,
+      last_telemetry_at: Math.floor(Date.now() / 1000) - 3,
+      last_error: 'LED command timed out after 3.0s',
+    });
+    render(<ArduinoPanel pollIntervalMs={60000} />);
+
+    // A command error (LED/handshake) must not mask sensor frames that are
+    // still arriving; the error stays visible on its own line.
+    await waitFor(() => {
+      expect(screen.getByTestId('connection-status-badge')).toHaveTextContent('Connected');
+    });
+    expect(screen.getByTestId('hardware-last-error')).toHaveTextContent(/led command timed out/i);
+  });
+
   it('treats recent telemetry as a responding firmware before the first ACK', async () => {
     mocks.getHardwareStatus.mockResolvedValue(mockStatusBle);
     render(<ArduinoPanel pollIntervalMs={60000} />);

@@ -46,17 +46,29 @@ function formatLastSeen(timestamp: number | null | undefined): string {
   return `${Math.round(seconds / 86400)}d ago`;
 }
 
+/** Sensor frames this recent prove the firmware link is still alive. */
+const TELEMETRY_FRESH_SECONDS = 15;
+
 function connectionPhase(
   status: HardwareStatus | null,
   telemetry: TelemetryData | null,
 ): ConnectionPhase {
   const connected = status?.connected ?? telemetry?.connected ?? false;
   if (!connected) return 'disconnected';
-  // A port that opened but never ACKed a command is not a working link.
-  if (status?.last_error) return 'error';
   const lastTelemetryAt = status?.last_telemetry_at ?? telemetry?.last_telemetry_at ?? null;
   // Recent telemetry is proof of a live firmware even before the first ACK
-  // (BLE starts with keepalive pings and may only stream sensor frames).
+  // (BLE starts with keepalive pings and may only stream sensor frames) and
+  // after a failed LED/handshake command, whose error is still shown apart
+  // from the connection badge.
+  if (
+    lastTelemetryAt != null &&
+    Date.now() / 1000 - lastTelemetryAt <= TELEMETRY_FRESH_SECONDS
+  ) {
+    return 'connected';
+  }
+  // A port that opened but never ACKed a command is not a working link.
+  if (status?.last_error) return 'error';
+  // No ACK, no protocol, and no telemetry yet: the link is still handshaking.
   if (
     status &&
     status.last_command_at == null &&
