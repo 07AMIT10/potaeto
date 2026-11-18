@@ -214,16 +214,29 @@ class MemoryService:
             )
 
     def retract(self, memory_id: str | Memory) -> None:
-        """Revoke a memory; it disappears from retrieval and prompts."""
+        """Revoke a memory; it disappears from retrieval and prompts.
+
+        The prior ``status`` and ``valid_to`` are kept on the row so a later
+        :meth:`restore` can return the memory to exactly the lifecycle state it
+        had before, instead of resurrecting an expired or superseded fact.
+        """
         target_id = getattr(memory_id, "id", str(memory_id))
         memory = self.recall(target_id)
-        self.repo.update(target_id, status=RETRACTED, valid_to=utc_now())
-        self._audit(
-            memory.user_id,
-            "memory_retract",
-            target_id,
-            {"previous_status": memory.status},
-        )
+        with self.repo.write_transaction():
+            self.repo.update(
+                target_id,
+                status=RETRACTED,
+                valid_to=utc_now(),
+                status_before_retract=memory.status,
+                valid_to_before_retract=memory.valid_to,
+                retracted_at=utc_now(),
+            )
+            self._audit(
+                memory.user_id,
+                "memory_retract",
+                target_id,
+                {"previous_status": memory.status},
+            )
 
     def confirm(self, memory_id: str | Memory) -> Memory:
         """Mark a memory confirmed by the user, promoting it from candidate."""

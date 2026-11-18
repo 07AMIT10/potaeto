@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from app.db.connection import connect_db, run_migrations
+from app.db.repositories.memories import MemoryRepo
 from app.memory.indexer import MemoryIndexer
 from app.memory.service import MemoryService
 from app.memory.tools import MemoryTools
@@ -55,6 +56,17 @@ def test_retracted_memory_is_not_retrieved(db):
     m = _add(svc)
     svc.retract(m.id)
     assert m.id not in _ids(svc.search("u1", "OpenCode"))
+
+
+def test_retract_preserves_prior_state(db):
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    svc.retract(m.id)
+    row = MemoryRepo(db).get(m.id)
+    assert row.status == "retracted"
+    assert row.status_before_retract == "active"
+    assert row.retracted_at is not None
+    assert row.valid_to_before_retract is None
 
 
 def test_supersede_hides_old_fact(db):
