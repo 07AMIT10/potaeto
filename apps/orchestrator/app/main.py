@@ -128,6 +128,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # The PWA is same-origin in production (Caddy proxies /v1/*); in development
     # it runs on localhost:3000 against the core on localhost:8000, so the dev
     # origin needs CORS with credentials (the HttpOnly auth cookie).
+    #
+    # Custom response headers are only readable from a cross-origin WebView when
+    # they are listed here; without it the voice stream's engine/rate metadata
+    # arrives but stays invisible to JavaScript.
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.cors_origins),
@@ -135,6 +139,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=[
+            "X-TTS-Engine",
+            "X-TTS-Cache",
+            "X-TTS-Words",
+            "X-TTS-Model-Loaded",
+            "X-TTS-Wire",
+            "X-Audio-Rate",
+            "X-Audio-Channels",
+            "X-Audio-Format",
+        ],
     )
     app.state.db = db
     app.state.settings = settings
