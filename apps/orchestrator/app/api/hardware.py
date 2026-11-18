@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from typing import Any
@@ -103,21 +102,40 @@ HISTORY_FIELD_ALIASES = {
     "snd": "sound",
     "proximity": "prox",
 }
+#: Canonical chart field -> payload keys, in priority order. This map is the
+#: only source of SQL expressions for the history query: requested field names
+#: are normalized through it but never interpolated into SQL text.
+HISTORY_FIELD_SOURCES: dict[str, tuple[str, ...]] = {
+    "temp": ("temp", "tempC", "temperature"),
+    "hum": ("hum", "humidity"),
+    "press": ("press", "pressHpa", "pressure"),
+    "light": ("light", "a"),
+    "sound": ("sound", "snd"),
+    "prox": ("prox", "proximity"),
+}
 DEFAULT_HISTORY_FIELDS = ("temp", "hum", "press", "light", "sound", "prox")
 MAX_HISTORY_POINTS = 2000
 DEFAULT_HISTORY_BUCKET = 10
 MAX_HISTORY_BUCKET = 86400
 
 
-def _normalize_history_payload(payload: dict[str, Any]) -> dict[str, float]:
-    """Flatten one telemetry payload into numeric canonical fields."""
-    values: dict[str, float] = {}
-    for key, raw in payload.items():
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
-            continue
-        canonical = HISTORY_FIELD_ALIASES.get(key, key)
-        values.setdefault(canonical, float(raw))
-    return values
+def _history_aggregate_sql(name: str) -> str | None:
+    """Return the ``AVG(json_extract(...))`` expression for a canonical field.
+
+    Unknown fields return ``None`` so callers can echo them in the response
+    without ever placing caller-controlled text in the query.
+    """
+    sources = HISTORY_FIELD_SOURCES.get(name)
+    if not sources:
+        return None
+    # Only numeric JSON nodes are averaged; strings and booleans are skipped so
+    # the result matches the previous Python-side normalization.
+    candidates = ", ".join(
+        f"CASE WHEN json_type(payload_json, '$.{key}') IN ('integer', 'real') "
+        f"THEN json_extract(payload_json, '$.{key}') END"
+        for key in sources
+    )
+    return f"AVG(COALESCE({candidates}))"
 
 
 def _parse_history_fields(raw: str | None) -> list[str]:
@@ -279,9 +297,10 @@ def get_telemetry_history(
 ) -> TelemetryHistoryResponse:
     """Return time-bucketed telemetry points for the history chart.
 
-    Rows come from ``serial_events``; values are averaged per bucket, aliases
-    (``tempC``/``pressHpa``/``a``) are normalized, and the response is capped at
-    2,000 points so a long window never returns raw 2 Hz rows.
+    Rows come from ``serial_events``; values are averaged per bucket in SQL
+    (``json_extract`` + ``AVG``), aliases (``tempC``/``pressHpa``/``a``) are
+    folded in by the fixed field map, and the query returns at most 2,000
+    buckets so a long window never loads raw 2 Hz rows into Python.
     """
     resolved_until = float(until) if until is not None else time.time()
     resolved_since = float(since) if since is not None else resolved_until - 3600.0
@@ -292,42 +311,57 @@ def get_telemetry_history(
     resolved_fields = _parse_history_fields(fields)
 
     db = getattr(request.app.state, "db", None)
-    buckets: dict[int, dict[str, list[float]]] = {}
-    if db is not None:
-        placeholders = ",".join("?" for _ in TELEMETRY_EVENT_TYPES)
-        rows = db.execute(
-            f"SELECT payload_json, created_at FROM serial_events "
+    points: list[TelemetryHistoryPoint] = []
+    aggregations = [
+        (name, expression)
+        for name in resolved_fields
+        if (expression := _history_aggregate_sql(name)) is not None
+    ]
+    if db is not None and aggregations:
+        selected = ", ".join(f'"{name}"' for name, _ in aggregations)
+        grouped = ", ".join(
+            expression + ' AS "' + name + '"' for name, expression in aggregations
+        )
+        event_params = {
+            f"event_{index}": event_type
+            for index, event_type in enumerate(TELEMETRY_EVENT_TYPES)
+        }
+        placeholders = ", ".join(f":{key}" for key in event_params)
+        # Group in SQLite and keep only the newest MAX_HISTORY_POINTS buckets;
+        # the outer ORDER BY restores chronological order for the chart.
+        sql = (
+            f"SELECT bucket_start, {selected} FROM ("
+            "SELECT CAST(created_at / :bucket AS INTEGER) * :bucket AS bucket_start, "
+            f"{grouped} FROM serial_events "
             f"WHERE event_type IN ({placeholders}) "
-            f"AND created_at >= ? AND created_at <= ? ORDER BY created_at ASC",
-            (*TELEMETRY_EVENT_TYPES, resolved_since, resolved_until),
+            "AND json_valid(payload_json) "
+            "AND json_type(payload_json) = 'object' "
+            "AND created_at >= :since AND created_at <= :until "
+            "GROUP BY bucket_start ORDER BY bucket_start DESC LIMIT :limit"
+            ") ORDER BY bucket_start ASC"
+        )
+        rows = db.execute(
+            sql,
+            {
+                **event_params,
+                "bucket": resolved_bucket,
+                "since": resolved_since,
+                "until": resolved_until,
+                "limit": MAX_HISTORY_POINTS,
+            },
         ).fetchall()
         for row in rows:
-            try:
-                payload = json.loads(row["payload_json"])
-            except (json.JSONDecodeError, ValueError, TypeError):
-                continue
-            if not isinstance(payload, dict):
-                continue
-            normalized = _normalize_history_payload(payload)
-            slot = buckets.setdefault(int(row["created_at"] // resolved_bucket) * resolved_bucket, {})
-            for name in resolved_fields:
-                value = normalized.get(name)
-                if value is not None:
-                    slot.setdefault(name, []).append(value)
-
-    points = [
-        TelemetryHistoryPoint(
-            t=timestamp,
-            values={
-                name: round(sum(samples) / len(samples), 3)
-                for name, samples in sorted(values.items())
-                if samples
-            },
-        )
-        for timestamp, values in sorted(buckets.items())
-    ]
-    if len(points) > MAX_HISTORY_POINTS:
-        points = points[-MAX_HISTORY_POINTS:]
+            values = {
+                name: round(float(row[name]), 3)
+                for name, _ in aggregations
+                if row[name] is not None
+            }
+            points.append(
+                TelemetryHistoryPoint(
+                    t=int(row["bucket_start"]),
+                    values=dict(sorted(values.items())),
+                )
+            )
 
     return TelemetryHistoryResponse(
         points=points,
