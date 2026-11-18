@@ -84,6 +84,13 @@ const { mocks, client } = vi.hoisted(() => {
     executeDagWorkflow: vi.fn(),
     getSwarmStatus: vi.fn(),
     subscribeTask: vi.fn(),
+    listJobs: vi.fn(),
+    createJob: vi.fn(),
+    updateJob: vi.fn(),
+    deleteJob: vi.fn(),
+    runJob: vi.fn(),
+    getJobRuns: vi.fn(),
+    previewSchedule: vi.fn(),
   };
   return { mocks: mocked, client: mocked as unknown as CoreClient };
 });
@@ -108,6 +115,13 @@ beforeEach(() => {
   mocks.executeDagWorkflow.mockReset();
   mocks.getSwarmStatus.mockReset();
   mocks.subscribeTask.mockReset();
+  mocks.listJobs.mockReset();
+  mocks.createJob.mockReset();
+  mocks.updateJob.mockReset();
+  mocks.deleteJob.mockReset();
+  mocks.runJob.mockReset();
+  mocks.getJobRuns.mockReset();
+  mocks.previewSchedule.mockReset();
 
   mocks.getMonitorStatus.mockResolvedValue(mockMonitorStatus);
   mocks.getTelemetry.mockResolvedValue(mockTelemetry);
@@ -122,6 +136,9 @@ beforeEach(() => {
     subagents: [],
   });
   mocks.subscribeTask.mockReturnValue(() => undefined);
+  mocks.listJobs.mockResolvedValue([]);
+  mocks.getJobRuns.mockResolvedValue([]);
+  mocks.previewSchedule.mockResolvedValue([]);
 });
 
 afterEach(() => {
@@ -332,6 +349,63 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     for (const id of ['tab-vitals', 'tab-workflows', 'tab-dag', 'tab-swarms']) {
       expect(screen.getByTestId(id)).toBeInTheDocument();
     }
+  });
+
+  it('keeps the fifth crons tab reachable on a phone-width tab list', () => {
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    expect(screen.getByTestId('tab-list')).toHaveClass('grid-cols-2');
+    const cronsTab = screen.getByTestId('tab-crons');
+    expect(cronsTab).toBeInTheDocument();
+    // The fifth tab spans both phone columns so it cannot be clipped.
+    expect(cronsTab).toHaveClass('col-span-2');
+    expect(cronsTab).toHaveClass('sm:col-span-1');
+  });
+
+  it('lists real jobs and toggles one from the Crons tab', async () => {
+    client.listJobs = vi.fn().mockResolvedValue([
+      {
+        id: 'j1',
+        name: 'Nightly digest',
+        schedule: '0 8 * * *',
+        timezone: 'UTC',
+        workflow: { steps: [] },
+        enabled: true,
+        lastRun: null,
+        nextRun: '2026-11-19 08:00:00',
+        attemptCount: 0,
+        createdAt: '2026-11-18 00:00:00',
+        lastRunStatus: null,
+        lastRunError: null,
+      },
+    ]);
+    client.updateJob = vi.fn().mockResolvedValue({
+      id: 'j1',
+      name: 'Nightly digest',
+      schedule: '0 8 * * *',
+      timezone: 'UTC',
+      workflow: { steps: [] },
+      enabled: false,
+      lastRun: null,
+      nextRun: null,
+      attemptCount: 0,
+      createdAt: '2026-11-18 00:00:00',
+    });
+
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-crons'));
+
+    expect(await screen.findByText('Nightly digest')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('switch', { name: /enabled/i }));
+    await waitFor(() =>
+      expect(client.updateJob).toHaveBeenCalledWith('j1', { enabled: false })
+    );
+  });
+
+  it('shows a jobs error instead of a fake empty list', async () => {
+    client.listJobs = vi.fn().mockRejectedValue(new Error('jobs offline'));
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-crons'));
+    expect(await screen.findByTestId('crons-error')).toHaveTextContent(/jobs offline/i);
   });
 
   it('switches to Visual DAG tab and renders interactive DAG canvas', async () => {

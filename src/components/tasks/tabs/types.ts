@@ -6,7 +6,7 @@
  * cannot issue their own core calls.
  */
 
-export type TabKey = 'vitals' | 'workflows' | 'dag' | 'swarms';
+export type TabKey = 'vitals' | 'workflows' | 'dag' | 'swarms' | 'crons';
 
 export interface ExecutionState {
   status: 'idle' | 'running' | 'completed' | 'failed' | 'cancelled';

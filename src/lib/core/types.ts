@@ -323,6 +323,49 @@ export interface WorkflowInfo {
   endpoint: string;
 }
 
+/** A scheduled cron job from `GET /v1/jobs`. */
+export interface JobInfo {
+  id: string;
+  name: string;
+  schedule: string | null;
+  timezone: string | null;
+  workflow: Record<string, unknown>;
+  enabled: boolean;
+  lastRun: string | null;
+  nextRun: string | null;
+  attemptCount: number;
+  createdAt: string;
+  lastRunStatus?: string | null;
+  lastRunError?: string | null;
+}
+
+/** One entry in a job's run history from `GET /v1/jobs/{id}/runs`. */
+export interface JobRunInfo {
+  id: string;
+  jobId: string;
+  status: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  output: string | null;
+  error: string | null;
+}
+
+export interface CreateJobInput {
+  name: string;
+  schedule: string;
+  timezone: string;
+  workflow: Record<string, unknown>;
+  enabled?: boolean;
+}
+
+export type UpdateJobPatch = Partial<{
+  name: string;
+  schedule: string;
+  timezone: string;
+  workflow: Record<string, unknown>;
+  enabled: boolean;
+}>;
+
 /** A real background task row from `GET /v1/tasks`. */
 export interface TaskSummary {
   id: string;
