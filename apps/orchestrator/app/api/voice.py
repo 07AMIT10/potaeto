@@ -17,6 +17,7 @@ from fastapi import (
     APIRouter,
     File,
     HTTPException,
+    Request,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
@@ -522,9 +523,10 @@ async def websocket_tts_stream(websocket: WebSocket) -> None:
 
 
 @router.post("/stream/tts")
-async def stream_tts_post(request: SynthesizeRequest) -> StreamingResponse:
+async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> StreamingResponse:
     """Sentence-streaming HTTP endpoint yielding raw PCM audio chunks."""
     engine_name, voice, sample_rate = resolve_engine(request, fallback_manager=_tts_manager)
+    request_id = http_request.headers.get("X-Request-Id")
 
     if _tts_manager is not None and engine_name == "piper":
         manager: Any = _tts_manager
@@ -536,17 +538,29 @@ async def stream_tts_post(request: SynthesizeRequest) -> StreamingResponse:
         manager = get_streaming_tts_manager()
 
     async def pcm_generator():
-        async for _sentence, chunk in manager.stream_text_chunks(request.text, voice=voice):
-            yield chunk
+        stream_kwargs: dict[str, Any] = {"voice": voice}
+        if isinstance(manager, ParallelStreamingTtsManager):
+            stream_kwargs["is_disconnected"] = http_request.is_disconnected
+        try:
+            async for _sentence, chunk in manager.stream_text_chunks(request.text, **stream_kwargs):
+                yield chunk
+        finally:
+            if request_id:
+                logger.debug("stream/tts request %s closed", request_id)
+
+    headers = {
+        "X-Audio-Rate": str(sample_rate),
+        "X-Audio-Channels": "1",
+        "X-Audio-Format": "s16le",
+        "X-TTS-Engine": _engine_label(engine_name, getattr(manager, "engine", None)),
+    }
+    if request_id:
+        headers["X-Request-Id"] = request_id
 
     return StreamingResponse(
         pcm_generator(),
         media_type="audio/pcm",
-        headers={
-            "X-Audio-Rate": str(sample_rate),
-            "X-Audio-Channels": "1",
-            "X-Audio-Format": "s16le",
-        },
+        headers=headers,
     )
 
 

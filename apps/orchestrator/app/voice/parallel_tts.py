@@ -318,6 +318,8 @@ class ParallelStreamingTtsManager:
             max_workers=self.max_workers,
             thread_name_prefix="parallel_tts",
         )
+        self.cancelled_futures = 0
+        self.last_cancelled_futures = 0
 
     def synthesize_sentence_pcm(self, text: str, voice: str | None = None, **kwargs: Any) -> bytes:
         """Synthesize a single sentence to raw PCM bytes using the configured engine."""
@@ -489,11 +491,19 @@ class ParallelStreamingTtsManager:
         voice: str | None = None,
         chunk_size: int = 2048,
         interrupted_event: asyncio.Event | None = None,
+        is_disconnected: Any = None,
         **kwargs: Any,
     ) -> AsyncIterator[tuple[str, bytes]]:
-        """Split text, synthesize concurrently in thread pool, and yield chunks sequentially.
+        """Split text, synthesize concurrently in the thread pool, yield in order.
 
-        Yields tuples of (sentence_text, pcm_chunk) preserving exact sentence order.
+        The first sentence is submitted (and awaited) on its own; the remaining
+        sentences are submitted only after it has produced audio, so later work
+        can never delay the first chunk. Yields ``(sentence_text, pcm_chunk)``
+        tuples preserving exact sentence order.
+
+        ``is_disconnected`` is an optional awaitable callback (usually
+        ``Request.is_disconnected``) checked before and after each sentence. On
+        interruption or client disconnect every unfinished future is cancelled.
         """
         splitter = ClausePrioritySentenceSplitter()
         sentences = splitter.push(text) + splitter.flush()
@@ -501,35 +511,72 @@ class ParallelStreamingTtsManager:
         if not sentences:
             return
 
-        # Concurrent scheduling across ThreadPoolExecutor
+        self.last_cancelled_futures = 0
         futures: list[tuple[str, Future[bytes]]] = []
-        for s in sentences:
-            fut = self.executor.submit(self.synthesize_sentence_pcm, s, voice, **kwargs)
-            futures.append((s, fut))
+
+        def submit(sentence: str) -> Future[bytes]:
+            fut = self.executor.submit(self.synthesize_sentence_pcm, sentence, voice, **kwargs)
+            futures.append((sentence, fut))
+            return fut
+
+        async def disconnected() -> bool:
+            if is_disconnected is None:
+                return False
+            try:
+                return bool(await is_disconnected())
+            except Exception:  # noqa: BLE001 - disconnect probes are best-effort
+                return False
+
+        def stopped() -> bool:
+            return bool(interrupted_event and interrupted_event.is_set())
 
         try:
-            for s, fut in futures:
-                if interrupted_event and interrupted_event.is_set():
-                    logger.info("Parallel TTS interrupted before yielding sentence: %s", s)
-                    break
+            if stopped() or await disconnected():
+                return
 
-                # Await sentence synthesis without blocking event loop
-                pcm_bytes = await asyncio.wrap_future(fut)
+            # Priority lane: the first sentence alone, then the rest.
+            first_sentence = sentences[0]
+            first_future = submit(first_sentence)
+            first_pcm = await asyncio.wrap_future(first_future)
 
-                if interrupted_event and interrupted_event.is_set():
-                    break
+            # The first sentence is done; now the rest may run concurrently.
+            for sentence in sentences[1:]:
+                submit(sentence)
 
-                # Stream PCM in chunk_size slices
+            if stopped() or await disconnected():
+                return
+
+            for offset in range(0, len(first_pcm), chunk_size):
+                if stopped():
+                    return
+                yield first_sentence, first_pcm[offset : offset + chunk_size]
+                await asyncio.sleep(0)
+
+            for sentence, future in futures[1:]:
+                if stopped() or await disconnected():
+                    logger.info("Parallel TTS stopped before sentence %r", sentence)
+                    return
+
+                pcm_bytes = await asyncio.wrap_future(future)
+
+                if stopped() or await disconnected():
+                    return
+
                 for offset in range(0, len(pcm_bytes), chunk_size):
-                    if interrupted_event and interrupted_event.is_set():
-                        break
-                    chunk = pcm_bytes[offset : offset + chunk_size]
-                    yield s, chunk
+                    if stopped():
+                        return
+                    yield sentence, pcm_bytes[offset : offset + chunk_size]
                     await asyncio.sleep(0)
         finally:
-            if interrupted_event and interrupted_event.is_set():
-                for _, fut in futures:
-                    fut.cancel()
+            cancelled = 0
+            for _sentence, future in futures:
+                if not future.done():
+                    # Running thread-pool work cannot be interrupted, but the
+                    # future is abandoned so no audio from it is delivered.
+                    future.cancel()
+                    cancelled += 1
+            self.last_cancelled_futures = cancelled
+            self.cancelled_futures += cancelled
 
     async def stream_tokens(
         self,

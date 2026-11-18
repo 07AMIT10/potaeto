@@ -221,6 +221,95 @@ async def test_parallel_stream_tokens(tmp_path: Path) -> None:
     manager.shutdown(wait=True)
 
 
+@pytest.mark.asyncio
+async def test_first_chunk_yields_before_later_sentences() -> None:
+    """The first sentence is synthesized before later ones are submitted."""
+    engine = MagicMock()
+    finish_times: dict[str, float] = {}
+
+    def mock_synthesize(text: str, voice: str | None = None, **kwargs) -> bytes:
+        time.sleep(0.06 if "First" in text else 0.02)
+        finish_times[text] = time.monotonic()
+        return b"\x00\x00" * 64
+
+    engine.synthesize_pcm = mock_synthesize
+    engine.sample_rate = 24000
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    first_chunk_at: float | None = None
+    sentences: list[str] = []
+    async for sentence, _chunk in manager.stream_text_chunks(
+        "First sentence here. Second sentence follows."
+    ):
+        if first_chunk_at is None:
+            first_chunk_at = time.monotonic()
+        if not sentences or sentences[-1] != sentence:
+            sentences.append(sentence)
+
+    assert first_chunk_at is not None
+    second_text = next(text for text in finish_times if "Second" in text)
+    # The slow first sentence still finishes before the second sentence starts/finishes.
+    assert first_chunk_at < finish_times[second_text]
+    assert "First" in sentences[0]
+    manager.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_closing_the_stream_cancels_pending_sentences() -> None:
+    """Closing the async generator cancels work that has not finished."""
+    engine = MagicMock()
+
+    def mock_synthesize(text: str, voice: str | None = None, **kwargs) -> bytes:
+        time.sleep(0.01 if "Alpha" in text else 0.4)
+        return b"\x00\x00" * 64
+
+    engine.synthesize_pcm = mock_synthesize
+    engine.sample_rate = 24000
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    stream = manager.stream_text_chunks("Alpha one. Beta two. Gamma three.")
+    first_sentence, first_chunk = await stream.__anext__()
+    assert "Alpha" in first_sentence
+    assert first_chunk
+
+    await stream.aclose()
+
+    assert manager.last_cancelled_futures > 0
+    manager.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_callback_stops_stream_and_cancels_pending() -> None:
+    """A disconnected request stops before later sentences and cancels them."""
+    engine = MagicMock()
+
+    def mock_synthesize(text: str, voice: str | None = None, **kwargs) -> bytes:
+        time.sleep(0.2)
+        return b"\x00\x00" * 64
+
+    engine.synthesize_pcm = mock_synthesize
+    engine.sample_rate = 24000
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    calls = {"count": 0}
+
+    async def is_disconnected() -> bool:
+        calls["count"] += 1
+        return calls["count"] > 2
+
+    received: list[str] = []
+    async for sentence, _chunk in manager.stream_text_chunks(
+        "Alpha one. Beta two. Gamma three.", is_disconnected=is_disconnected
+    ):
+        if not received or received[-1] != sentence:
+            received.append(sentence)
+
+    assert len(received) == 1
+    assert "Alpha" in received[0]
+    assert manager.last_cancelled_futures > 0
+    manager.shutdown(wait=False)
+
+
 def test_synthesize_parallel_multi_sentence(tmp_path: Path) -> None:
     """Test synthesize_parallel divides sentences, synthesizes in parallel, and writes combined WAV."""
     engine = KokoroTts(cache_dir=str(tmp_path), model_path="dummy.onnx")

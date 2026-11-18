@@ -312,3 +312,21 @@ def test_http_stream_tts_post(client: TestClient, tmp_path: Path) -> None:
     assert response.headers["x-audio-rate"] == "16000"
     assert len(response.content) > 0
     assert len(response.content) % 2 == 0
+
+
+def test_http_stream_tts_accepts_request_id(client: TestClient, tmp_path: Path) -> None:
+    """The streaming route accepts and echoes a client request id for tracing."""
+    tts = PiperTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
+    tts_mgr = StreamingTtsManager(tts=tts)
+
+    import app.api.voice as voice_module
+
+    voice_module._tts_manager = tts_mgr
+
+    response = client.post(
+        "/v1/voice/stream/tts",
+        json={"text": "Hello request id. Second sentence."},
+        headers={"X-Request-Id": "req-5f2a"},
+    )
+    assert response.status_code == 200
+    assert response.headers["x-request-id"] == "req-5f2a"
