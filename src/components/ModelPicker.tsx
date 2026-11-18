@@ -58,6 +58,10 @@ export function ModelPicker() {
   const [models, setModels] = useState<CatalogModel[]>([]);
   const [activeKey, setActiveKey] = useState('');
   const [activeLabel, setActiveLabel] = useState('');
+  /** Split provider/name so the phone trigger can show both on two lines. */
+  const [activeParts, setActiveParts] = useState<{ provider: string; name: string } | null>(
+    null
+  );
   const [fetchedAt, setFetchedAt] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
   const [usage, setUsage] = useState<ProviderUsageSummary | null>(null);
@@ -78,6 +82,7 @@ export function ModelPicker() {
     if (!catalog.activeModel) {
       setActiveKey('');
       setActiveLabel('');
+      setActiveParts(null);
       return;
     }
     const match =
@@ -89,6 +94,11 @@ export function ModelPicker() {
     setActiveKey(match ? modelKey(match) : '');
     // Never clear the name just because the id is missing from the catalog.
     setActiveLabel(match ? `${match.provider} · ${match.name}` : catalog.activeModel);
+    setActiveParts(
+      match
+        ? { provider: match.provider, name: match.name }
+        : { provider: '', name: catalog.activeModel }
+    );
   }, []);
 
   useEffect(() => {
@@ -153,6 +163,7 @@ export function ModelPicker() {
       await client.setActiveModel(model.id, model.provider);
       setActiveKey(modelKey(model));
       setActiveLabel(`${model.provider} · ${model.name}`);
+      setActiveParts({ provider: model.provider, name: model.name });
       setOpen(false);
     } catch {
       setSavingError('Could not save that model. Your previous selection is unchanged.');
@@ -386,11 +397,35 @@ export function ModelPicker() {
         data-testid="model-picker-trigger"
         aria-haspopup="dialog"
         aria-expanded={open}
+        aria-label={activeLabel ? `Model: ${activeLabel}` : 'Choose a model'}
         onClick={() => setOpen((value) => !value)}
         title={activeLabel || 'Choose a model'}
-        className="flex min-w-0 max-w-[110px] items-center justify-between gap-1 truncate rounded-lg border border-[var(--card-border)] bg-[var(--card)] px-2 py-1 text-xs text-[var(--foreground)] outline-none focus:ring-1 focus:ring-potato-400 sm:max-w-[220px]"
+        className="flex min-w-0 max-w-[10.5rem] items-center justify-between gap-1 rounded-lg border border-[var(--card-border)] bg-[var(--card)] px-2 py-1 text-left text-xs text-[var(--foreground)] outline-none focus:ring-1 focus:ring-potato-400 sm:max-w-[13rem]"
       >
-        <span className="truncate">{triggerLabel}</span>
+        <span className="min-w-0 flex-1">
+          {activeParts ? (
+            <>
+              <span
+                data-testid="model-picker-trigger-name"
+                className="block truncate text-[11px] font-medium leading-tight"
+              >
+                {activeParts.name}
+              </span>
+              {activeParts.provider ? (
+                <span
+                  data-testid="model-picker-trigger-provider"
+                  className="block truncate text-[9px] leading-tight text-[var(--muted)]"
+                >
+                  {activeParts.provider}
+                </span>
+              ) : null}
+            </>
+          ) : (
+            <span data-testid="model-picker-trigger-name" className="block truncate">
+              {triggerLabel}
+            </span>
+          )}
+        </span>
         <span aria-hidden className="shrink-0 text-[9px] opacity-60">
           ▾
         </span>
