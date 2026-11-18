@@ -619,6 +619,3 @@ def test_firmware_telemetry_reads_real_sensors():
     for placeholder in ('t["tempC"] = 24.5', 't["hum"] = 45.0', 't["pressHpa"] = 1013.2'):
         assert placeholder not in sketch
     assert 't["sound"] = 42' not in sketch
-
-
-

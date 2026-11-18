@@ -183,4 +183,3 @@ def robot_status_endpoint() -> dict[str, Any]:
         "protocol_version": health("protocol_version"),
         "telemetry": bridge.latest_telemetry,
     }
-

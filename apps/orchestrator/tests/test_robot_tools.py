@@ -314,4 +314,3 @@ async def test_telemetry_includes_last_seen_and_protocol_fields():
     assert body["last_telemetry_at"] == 1760000000.0
     assert body["protocol_version"] == 1
     assert "last_error" in body
-

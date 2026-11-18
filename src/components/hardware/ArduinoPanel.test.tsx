@@ -290,4 +290,3 @@ describe('ColorPicker', () => {
     expect(screen.queryByTestId('led-status-message')).not.toHaveTextContent(/success/i);
   });
 });
-

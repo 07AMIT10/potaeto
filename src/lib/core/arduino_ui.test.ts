@@ -243,4 +243,3 @@ describe('CoreClient Hardware & Telemetry API', () => {
     expect(alerts[0].message).toContain('High ambient');
   });
 });
-
