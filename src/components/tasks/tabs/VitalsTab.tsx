@@ -3,24 +3,6 @@
 import { useState } from 'react';
 import type { MonitorStatus, TaskSummary, TelemetryData } from '@/lib/core/types';
 
-/**
- * Minimal task shape rendered by the vitals list. The drawer passes the real
- * `GET /v1/tasks` rows here; historical monitor rows used `name` instead of
- * `title` and remain supported while the backend field is retired.
- */
-export interface VitalsTask {
-  id: string;
-  title?: string;
-  name?: string;
-  status?: string;
-  progress?: number | null;
-  details?: string | null;
-  started_at?: string | null;
-  error?: string | null;
-}
-
-export type { TaskSummary };
-
 export interface VitalsTabProps {
   monitorStatus: MonitorStatus | null;
   tasks: TaskSummary[];
@@ -181,7 +163,7 @@ export function VitalsTab({
                     <span className="flex items-center justify-between text-xs">
                       <span className="font-semibold text-[var(--foreground)] flex items-center gap-1.5">
                         <span className="w-2 h-2 rounded-full bg-potato-500 animate-pulse" />
-                        {task.title ?? task.name ?? task.id}
+                        {task.title ?? task.id}
                       </span>
                       <span className="font-mono text-potato-600 dark:text-potato-400 font-bold">
                         {progress}%
