@@ -186,3 +186,21 @@ def test_monitor_status_endpoint(test_client):
     assert isinstance(data["pending_approvals"], list)
     assert len(data["pending_approvals"]) >= 1
     assert data["uptime_seconds"] >= 0.0
+
+
+def test_workflow_briefing_excludes_retracted(test_client):
+    client, conn, _ = test_client
+    from app.memory.service import MemoryService
+
+    svc = MemoryService(conn)
+    active = svc.add("u1", content="Active briefing fact", source="user")
+    hidden = svc.add("u1", content="Hidden briefing fact", source="user")
+    svc.retract(hidden.id)
+
+    resp = client.post("/v1/workflows/morning-briefing", json={"focus": "system"})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    ids = [memory["id"] for memory in data["recent_memories"]]
+    assert active.id in ids
+    assert hidden.id not in ids
+    assert data["recent_memories_count"] == len(ids)

@@ -574,3 +574,21 @@ def test_eval_7_project_scope_isolation(db):
     assert kraken.id not in global_hits
     assert atlas.id not in global_hits
     assert _ids(svc.search("u1", "host")) == {shared.id}
+
+
+def test_search_fallback_excludes_retracted(db, monkeypatch):
+    import app.memory.embeddings as embeddings
+
+    def _vector_path_unavailable(_text):
+        raise RuntimeError("vector path unavailable")
+
+    monkeypatch.setattr(embeddings, "generate_embedding", _vector_path_unavailable)
+
+    svc = MemoryService(db)
+    m = _add(svc, "Alex likes tea")
+    repo = MemoryRepo(db)
+    assert [r.id for r in repo.hybrid_search("tea", user_id="u1")] == [m.id]
+
+    svc.retract(m.id)
+    assert repo.hybrid_search("tea", user_id="u1") == []
+    assert repo.search("tea", user_id="u1") == []

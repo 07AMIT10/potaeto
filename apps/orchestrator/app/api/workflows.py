@@ -128,7 +128,13 @@ async def run_morning_briefing(
     recent_memories: list[dict[str, Any]] = []
     try:
         cursor = db.execute(
-            "SELECT id, kind, content, created_at FROM memories ORDER BY created_at DESC LIMIT 5"
+            """
+            SELECT id, kind, content, created_at
+            FROM memories
+            WHERE deleted = 0 AND status = 'active'
+            ORDER BY created_at DESC
+            LIMIT 5
+            """
         )
         for row in cursor.fetchall():
             recent_memories.append(

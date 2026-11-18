@@ -242,7 +242,7 @@ class MemoryRepo(BaseRepo):
         match = fts_query(query)
         if not match:
             return []
-        clauses = ["memories_fts MATCH ?", "m.deleted = 0"]
+        clauses = ["memories_fts MATCH ?", "m.deleted = 0", "m.status = 'active'"]
         params: list[Any] = [match]
         if user_id is not None:
             clauses.append("m.user_id = ?")
