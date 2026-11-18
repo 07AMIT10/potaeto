@@ -26,6 +26,10 @@ export const PRESET_COLORS: ColorPreset[] = [
 export interface ColorPickerProps {
   client?: CoreClient;
   onColorSent?: (color: { r: number; g: number; b: number; pattern: LedPattern }) => void;
+  /** Reports the API result so callers can distinguish sent/ACKed/failed. */
+  onSent?: (result: { ok: boolean; acked: boolean; error?: string }) => void;
+  /** Disable controls when the hardware link is down. */
+  disabled?: boolean;
   className?: string;
 }
 
@@ -43,7 +47,13 @@ function rgbToHex(r: number, g: number, b: number): string {
   return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
 }
 
-export function ColorPicker({ client: propClient, onColorSent, className = '' }: ColorPickerProps) {
+export function ColorPicker({
+  client: propClient,
+  onColorSent,
+  onSent,
+  disabled = false,
+  className = '',
+}: ColorPickerProps) {
   let fallbackClient: CoreClient | null = null;
   try {
     const core = useCore();
@@ -63,29 +73,38 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
 
   const sendColor = useCallback(
     async (newR: number, newG: number, newB: number, newPattern: LedPattern) => {
+      if (disabled) {
+        setStatus({ type: 'error', message: 'Hardware is not connected' });
+        return;
+      }
       setSending(true);
       setStatus(null);
       try {
         const res = await client.setLedColor(newR, newG, newB, newPattern);
         if (res.ok) {
-          setStatus({ type: 'success', message: 'LED command sent successfully' });
+          const acked = Boolean(res.acked);
+          setStatus({
+            type: 'success',
+            message: acked
+              ? 'LED command acknowledged by firmware (physical output not verified)'
+              : 'LED command sent (no firmware ACK; physical output not verified)',
+          });
+          onSent?.({ ok: true, acked });
           onColorSent?.({ r: newR, g: newG, b: newB, pattern: newPattern });
         } else {
-          setStatus({
-            type: 'error',
-            message: res.error || 'Device not connected or command failed',
-          });
+          const message = res.error || 'Device not connected or command failed';
+          setStatus({ type: 'error', message });
+          onSent?.({ ok: false, acked: false, error: message });
         }
       } catch (err) {
-        setStatus({
-          type: 'error',
-          message: err instanceof Error ? err.message : 'Failed to update LED',
-        });
+        const message = err instanceof Error ? err.message : 'Failed to update LED';
+        setStatus({ type: 'error', message });
+        onSent?.({ ok: false, acked: false, error: message });
       } finally {
         setSending(false);
       }
     },
-    [client, onColorSent],
+    [client, disabled, onColorSent, onSent],
   );
 
   const handlePresetClick = (preset: ColorPreset) => {
@@ -136,6 +155,15 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
         </div>
       </div>
 
+      {disabled && (
+        <div
+          data-testid="led-disabled-notice"
+          className="p-2.5 rounded-xl text-xs bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800"
+        >
+          Hardware is not connected. Connect the board to apply LED changes.
+        </div>
+      )}
+
       {/* Palette Presets */}
       <div>
         <label className="label text-xs uppercase tracking-wider text-[var(--muted)]">
@@ -150,7 +178,7 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
                 type="button"
                 data-testid={`preset-${preset.name.toLowerCase()}`}
                 onClick={() => handlePresetClick(preset)}
-                disabled={sending}
+                disabled={sending || disabled}
                 className={`flex flex-col items-center gap-1.5 p-2 rounded-xl border transition-all text-xs font-medium ${
                   active
                     ? 'border-potato-500 bg-potato-50 dark:bg-potato-950/40 shadow-sm'
@@ -188,7 +216,7 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
                 type="button"
                 data-testid={`pattern-${p}`}
                 onClick={() => handlePatternChange(p)}
-                disabled={sending}
+                disabled={sending || disabled}
                 className={`py-2 px-3 rounded-xl border text-xs font-semibold capitalize transition-all ${
                   active
                     ? 'bg-potato-500 text-white border-potato-600 shadow-sm'
@@ -214,6 +242,7 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
               aria-label="Pick custom color"
               value={currentHex}
               onChange={handleHexChange}
+              disabled={disabled}
               className="w-7 h-7 rounded-lg cursor-pointer border border-[var(--card-border)] bg-transparent p-0"
             />
           </div>
@@ -230,6 +259,7 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
               value={r}
               onChange={(e) => setR(Number(e.target.value))}
               aria-label="Red channel"
+              disabled={disabled}
               className="flex-1 accent-red-500 h-1.5 bg-red-100 dark:bg-red-950 rounded-lg cursor-pointer"
             />
             <span className="text-xs font-mono w-8 text-right text-[var(--muted)]">{r}</span>
@@ -244,6 +274,7 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
               value={g}
               onChange={(e) => setG(Number(e.target.value))}
               aria-label="Green channel"
+              disabled={disabled}
               className="flex-1 accent-green-500 h-1.5 bg-green-100 dark:bg-green-950 rounded-lg cursor-pointer"
             />
             <span className="text-xs font-mono w-8 text-right text-[var(--muted)]">{g}</span>
@@ -258,6 +289,7 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
               value={b}
               onChange={(e) => setB(Number(e.target.value))}
               aria-label="Blue channel"
+              disabled={disabled}
               className="flex-1 accent-blue-500 h-1.5 bg-blue-100 dark:bg-blue-950 rounded-lg cursor-pointer"
             />
             <span className="text-xs font-mono w-8 text-right text-[var(--muted)]">{b}</span>
@@ -269,7 +301,7 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
             type="button"
             data-testid="apply-led-btn"
             onClick={() => void sendColor(r, g, b, pattern)}
-            disabled={sending}
+            disabled={sending || disabled}
             className="btn-primary w-full text-xs py-2"
           >
             {sending ? 'Sending to Arduino...' : `Apply RGB(${r}, ${g}, ${b}) [${pattern}]`}
@@ -281,6 +313,7 @@ export function ColorPicker({ client: propClient, onColorSent, className = '' }:
       {status && (
         <div
           role="status"
+          data-testid="led-status-message"
           className={`p-2.5 rounded-xl text-xs flex items-center justify-between ${
             status.type === 'success'
               ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'

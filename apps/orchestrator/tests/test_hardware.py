@@ -77,13 +77,11 @@ def test_set_led_disconnected(client):
 
 
 def test_set_led_success(client):
-    """POST /v1/hardware/led successfully forwards color and pattern to bridge."""
+    """POST /v1/hardware/led forwards color and reports an ACKed command."""
     bridge = ArduinoBridge(port="/dev/null")
     bridge.connected = True
 
     # Intercept command and immediately ACK
-    original_send = bridge.send_command
-
     async def mock_send(cmd, params=None, **kwargs):
         return {"id": "mock_cmd", "ok": True}
 
@@ -94,7 +92,27 @@ def test_set_led_success(client):
     assert res.status_code == 200
     data = res.json()
     assert data["ok"] is True
+    assert data["acked"] is True
     assert data["error"] is None
+
+
+def test_set_led_timeout_is_not_reported_as_success(client):
+    """An ACK timeout is an error, never a false success."""
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.connected = True
+
+    async def mock_send(cmd, params=None, **kwargs):
+        return {"ok": False, "error": "Command cmd_1 timed out after 3.0s"}
+
+    bridge.send_command = mock_send
+    set_default_bridge(bridge)
+
+    res = client.post("/v1/hardware/led", json={"r": 0, "g": 255, "b": 0})
+    assert res.status_code == 200
+    data = res.json()
+    assert data["ok"] is False
+    assert data["acked"] is False
+    assert "timed out" in data["error"].lower()
 
 
 def test_set_led_validation_errors(client):

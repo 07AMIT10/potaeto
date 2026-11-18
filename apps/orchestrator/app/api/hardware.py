@@ -57,6 +57,10 @@ class LedControlRequest(BaseModel):
 class LedControlResponse(BaseModel):
     ok: bool
     error: str | None = None
+    #: True when the firmware acknowledged the command (physical output is
+    #: unverifiable from the core, so the UI must not claim more than this).
+    acked: bool = False
+    transport: str | None = None
 
 
 class AlertsResponse(BaseModel):
@@ -256,9 +260,12 @@ async def set_led(request: LedControlRequest) -> LedControlResponse:
     bridge = get_bridge()
     pattern = request.pattern or "solid"
     result = await bridge.set_led(r=request.r, g=request.g, b=request.b, pattern=pattern)
+    ok = bool(result.get("ok", False))
     return LedControlResponse(
-        ok=bool(result.get("ok", False)),
+        ok=ok,
         error=result.get("error"),
+        acked=ok,
+        transport=result.get("transport") or getattr(bridge, "active_transport", None),
     )
 
 
