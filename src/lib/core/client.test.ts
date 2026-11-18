@@ -233,6 +233,149 @@ describe('CoreClient', () => {
     expect(catalog.stale).toBe(false);
   });
 
+  it('maps jobs and run history', async () => {
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.endsWith('/runs?limit=10&offset=0')) {
+        return jsonResponse({
+          runs: [
+            {
+              id: 'jr1',
+              job_id: 'j1',
+              status: 'error',
+              started_at: '2026-01-01 00:00:00',
+              finished_at: '2026-01-01 00:00:01',
+              output: '{"ok":false}',
+              error: 'boom',
+            },
+          ],
+        });
+      }
+      return jsonResponse({
+        jobs: [
+          {
+            id: 'j1',
+            name: 'j',
+            schedule: '0 8 * * *',
+            timezone: 'UTC',
+            workflow: { steps: [] },
+            enabled: true,
+            last_run: null,
+            next_run: null,
+            attempt_count: 0,
+            created_at: 'now',
+            last_run_status: 'error',
+            last_run_error: 'boom',
+          },
+        ],
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    const jobs = await client.listJobs();
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/jobs');
+    expect(jobs[0]).toMatchObject({
+      id: 'j1',
+      nextRun: null,
+      lastRun: null,
+      attemptCount: 0,
+      lastRunStatus: 'error',
+      lastRunError: 'boom',
+    });
+
+    const runs = await client.getJobRuns('j1', 10, 0);
+    expect(fetchMock.mock.calls[1][0]).toBe('http://core/v1/jobs/j1/runs?limit=10&offset=0');
+    expect(runs[0]).toEqual({
+      id: 'jr1',
+      jobId: 'j1',
+      status: 'error',
+      startedAt: '2026-01-01 00:00:00',
+      finishedAt: '2026-01-01 00:00:01',
+      output: '{"ok":false}',
+      error: 'boom',
+    });
+  });
+
+  it('creates, updates, runs, previews, and deletes jobs', async () => {
+    const wireJob = {
+      id: 'j1',
+      name: 'j',
+      schedule: '0 8 * * *',
+      timezone: 'UTC',
+      workflow: { steps: [] },
+      enabled: true,
+      last_run: null,
+      next_run: '2026-01-02 08:00:00',
+      attempt_count: 0,
+      created_at: 'now',
+    };
+    const fetchMock = vi
+      .fn()
+      .mockImplementation((url: string, init?: RequestInit) => {
+        if (url.endsWith('/preview')) {
+          return jsonResponse({ next_runs: ['a', 'b', 'c'] });
+        }
+        if (init?.method === 'DELETE') {
+          return new Response(null, { status: 204 });
+        }
+        return jsonResponse(wireJob);
+      });
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    const created = await client.createJob({
+      name: 'j',
+      schedule: '0 8 * * *',
+      timezone: 'UTC',
+      workflow: { steps: [] },
+      enabled: false,
+    });
+    expect(created.nextRun).toBe('2026-01-02 08:00:00');
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/jobs');
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('POST');
+    expect(JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)).toEqual({
+      name: 'j',
+      schedule: '0 8 * * *',
+      timezone: 'UTC',
+      workflow: { steps: [] },
+      enabled: false,
+    });
+
+    await client.updateJob('j1', { enabled: false });
+    expect(fetchMock.mock.calls[1][0]).toBe('http://core/v1/jobs/j1');
+    expect((fetchMock.mock.calls[1][1] as RequestInit).method).toBe('PATCH');
+    expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)).toEqual({
+      enabled: false,
+    });
+
+    await client.runJob('j1');
+    expect(fetchMock.mock.calls[2][0]).toBe('http://core/v1/jobs/j1/run');
+    expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe('POST');
+
+    const nextRuns = await client.previewSchedule('0 8 * * *', 'UTC');
+    expect(nextRuns).toEqual(['a', 'b', 'c']);
+    expect(fetchMock.mock.calls[3][0]).toBe('http://core/v1/jobs/preview');
+    expect(JSON.parse((fetchMock.mock.calls[3][1] as RequestInit).body as string)).toEqual({
+      schedule: '0 8 * * *',
+      timezone: 'UTC',
+    });
+
+    await expect(client.deleteJob('j1')).resolves.toBeUndefined();
+    expect(fetchMock.mock.calls[4][0]).toBe('http://core/v1/jobs/j1');
+    expect((fetchMock.mock.calls[4][1] as RequestInit).method).toBe('DELETE');
+  });
+
+  it('uses the server 422 detail as the error message', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(jsonResponse({ detail: 'invalid cron expression' }, 422)),
+    );
+    const client = new CoreClient({ baseUrl: 'http://core' });
+    await expect(
+      client.createJob({ name: 'j', schedule: 'nope', timezone: 'UTC', workflow: {} }),
+    ).rejects.toThrow('invalid cron expression');
+  });
+
   it('surfaces non-2xx responses as a typed error', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({}, 401)));
     const client = new CoreClient({ baseUrl: 'http://core' });

@@ -16,8 +16,11 @@ import type {
   CatalogModel,
   ChatStreamInput,
   ConversationInfo,
+  CreateJobInput,
   DagWorkflowDefinition,
   HardwareStatus,
+  JobInfo,
+  JobRunInfo,
   MemoryGraphData,
   MemoryItem,
   MemoryStatus,
@@ -36,6 +39,7 @@ import type {
   TelemetryAlert,
   TelemetryData,
   TelemetryHistory,
+  UpdateJobPatch,
   WorkflowExecutionResponse,
   WorkflowInfo,
 } from './types';
@@ -179,6 +183,72 @@ interface WireAlertsHistory {
   alerts: WireAlert[];
   count?: number;
   ok?: boolean;
+}
+
+interface WireJob {
+  id: string;
+  name: string;
+  schedule: string | null;
+  timezone: string | null;
+  workflow: Record<string, unknown>;
+  enabled: boolean;
+  last_run: string | null;
+  next_run: string | null;
+  attempt_count: number;
+  created_at: string;
+  last_run_status?: string | null;
+  last_run_error?: string | null;
+}
+
+interface WireJobListResponse {
+  jobs: WireJob[];
+}
+
+interface WireJobRun {
+  id: string;
+  job_id: string;
+  status: string;
+  started_at: string | null;
+  finished_at: string | null;
+  output: string | null;
+  error: string | null;
+}
+
+interface WireJobRunListResponse {
+  runs: WireJobRun[];
+}
+
+interface WireSchedulePreview {
+  next_runs: string[];
+}
+
+function normalizeJob(job: WireJob): JobInfo {
+  return {
+    id: job.id,
+    name: job.name,
+    schedule: job.schedule,
+    timezone: job.timezone,
+    workflow: job.workflow ?? {},
+    enabled: Boolean(job.enabled),
+    lastRun: job.last_run,
+    nextRun: job.next_run,
+    attemptCount: job.attempt_count ?? 0,
+    createdAt: job.created_at,
+    lastRunStatus: job.last_run_status ?? null,
+    lastRunError: job.last_run_error ?? null,
+  };
+}
+
+function normalizeJobRun(run: WireJobRun): JobRunInfo {
+  return {
+    id: run.id,
+    jobId: run.job_id,
+    status: run.status,
+    startedAt: run.started_at,
+    finishedAt: run.finished_at,
+    output: run.output,
+    error: run.error,
+  };
 }
 
 function normalizeMemory(m: WireMemoryItem): MemoryItem {
@@ -496,6 +566,62 @@ export class CoreClient {
     return this.requestJson<MonitorStatus>('/v1/monitor/status');
   }
 
+  /** List every scheduled cron job. */
+  async listJobs(): Promise<JobInfo[]> {
+    const wire = await this.requestJson<WireJobListResponse>('/v1/jobs');
+    return wire.jobs.map(normalizeJob);
+  }
+
+  /** Create a cron job; the server validates the schedule, timezone, and steps. */
+  async createJob(input: CreateJobInput): Promise<JobInfo> {
+    const wire = await this.requestJson<WireJob>('/v1/jobs', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+    return normalizeJob(wire);
+  }
+
+  /** Edit a cron job; enabling or rescheduling recomputes the next run. */
+  async updateJob(id: string, patch: UpdateJobPatch): Promise<JobInfo> {
+    const wire = await this.requestJson<WireJob>(`/v1/jobs/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    });
+    return normalizeJob(wire);
+  }
+
+  /** Delete a job and its run history. */
+  async deleteJob(id: string): Promise<void> {
+    await this.requestVoid(`/v1/jobs/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  /** Run a job immediately; respects a live lease so a due run is not duplicated. */
+  async runJob(id: string): Promise<JobInfo> {
+    const wire = await this.requestJson<WireJob>(
+      `/v1/jobs/${encodeURIComponent(id)}/run`,
+      { method: 'POST' },
+    );
+    return normalizeJob(wire);
+  }
+
+  /** Fetch a job's run history, newest first. */
+  async getJobRuns(id: string, limit = 50, offset = 0): Promise<JobRunInfo[]> {
+    const query = `?limit=${encodeURIComponent(String(limit))}&offset=${encodeURIComponent(String(offset))}`;
+    const wire = await this.requestJson<WireJobRunListResponse>(
+      `/v1/jobs/${encodeURIComponent(id)}/runs${query}`,
+    );
+    return wire.runs.map(normalizeJobRun);
+  }
+
+  /** Preview the next three runs of a schedule; a bad value throws a 422 CoreError. */
+  async previewSchedule(schedule: string, timezone: string): Promise<string[]> {
+    const wire = await this.requestJson<WireSchedulePreview>('/v1/jobs/preview', {
+      method: 'POST',
+      body: JSON.stringify({ schedule, timezone }),
+    });
+    return wire.next_runs;
+  }
+
   /** List available one-tap workflows. */
   async listWorkflows(): Promise<WorkflowInfo[]> {
     return this.requestJson<WorkflowInfo[]>('/v1/workflows');
@@ -703,7 +829,7 @@ export class CoreClient {
     }
   }
 
-  private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  private async request(path: string, init?: RequestInit): Promise<Response> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       ...((init?.headers as Record<string, string>) ?? {}),
@@ -714,16 +840,56 @@ export class CoreClient {
         headers['Authorization'] = `Bearer ${token}`;
       }
     }
-    const response = await fetch(`${this.baseUrl}${path}`, {
+    return fetch(`${this.baseUrl}${path}`, {
       ...init,
       credentials: 'include',
       headers,
     });
+  }
+
+  private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+    const response = await this.request(path, init);
     if (!response.ok) {
-      throw new CoreError(`${path} failed (${response.status})`, response.status);
+      throw new CoreError(
+        await serverErrorMessage(response, `${path} failed (${response.status})`),
+        response.status,
+      );
     }
     return (await response.json()) as T;
   }
+
+  private async requestVoid(path: string, init?: RequestInit): Promise<void> {
+    const response = await this.request(path, init);
+    if (!response.ok) {
+      throw new CoreError(
+        await serverErrorMessage(response, `${path} failed (${response.status})`),
+        response.status,
+      );
+    }
+  }
+}
+
+/** Prefer the core's 422/4xx `detail` over a generic status message. */
+async function serverErrorMessage(response: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await response.json()) as { detail?: unknown };
+    if (typeof body.detail === 'string' && body.detail.trim()) {
+      return body.detail;
+    }
+    if (Array.isArray(body.detail)) {
+      const messages = body.detail
+        .map((item) => {
+          if (typeof item === 'string') return item;
+          const msg = (item as { msg?: unknown })?.msg;
+          return typeof msg === 'string' ? msg : null;
+        })
+        .filter((message): message is string => Boolean(message));
+      if (messages.length > 0) return messages.join('; ');
+    }
+  } catch {
+    // Not JSON (or already consumed): keep the status-based fallback.
+  }
+  return fallback;
 }
 
 /** Parse one SSE frame (`event: <name>` + one or more `data:` lines). */
