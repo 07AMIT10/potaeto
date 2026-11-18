@@ -11,6 +11,7 @@ from app.hardware.unified_bridge import (
     set_unified_bridge,
 )
 from app.main import app
+from app.tools.arduino import arduino_led, arduino_pattern, arduino_read
 from app.tools.registry import ToolRegistry
 from app.tools.robot import (
     RobotTools,
@@ -86,6 +87,55 @@ class MockUnifiedBridge:
         if not self._connected:
             return {"ok": False, "error": "Robot hardware not connected"}
         return {"ok": True, "action": "chime", "melody": melody, "transport": "usb"}
+
+    async def set_led(
+        self,
+        r: int,
+        g: int,
+        b: int,
+        pattern: str = "solid",
+        *,
+        timeout: float | None = None,
+    ) -> dict:
+        self.dispatched_actions.append(
+            ("led", {"r": r, "g": g, "b": b, "pattern": pattern})
+        )
+        if not self._connected:
+            return {"ok": False, "error": "Robot hardware not connected"}
+        return {"ok": True, "action": "led", "transport": self.active_transport}
+
+
+@pytest.mark.asyncio
+async def test_arduino_led_uses_unified_bridge():
+    """The agent LED tool dispatches through the unified bridge (BLE-only included)."""
+    mock = MockUnifiedBridge(connected=True)
+    mock.usb_bridge.is_connected = False
+    mock.ble_bridge.is_connected = True
+    mock._connected = True
+    set_unified_bridge(mock)  # type: ignore[arg-type]
+
+    res = await arduino_led(0, 255, 0)
+
+    assert res["ok"] is True
+    assert mock.dispatched_actions[-1] == (
+        "led",
+        {"r": 0, "g": 255, "b": 0, "pattern": "solid"},
+    )
+
+
+@pytest.mark.asyncio
+async def test_arduino_tools_read_from_unified_bridge():
+    """arduino_read and arduino_pattern use the unified bridge by default."""
+    mock = MockUnifiedBridge(connected=True)
+    set_unified_bridge(mock)  # type: ignore[arg-type]
+
+    readings = arduino_read()
+    assert readings["ok"] is True
+
+    pattern = await arduino_pattern("alert")
+    assert pattern["ok"] is True
+    assert pattern["preset"] == "alert"
+    assert mock.dispatched_actions[-1][0] == "led"
 
 
 @pytest.mark.asyncio

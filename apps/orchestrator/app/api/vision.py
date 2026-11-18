@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from PIL import Image
 
-from app.tools.arduino import get_default_bridge
+from app.hardware.unified_bridge import get_unified_bridge
 
 logger = logging.getLogger(__name__)
 
@@ -230,7 +230,7 @@ async def analyze_image(request: Request) -> VisionAnalyzeResponse:
 
     # Fetch hardware telemetry for SAMP
     telemetry_data: dict[str, Any] = {}
-    bridge = get_default_bridge()
+    bridge = get_unified_bridge()
     if not bridge or not bridge.latest_telemetry:
         bridge = getattr(request.app.state, "arduino_bridge", None) or bridge
     if bridge:

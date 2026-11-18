@@ -64,8 +64,8 @@ class ExecutiveService:
         # Telemetry ingestion from hardware bridge if active
         telemetry: dict[str, Any] = {}
         try:
-            from app.tools.arduino import get_default_bridge
-            bridge = get_default_bridge()
+            from app.hardware.unified_bridge import get_unified_bridge
+            bridge = get_unified_bridge()
             if bridge and bridge.is_connected:
                 telemetry = getattr(bridge, "latest_telemetry", {})
         except Exception:

@@ -20,8 +20,7 @@ from pydantic import BaseModel, Field
 from app.auth.dependencies import get_db
 from app.db.repositories.approvals import ApprovalRepo
 from app.db.repositories.jobs import JobRepo
-from app.hardware.arduino import ArduinoBridge
-from app.tools.arduino import get_default_bridge
+from app.hardware.unified_bridge import get_unified_bridge
 from app.tools.lens_mcp import LensResearchTools
 from app.tools.monitor import MonitorTools, _cpu_temp_c, _load_1m, _safely
 
@@ -158,7 +157,7 @@ async def run_morning_briefing(
         logger.warning("Could not query jobs for briefing: %s", exc)
 
     # 5. Hardware status
-    bridge = get_default_bridge()
+    bridge = get_unified_bridge()
     hw_connected = bridge.is_connected
     hw_status = "connected" if hw_connected else "disconnected / mock mode"
 
@@ -325,7 +324,7 @@ async def run_hardware_sweep(
     req: HardwareSweepRequest | None = None,
 ) -> WorkflowResponse:
     """Polls Arduino telemetry, checks sensor boundaries, and returns health status."""
-    bridge = get_default_bridge()
+    bridge = get_unified_bridge()
     connected = bridge.is_connected
     telemetry = bridge.latest_telemetry
 

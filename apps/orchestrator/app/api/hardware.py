@@ -9,8 +9,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from app.hardware.alerts import EnvironmentalAlert, get_alert_manager
-from app.hardware.arduino import ArduinoBridge
-from app.tools.arduino import get_default_bridge
+from app.hardware.unified_bridge import get_unified_bridge
 from app.tools.monitor import _cpu_temp_c
 
 logger = logging.getLogger(__name__)
@@ -66,12 +65,8 @@ class AlertsResponse(BaseModel):
 
 
 def get_bridge() -> Any:
-    """Return the active ArduinoBridge or UnifiedRobotBridge instance."""
-    from app.hardware.unified_bridge import get_unified_bridge
-    unified = get_unified_bridge()
-    if unified.is_connected or unified.usb_bridge.is_connected or unified.ble_bridge.is_connected:
-        return unified
-    return get_default_bridge()
+    """Return the active unified robot bridge (USB preferred, BLE fallback)."""
+    return get_unified_bridge()
 
 
 @router.get("/telemetry", response_model=TelemetryResponse)

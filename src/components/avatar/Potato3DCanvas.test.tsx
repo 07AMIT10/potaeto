@@ -1,6 +1,7 @@
 import React, { createRef } from 'react';
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { render, screen, cleanup, fireEvent } from '@testing-library/react';
+import { render, screen, cleanup, fireEvent, waitFor } from '@testing-library/react';
+import type { CoreClient } from '@/lib/core/client';
 import { Potato3DCanvas, type Potato3DCanvasHandle } from './Potato3DCanvas';
 import { RobotRig } from './RobotRig';
 import { DEFAULT_FACE_RIG } from '@/lib/expressions/rig';
@@ -62,26 +63,20 @@ describe('Potato3DCanvas', () => {
     }).not.toThrow();
   });
 
-  it('triggers haptic poke and dispatches robot_express curious on poke/click', () => {
+  it('triggers haptic poke and dispatches robot_express curious through the core client', async () => {
     const onPokeSpy = vi.fn();
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
-      Promise.resolve(new Response(JSON.stringify({ ok: true })))
-    );
+    const robotExpress = vi.fn().mockResolvedValue({ ok: true });
+    const client = { robotExpress } as unknown as CoreClient;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
-    render(<Potato3DCanvas onPoke={onPokeSpy} />);
+    render(<Potato3DCanvas onPoke={onPokeSpy} client={client} />);
 
     const fallback = screen.getByTestId('potato-2d-fallback');
     fireEvent.click(fallback);
 
     expect(onPokeSpy).toHaveBeenCalledTimes(1);
-    expect(fetchSpy).toHaveBeenCalledWith(
-      '/v1/hardware/express',
-      expect.objectContaining({
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: 'curious' }),
-      })
-    );
+    await waitFor(() => expect(robotExpress).toHaveBeenCalledWith('curious'));
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
 
@@ -102,14 +97,14 @@ describe('RobotRig Digital Twin Mirroring', () => {
     expect(container.querySelector('.animate-bounce')).toBeInTheDocument();
   });
 
-  it('dispatches robot_express on click/poke', () => {
+  it('dispatches robot_express through the core client on click/poke', async () => {
     const onPokeSpy = vi.fn();
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
-      Promise.resolve(new Response(JSON.stringify({ ok: true })))
-    );
+    const robotExpress = vi.fn().mockResolvedValue({ ok: true });
+    const client = { robotExpress } as unknown as CoreClient;
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
 
     const { container } = render(
-      <RobotRig rig={DEFAULT_FACE_RIG} onPoke={onPokeSpy} />
+      <RobotRig rig={DEFAULT_FACE_RIG} onPoke={onPokeSpy} client={client} />
     );
 
     const svg = container.querySelector('svg');
@@ -117,13 +112,7 @@ describe('RobotRig Digital Twin Mirroring', () => {
     fireEvent.click(svg!);
 
     expect(onPokeSpy).toHaveBeenCalledTimes(1);
-    expect(fetchSpy).toHaveBeenCalledWith(
-      '/v1/hardware/express',
-      expect.objectContaining({
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ state: 'curious' }),
-      })
-    );
+    await waitFor(() => expect(robotExpress).toHaveBeenCalledWith('curious'));
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

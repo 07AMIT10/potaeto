@@ -10,6 +10,7 @@ import { RobotRig } from '@/components/avatar/RobotRig';
 import { DEFAULT_FACE_RIG } from '@/lib/expressions/rig';
 import { LocalDb } from '@/lib/core/db';
 import type { MemoryGraphData } from '@/lib/core/types';
+import type { CoreClient } from '@/lib/core/client';
 import type { WorkflowNode, WorkflowEdge } from '@/lib/workflow/types';
 
 // Mock test database
@@ -332,25 +333,17 @@ describe('Release 5 End-to-End Frontend Integration', () => {
       expect(container.querySelector('.animate-bounce')).toBeInTheDocument();
     });
 
-    it('dispatches hardware express on poke interaction', () => {
-      const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
-        Promise.resolve(new Response(JSON.stringify({ ok: true })))
-      );
+    it('dispatches hardware express on poke interaction through the core client', async () => {
+      const robotExpress = vi.fn().mockResolvedValue({ ok: true });
+      const client = { robotExpress } as unknown as CoreClient;
       const onPokeSpy = vi.fn();
 
-      render(<Potato3DCanvas onPoke={onPokeSpy} expression="idle" />);
+      render(<Potato3DCanvas onPoke={onPokeSpy} expression="idle" client={client} />);
       const fallback = screen.getByTestId('potato-2d-fallback');
       fireEvent.click(fallback);
 
       expect(onPokeSpy).toHaveBeenCalledTimes(1);
-      expect(fetchSpy).toHaveBeenCalledWith(
-        '/v1/hardware/express',
-        expect.objectContaining({
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ state: 'curious' }),
-        })
-      );
+      await waitFor(() => expect(robotExpress).toHaveBeenCalledWith('curious'));
     });
 
     it('supports imperative gesture handles on Potato3DCanvas', () => {

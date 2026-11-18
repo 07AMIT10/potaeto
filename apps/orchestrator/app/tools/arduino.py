@@ -9,26 +9,27 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from app.hardware.arduino import ArduinoBridge
-
 logger = logging.getLogger(__name__)
 
 # Global default bridge instance, configured during orchestrator startup
-_default_bridge: ArduinoBridge | None = None
+# Consumers must use the unified bridge so USB and BLE share one control path.
+
+def get_default_bridge() -> Any:
+    """Deprecated: return the unified robot bridge (USB preferred, BLE fallback).
+
+    Kept as a compatibility shim for older call sites and tests; new code should
+    import :func:`app.hardware.unified_bridge.get_unified_bridge` directly.
+    """
+    from app.hardware.unified_bridge import get_unified_bridge
+
+    return get_unified_bridge()
 
 
-def get_default_bridge() -> ArduinoBridge:
-    """Return the global ArduinoBridge instance, creating a fallback if unset."""
-    global _default_bridge
-    if _default_bridge is None:
-        _default_bridge = ArduinoBridge()
-    return _default_bridge
+def set_default_bridge(bridge: Any | None) -> None:
+    """Deprecated: assign the unified robot bridge."""
+    from app.hardware.unified_bridge import set_unified_bridge
 
-
-def set_default_bridge(bridge: ArduinoBridge | None) -> None:
-    """Explicitly assign the active ArduinoBridge instance."""
-    global _default_bridge
-    _default_bridge = bridge
+    set_unified_bridge(bridge)
 
 
 class AwaitableDict(dict[str, Any]):
@@ -55,7 +56,7 @@ async def arduino_led(
     b: int,
     pattern: str = "solid",
     *,
-    bridge: ArduinoBridge | None = None,
+    bridge: Any | None = None,
 ) -> dict[str, Any]:
     """Set Arduino RGB LED color and pattern (solid, blink, breathe).
 
@@ -72,7 +73,7 @@ async def arduino_led(
 
 def arduino_read(
     *,
-    bridge: ArduinoBridge | None = None,
+    bridge: Any | None = None,
 ) -> AwaitableDict:
     """Return the latest sensor telemetry readings.
 
@@ -185,7 +186,7 @@ def arduino_read(
 async def arduino_pattern(
     name: str,
     *,
-    bridge: ArduinoBridge | None = None,
+    bridge: Any | None = None,
 ) -> dict[str, Any]:
     """Trigger a preset behavioral pattern (e.g. alert, thinking, idle, success)."""
     b_inst = bridge or get_default_bridge()
@@ -215,7 +216,7 @@ async def arduino_pattern(
 class ArduinoTools:
     """Tool wrapper exposing Arduino operations to the agent loop."""
 
-    def __init__(self, bridge: ArduinoBridge | None = None) -> None:
+    def __init__(self, bridge: Any | None = None) -> None:
         self.bridge = bridge
 
     async def arduino_led(
