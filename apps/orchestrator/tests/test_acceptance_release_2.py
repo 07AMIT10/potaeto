@@ -284,7 +284,7 @@ def test_acceptance_scenario_3_voice_synthesize_and_caching(tmp_path: Path):
 
     with wave.open(wav_path, "rb") as wf:
         assert wf.getnchannels() == 1
-        assert wf.getframerate() == 16000
+        assert wf.getframerate() == 22050
 
     expected_hash = tts.compute_cache_key(text, voice)
     assert Path(wav_path).name == f"{expected_hash}.wav"

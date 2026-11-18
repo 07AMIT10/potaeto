@@ -92,7 +92,7 @@ def test_tts_synthesize_miss_generates_file(tmp_path: Path) -> None:
     with wave.open(output_path, "rb") as wf:
         assert wf.getnchannels() == 1
         assert wf.getsampwidth() == 2
-        assert wf.getframerate() == 16000
+        assert wf.getframerate() == 22050
 
 
 def test_whisper_stt_transcribe_fallback(tmp_path: Path) -> None:
