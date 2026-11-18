@@ -113,6 +113,33 @@ describe('MemoryGraphView', () => {
     });
   });
 
+  it('keeps the header controls reachable on a 384px phone', async () => {
+    render(<MemoryGraphView />);
+
+    await waitFor(() => {
+      expect(screen.getByText('3D Knowledge Graph')).toBeInTheDocument();
+    });
+
+    // jsdom has no layout engine, so this asserts the structural classes that
+    // make the bar stack on phones rather than measured geometry.
+    const header = screen.getByTestId('graph-header');
+    expect(header).toHaveClass('flex-col', 'flex-wrap', 'sm:flex-row');
+
+    const search = screen.getByPlaceholderText('Search nodes or IDs...');
+    expect(search).toHaveClass('w-full', 'min-w-0', 'sm:w-56');
+
+    const nodeList = screen.getByTestId('toggle-node-list');
+    const reload = screen.getByTestId('graph-reload');
+    expect(nodeList).not.toHaveClass('hidden');
+    expect(reload).not.toHaveClass('hidden');
+    expect(nodeList).toHaveClass('shrink-0');
+    expect(reload).toHaveClass('shrink-0');
+    expect(screen.getByRole('button', { name: '3D WebGL' })).toHaveClass('shrink-0');
+    expect(screen.getByRole('button', { name: '2D Canvas' })).toHaveClass('shrink-0');
+
+    expect(screen.getByRole('button', { name: '☰ Nodes' })).toBeInTheDocument();
+  });
+
   it('switches between 3D WebGL and 2D Canvas views', async () => {
     render(<MemoryGraphView />);
 
@@ -150,7 +177,7 @@ describe('MemoryGraphView', () => {
       expect(screen.getByText('3D Knowledge Graph')).toBeInTheDocument();
     });
 
-    const reloadBtn = screen.getByTitle('Reload graph');
+    const reloadBtn = screen.getByTestId('graph-reload');
     fireEvent.click(reloadBtn);
 
     expect(mocks.getMemoryGraph).toHaveBeenCalledTimes(2);
