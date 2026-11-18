@@ -64,6 +64,86 @@ export function cleanSpeechText(raw: string): string {
 }
 
 /**
+ * Maximum words per synthesis unit. Long clauses are cut at a comma or word
+ * boundary so the first audio arrives sooner instead of after one huge request.
+ */
+export const MAX_SYNTH_WORDS = 18;
+
+/** Fragments shorter than this fold into the previous unit when under the cap. */
+export const MIN_SYNTH_WORDS = 3;
+
+const CLAUSE_END_RE = /[,;:—\-]+$/;
+const SENTENCE_END_RE = /[.?!]["')\]]?$/;
+
+function wordTokens(text: string): RegExpMatchArray[] {
+  return Array.from(text.matchAll(/\S+/g));
+}
+
+/** Split one capped unit off the front of `text`, preferring a clause boundary. */
+function cappedPrefix(
+  text: string,
+  maxWords: number = MAX_SYNTH_WORDS
+): { unit: string; rest: string } {
+  const stripped = text.trim();
+  const tokens = wordTokens(stripped);
+  if (tokens.length <= maxWords) {
+    return { unit: stripped, rest: '' };
+  }
+  const window = tokens.slice(0, maxWords);
+  let cut = window.length;
+  for (let i = window.length - 1; i > 0; i--) {
+    if (CLAUSE_END_RE.test(window[i][0])) {
+      cut = i + 1;
+      break;
+    }
+  }
+  const last = window[cut - 1];
+  const end = (last.index ?? 0) + last[0].length;
+  return { unit: stripped.slice(0, end).trim(), rest: stripped.slice(end).trim() };
+}
+
+/** Split text into units of at most `maxWords`, preserving punctuation. */
+export function splitCappedUnits(text: string, maxWords: number = MAX_SYNTH_WORDS): string[] {
+  const units: string[] = [];
+  let rest = text.trim();
+  while (rest) {
+    const { unit, rest: remainder } = cappedPrefix(rest, maxWords);
+    if (unit) units.push(unit);
+    if (!remainder || remainder === rest) break;
+    rest = remainder;
+  }
+  return units.filter(Boolean);
+}
+
+/** Fold short fragments into the previous unit when the cap allows.
+ *
+ * Complete short sentences (ending in `.?!`) are left alone: merging them
+ * would combine two utterances and distort their prosody.
+ */
+export function mergeShortUnits(
+  units: string[],
+  maxWords: number = MAX_SYNTH_WORDS,
+  minWords: number = MIN_SYNTH_WORDS
+): string[] {
+  const merged: string[] = [];
+  for (const unit of units) {
+    const unitWords = unit.split(/\s+/).filter(Boolean).length;
+    const previous = merged[merged.length - 1];
+    if (
+      previous &&
+      unitWords < minWords &&
+      !SENTENCE_END_RE.test(unit) &&
+      previous.split(/\s+/).filter(Boolean).length + unitWords <= maxWords
+    ) {
+      merged[merged.length - 1] = `${previous} ${unit}`;
+    } else {
+      merged.push(unit);
+    }
+  }
+  return merged;
+}
+
+/**
  * Incremental sentence splitter with Clause 0 First-Sentence Priority.
  * Splits early on clause boundaries for the very first phrase (TTFA < 1s),
  * then switches to full sentence boundaries for natural prosody.
@@ -76,6 +156,23 @@ export class ClientSentenceSplitter {
 
   constructor(clause0MinWords = 5) {
     this.clause0MinWords = clause0MinWords;
+  }
+
+  /**
+   * Emit one capped unit when more than the cap is buffered. Only fires once
+   * the buffer ends on a word or clause boundary so a streaming token is not
+   * cut in half.
+   */
+  private drainCapped(): string[] {
+    if (!this.buffer) return [];
+    const words = this.buffer.split(/\s+/).filter(Boolean);
+    if (words.length <= MAX_SYNTH_WORDS) return [];
+    const tail = this.buffer.slice(-1);
+    if (!(/\s/.test(tail) || '.?!,;:—-'.includes(tail))) return [];
+    const { unit, rest } = cappedPrefix(this.buffer);
+    if (!unit) return [];
+    this.buffer = rest;
+    return [unit];
   }
 
   push(chunk: string): string[] {
@@ -109,7 +206,15 @@ export class ClientSentenceSplitter {
       if (!this.clause0Emitted) {
         const slice = this.buffer.slice(startIdx);
         const match = slice.match(/(?:([.?!]+)(?:\s+|$)|([,;:\-—]+)(?:\s+|$)|([\r\n]+))/);
-        if (!match || match.index === undefined) break;
+        if (!match || match.index === undefined) {
+          const capped = this.drainCapped();
+          if (capped.length) {
+            sentences.push(...capped);
+            this.clause0Emitted = true;
+            continue;
+          }
+          break;
+        }
 
         const term = match[1] || match[2] || match[3];
         const matchStart = startIdx + match.index;
@@ -139,8 +244,9 @@ export class ClientSentenceSplitter {
         }
 
         const cleaned = cleanSpeechText(candidate);
-        if (cleaned) {
-          sentences.push(cleaned);
+        const units = splitCappedUnits(cleaned);
+        if (units.length) {
+          sentences.push(...units);
           this.clause0Emitted = true;
         }
         this.buffer = rest;
@@ -159,13 +265,19 @@ export class ClientSentenceSplitter {
             const words = candidate.split(/\s+/).filter(Boolean);
             if (words.length >= 15) {
               const cleaned = cleanSpeechText(candidate);
-              if (cleaned) {
-                sentences.push(cleaned);
+              const units = splitCappedUnits(cleaned);
+              if (units.length) {
+                sentences.push(...units);
               }
               this.buffer = this.buffer.slice(matchEnd);
               startIdx = 0;
               continue;
             }
+          }
+          const capped = this.drainCapped();
+          if (capped.length) {
+            sentences.push(...capped);
+            continue;
           }
           break;
         }
@@ -188,15 +300,16 @@ export class ClientSentenceSplitter {
         }
 
         const cleaned = cleanSpeechText(candidate);
-        if (cleaned) {
-          sentences.push(cleaned);
+        const units = splitCappedUnits(cleaned);
+        if (units.length) {
+          sentences.push(...units);
         }
         this.buffer = rest;
         startIdx = 0;
       }
     }
 
-    return sentences;
+    return mergeShortUnits(sentences);
   }
 
   flush(): string[] {
@@ -205,7 +318,7 @@ export class ClientSentenceSplitter {
     this.clause0Emitted = false;
     this.insideThinkTag = false;
     if (rem) {
-      return [rem];
+      return mergeShortUnits(splitCappedUnits(rem));
     }
     return [];
   }

@@ -12,6 +12,7 @@ from app.voice.kokoro_tts import KokoroTts
 from app.voice.parallel_tts import (
     ClausePrioritySentenceSplitter,
     ParallelStreamingTtsManager,
+    merge_short_units,
 )
 
 
@@ -74,6 +75,57 @@ def test_clause_splitter_abbreviations_and_decimals() -> None:
     assert len(sentences) >= 1
     assert "Dr. Smith" in sentences[0]
     assert "3.14" in sentences[0]
+
+
+def test_long_sentence_is_capped() -> None:
+    """A single unpunctuated sentence never becomes one huge synthesis unit."""
+    splitter = ClausePrioritySentenceSplitter()
+    text = "This is a deliberately long sentence " * 12 + "."
+    units = splitter.push(text) + splitter.flush()
+    assert units
+    assert max(len(u.split()) for u in units) <= 18
+
+
+def test_cap_emits_incrementally_before_punctuation() -> None:
+    """Long token streams emit capped units without waiting for a period."""
+    splitter = ClausePrioritySentenceSplitter()
+    units = splitter.push("word " * 25)
+    assert units
+    assert max(len(u.split()) for u in units) <= 18
+
+
+def test_cap_prefers_a_comma_boundary() -> None:
+    """The cap cuts at the last comma inside the window, preserving punctuation."""
+    splitter = ClausePrioritySentenceSplitter()
+    text = (
+        "alpha bravo charlie delta echo foxtrot golf hotel india juliet, "
+        "kilo lima mike november oscar papa quebec romeo sierra tango "
+        "uniform victor whiskey xray yankee zulu."
+    )
+    units = splitter.push(text) + splitter.flush()
+    assert max(len(u.split()) for u in units) <= 18
+    # First unit ends at the comma inside the first 18-word window.
+    assert units[0].endswith(",")
+    assert "juliet," in units[0]
+
+
+def test_short_fragment_merges_into_previous_unit() -> None:
+    """A sub-3-word fragment joins the previous unit when the cap allows."""
+    merged = merge_short_units(["one two three four", "ok"])
+    assert merged == ["one two three four ok"]
+
+
+def test_short_fragment_does_not_merge_past_the_cap() -> None:
+    eighteen = " ".join(["word"] * 18)
+    merged = merge_short_units([eighteen, "ok"])
+    assert merged == [eighteen, "ok"]
+
+
+def test_short_complete_sentences_stay_separate() -> None:
+    """Two genuine short sentences keep their own prosody units."""
+    splitter = ClausePrioritySentenceSplitter()
+    units = splitter.push("First sentence. Second sentence.") + splitter.flush()
+    assert units == ["First sentence.", "Second sentence."]
 
 
 @pytest.mark.asyncio

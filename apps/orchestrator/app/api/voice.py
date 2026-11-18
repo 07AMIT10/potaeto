@@ -28,14 +28,12 @@ from app.voice.parallel_tts import (
     ClausePrioritySentenceSplitter,
     ParallelStreamingTtsManager,
     compute_engine_cache_key,
-    synthesize_parallel,
 )
 from app.voice.streaming_stt import StreamingSttManager
 from app.voice.streaming_tts import StreamingTtsManager
 from app.voice.stt import WhisperStt
 from app.voice.supertonic_tts import SuperTonicTts
 from app.voice.tts import PiperTts, sanitize_speech_text
-
 
 logger = logging.getLogger(__name__)
 

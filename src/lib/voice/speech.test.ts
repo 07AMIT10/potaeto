@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { SpeechPlayer, cleanSpeechText, ClientSentenceSplitter } from './speech';
+import { SpeechPlayer, cleanSpeechText, ClientSentenceSplitter, mergeShortUnits } from './speech';
 
 describe('SpeechPlayer & cleanSpeechText', () => {
   let player: SpeechPlayer;
@@ -152,6 +152,34 @@ Enjoy! [model-restriction-2026]
       expect(out.length).toBeGreaterThanOrEqual(1);
       expect(out[0]).toContain('Dr. Adams');
       expect(out[0]).toContain('3.14');
+    });
+
+    it('caps a long sentence at 18 words', () => {
+      const splitter = new ClientSentenceSplitter();
+      const units = splitter.push('word '.repeat(40) + '.');
+      expect(units.length).toBeGreaterThan(0);
+      expect(Math.max(...units.map((u) => u.split(/\s+/).filter(Boolean).length))).toBeLessThanOrEqual(18);
+    });
+
+    it('emits a capped unit before punctuation arrives', () => {
+      const splitter = new ClientSentenceSplitter();
+      const units = splitter.push('word '.repeat(25));
+      expect(units.length).toBeGreaterThan(0);
+      expect(units[0].split(/\s+/).filter(Boolean).length).toBeLessThanOrEqual(18);
+    });
+
+    it('merges a sub-3-word fragment into the previous unit when the cap allows', () => {
+      expect(mergeShortUnits(['one two three four', 'ok'])).toEqual(['one two three four ok']);
+      const eighteen = Array(18).fill('word').join(' ');
+      expect(mergeShortUnits([eighteen, 'ok'])).toEqual([eighteen, 'ok']);
+    });
+
+    it('keeps complete short sentences in separate units', () => {
+      const splitter = new ClientSentenceSplitter();
+      expect(splitter.push('First sentence. Second sentence.')).toEqual([
+        'First sentence.',
+        'Second sentence.',
+      ]);
     });
   });
 

@@ -21,6 +21,84 @@ logger = logging.getLogger(__name__)
 MAX_SYNTH_WORDS = 18
 MIN_SYNTH_WORDS = 3
 
+_CLAUSE_END_RE = re.compile(r"[,;:—\-]+$")
+_SENTENCE_END_RE = re.compile(r"""[.?!]["')\]]?$""")
+_WORD_RE = re.compile(r"\S+")
+
+
+def _word_tokens(text: str) -> list[re.Match[str]]:
+    return list(_WORD_RE.finditer(text))
+
+
+def split_capped_units(text: str, max_words: int = MAX_SYNTH_WORDS) -> list[str]:
+    """Split text into units of at most ``max_words`` words.
+
+    Prefers the last comma/semicolon/dash boundary inside each window and falls
+    back to a plain word boundary, preserving punctuation in the output.
+    """
+    units: list[str] = []
+    rest = text.strip()
+    while rest:
+        tokens = _word_tokens(rest)
+        if not tokens:
+            break
+        if len(tokens) <= max_words:
+            units.append(rest.strip())
+            break
+        window = tokens[:max_words]
+        cut = len(window)
+        for i in range(len(window) - 1, 0, -1):
+            if _CLAUSE_END_RE.search(window[i].group(0)):
+                cut = i + 1
+                break
+        end = window[cut - 1].end()
+        units.append(rest[:end].strip())
+        rest = rest[end:].lstrip()
+    return [unit for unit in units if unit]
+
+
+def take_capped_prefix(
+    text: str, max_words: int = MAX_SYNTH_WORDS
+) -> tuple[str, str]:
+    """Split the first capped unit off ``text`` and return (unit, remainder)."""
+    stripped = text.strip()
+    tokens = _word_tokens(stripped)
+    if len(tokens) <= max_words:
+        return stripped, ""
+    window = tokens[:max_words]
+    cut = len(window)
+    for i in range(len(window) - 1, 0, -1):
+        if _CLAUSE_END_RE.search(window[i].group(0)):
+            cut = i + 1
+            break
+    end = window[cut - 1].end()
+    return stripped[:end].strip(), stripped[end:].lstrip()
+
+
+def merge_short_units(
+    units: list[str],
+    max_words: int = MAX_SYNTH_WORDS,
+    min_words: int = MIN_SYNTH_WORDS,
+) -> list[str]:
+    """Fold short *fragments* into the previous unit when under the cap.
+
+    Complete short sentences (ending in ``.?!``) are intentionally left alone:
+    merging them would combine two utterances and distort their prosody.
+    """
+    merged: list[str] = []
+    for unit in units:
+        unit_words = len(unit.split())
+        if (
+            merged
+            and unit_words < min_words
+            and not _SENTENCE_END_RE.search(unit)
+            and len(merged[-1].split()) + unit_words <= max_words
+        ):
+            merged[-1] = f"{merged[-1]} {unit}"
+        else:
+            merged.append(unit)
+    return merged
+
 
 def compute_engine_cache_key(
     engine: Any,
@@ -72,6 +150,23 @@ class ClausePrioritySentenceSplitter:
         self.clause_0_max_words = clause_0_max_words
         self.sentence_count = 0
 
+    def _drain_capped(self) -> list[str]:
+        """Emit one capped unit from the buffer when more than the cap is pending.
+
+        Only fires once the buffer ends on a word or clause boundary so an
+        in-flight token is never cut in half.
+        """
+        if not self.buffer or len(self.buffer.split()) <= MAX_SYNTH_WORDS:
+            return []
+        tail = self.buffer[-1]
+        if not (tail.isspace() or tail in ".?!,;:—-"):
+            return []
+        unit, rest = take_capped_prefix(self.buffer)
+        if not unit:
+            return []
+        self.buffer = rest
+        return [unit]
+
     def push(self, chunk: str) -> list[str]:
         """Push an incoming text chunk and return any completed sentences/clauses."""
         if not chunk:
@@ -89,6 +184,12 @@ class ClausePrioritySentenceSplitter:
                     self.buffer[start_idx:],
                 )
                 if not match:
+                    capped = self._drain_capped()
+                    if capped:
+                        sentences.extend(capped)
+                        self.clause_0_emitted = True
+                        self.sentence_count += len(capped)
+                        continue
                     break
 
                 term = match.group(1) or match.group(2) or match.group(3)
@@ -116,9 +217,10 @@ class ClausePrioritySentenceSplitter:
 
                 # Valid Clause 0 boundary!
                 if cand:
-                    sentences.append(cand)
+                    units = split_capped_units(cand)
+                    sentences.extend(units)
                     self.clause_0_emitted = True
-                    self.sentence_count += 1
+                    self.sentence_count += len(units)
                 self.buffer = rest
                 start_idx = 0
 
@@ -133,11 +235,17 @@ class ClausePrioritySentenceSplitter:
                         match_end = start_idx + comma_match.end()
                         cand = self.buffer[: match_start + len(comma_match.group(1))].strip()
                         if len(cand.split()) >= 15:
-                            sentences.append(cand)
-                            self.sentence_count += 1
+                            units = split_capped_units(cand)
+                            sentences.extend(units)
+                            self.sentence_count += len(units)
                             self.buffer = self.buffer[match_end:]
                             start_idx = 0
                             continue
+                    capped = self._drain_capped()
+                    if capped:
+                        sentences.extend(capped)
+                        self.sentence_count += len(capped)
+                        continue
                     break
 
                 term = match.group(1) or match.group(2)
@@ -155,21 +263,23 @@ class ClausePrioritySentenceSplitter:
                         continue
 
                 if cand:
-                    sentences.append(cand)
-                    self.sentence_count += 1
+                    units = split_capped_units(cand)
+                    sentences.extend(units)
+                    self.sentence_count += len(units)
                 self.buffer = rest
                 start_idx = 0
 
-        return sentences
+        return merge_short_units(sentences)
 
     def flush(self) -> list[str]:
-        """Flush and return any remaining text in the buffer as the final sentence."""
+        """Flush and return any remaining text in the buffer as final units."""
         rem = self.buffer.strip()
         self.buffer = ""
         if rem:
             self.clause_0_emitted = True
-            self.sentence_count += 1
-            return [rem]
+            units = merge_short_units(split_capped_units(rem))
+            self.sentence_count += len(units)
+            return units
         return []
 
     def reset(self) -> None:
