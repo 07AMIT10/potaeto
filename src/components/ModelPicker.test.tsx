@@ -94,7 +94,62 @@ describe('ModelPicker component', () => {
 
     const trigger = await screen.findByTestId('model-picker-trigger');
     expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
-    expect(trigger).toHaveTextContent('provider_1 · Model A');
+    expect(within(trigger).getByTestId('model-picker-trigger-name')).toHaveTextContent(
+      'Model A'
+    );
+    expect(within(trigger).getByTestId('model-picker-trigger-provider')).toHaveTextContent(
+      'provider_1'
+    );
+    expect(trigger).toHaveAttribute('title', 'provider_1 · Model A');
+  });
+
+  it('keeps the model name readable at phone width instead of clipping it to the provider', async () => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 360 });
+
+    try {
+      const longCatalog = catalog({
+        models: [
+          {
+            provider: 'opencode_go',
+            id: 'deepseek-v4.1-flash',
+            name: 'DeepSeek V4.1 Flash 1017',
+            contextLength: 200000,
+            maxOutputTokens: 8192,
+            supportsTools: true,
+            protocol: 'openai',
+            pricing: null,
+            retention: null,
+          },
+        ],
+        activeModel: 'deepseek-v4.1-flash',
+        activeProvider: 'opencode_go',
+      });
+
+      renderPicker(mockClient(longCatalog));
+
+      const trigger = await screen.findByTestId('model-picker-trigger');
+      const name = within(trigger).getByTestId('model-picker-trigger-name');
+      const provider = within(trigger).getByTestId('model-picker-trigger-provider');
+
+      // The complete name is in the DOM (CSS truncates, never pre-truncates
+      // the provider into an unreadable `opencode_go …` label).
+      expect(name).toHaveTextContent('DeepSeek V4.1 Flash 1017');
+      expect(name).toHaveClass('truncate');
+      expect(provider).toHaveTextContent('opencode_go');
+      expect(provider).toHaveClass('truncate');
+      expect(trigger).toHaveAttribute('title', 'opencode_go · DeepSeek V4.1 Flash 1017');
+
+      // Two-line mobile trigger stays bounded and cannot push the other
+      // header controls around.
+      expect(trigger).toHaveClass('max-w-[10.5rem]');
+      expect(trigger).toHaveClass('min-w-0');
+    } finally {
+      Object.defineProperty(window, 'innerWidth', {
+        configurable: true,
+        value: originalWidth,
+      });
+    }
   });
 
   it('shows an empty catalog as a panel state instead of hiding the control', async () => {
@@ -152,7 +207,8 @@ describe('ModelPicker component', () => {
     expect(screen.getAllByText('New Model')[0]).toBeInTheDocument();
 
     fireEvent.change(screen.getByTestId('model-search'), { target: { value: 'old' } });
-    expect(screen.queryByText('New Model')).not.toBeInTheDocument();
+    const dialog = screen.getByRole('dialog', { name: 'Choose a model' });
+    expect(within(dialog).queryByText('New Model')).not.toBeInTheDocument();
     expect(screen.getAllByText('Old Model')[0]).toBeInTheDocument();
   });
 
@@ -191,7 +247,13 @@ describe('ModelPicker component', () => {
     fireEvent.click(screen.getAllByTestId('model-row')[0]);
 
     expect(await screen.findByTestId('model-save-error')).toBeInTheDocument();
-    expect(screen.getByTestId('model-picker-trigger')).toHaveTextContent('provider_1 · Model A');
+    const trigger = screen.getByTestId('model-picker-trigger');
+    expect(within(trigger).getByTestId('model-picker-trigger-name')).toHaveTextContent(
+      'Model A'
+    );
+    expect(within(trigger).getByTestId('model-picker-trigger-provider')).toHaveTextContent(
+      'provider_1'
+    );
   });
 
   it('shows a refresh error without clearing the list', async () => {

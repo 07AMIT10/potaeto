@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CronsTab } from './tabs/CronsTab';
 import type { JobInfo, JobRunInfo } from '@/lib/core/types';
@@ -109,6 +109,46 @@ describe('CronsTab', () => {
         enabled: true,
       });
     });
+  });
+
+  it('does not submit when Enter is pressed in the name field', async () => {
+    const props = renderTab();
+    fireEvent.click(screen.getByRole('button', { name: /new job/i }));
+
+    const nameInput = screen.getByLabelText(/^name$/i);
+    fireEvent.change(nameInput, { target: { value: 'Morning digest' } });
+
+    // Enter in a text field must not implicitly submit the form with the
+    // default schedule; only the explicit Save/Create control does that.
+    const enter = createEvent.keyDown(nameInput, {
+      key: 'Enter',
+      code: 'Enter',
+      charCode: 13,
+    });
+    fireEvent(nameInput, enter);
+
+    expect(enter.defaultPrevented).toBe(true);
+    expect(props.onCreate).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: /new cron job/i })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^create job$/i }));
+    await waitFor(() => {
+      expect(props.onCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'Morning digest', schedule: '0 8 * * *' })
+      );
+    });
+  });
+
+  it('turns off autocorrect and autocapitalization for cron and timezone fields', () => {
+    renderTab();
+    fireEvent.click(screen.getByRole('button', { name: /new job/i }));
+
+    for (const label of [/cron schedule/i, /timezone/i]) {
+      const input = screen.getByLabelText(label);
+      expect(input).toHaveAttribute('autocapitalize', 'none');
+      expect(input).toHaveAttribute('autocorrect', 'off');
+      expect(input).toHaveAttribute('spellcheck', 'false');
+    }
   });
 
   it('surfaces the server validation message in the dialog', async () => {
