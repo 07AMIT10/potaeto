@@ -1,8 +1,11 @@
 """Durable cron scheduler backed by SQLite leases.
 
 A worker claims a due job with one conditional ``UPDATE``; while the lease is
-live any competing claim changes no rows. :class:`JobRunner` executes a leased
-job's workflow steps and then completes it, recording a ``job_runs`` row and
+live any competing claim changes no rows. The worker heartbeats the lease while
+the workflow runs, so a job longer than :data:`LEASE_SECONDS` is not reclaimed,
+and completion is fenced on lease ownership so a stale worker cannot record a
+run or advance the schedule. :class:`JobRunner` executes a leased job's
+workflow steps and then completes it, recording a ``job_runs`` row and
 advancing ``next_run`` from the completion time, so missed windows collapse
 into a single run instead of a catch-up storm.
 
@@ -13,6 +16,7 @@ schedule's timezone; both are evaluated against the stored UTC ``next_run``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import socket
@@ -39,6 +43,20 @@ Notify = Callable[[str], Awaitable[None]]
 #: How long a claimed job stays invisible to other workers before it can be
 #: reclaimed (a crashed worker must not hold a job forever).
 LEASE_SECONDS = 300
+
+
+class LeaseLostError(RuntimeError):
+    """A run tried to complete a job whose lease it no longer owns."""
+
+
+def _heartbeat_interval(lease_seconds: float) -> float:
+    """Renew a third of the way through the lease.
+
+    Two missed heartbeats still fit before another worker may reclaim the job,
+    so a briefly busy event loop does not hand a running job to a peer.
+    """
+    return max(0.05, lease_seconds / 3)
+
 
 #: Timestamps are stored in SQLite's canonical UTC text form, which also sorts
 #: lexicographically for the `next_run <= now` predicates.
@@ -123,7 +141,7 @@ class Scheduler:
         db: sqlite3.Connection,
         *,
         owner: str | None = None,
-        lease_seconds: int = LEASE_SECONDS,
+        lease_seconds: float = LEASE_SECONDS,
     ) -> None:
         self.db = db
         self.jobs = JobRepo(db)
@@ -165,14 +183,18 @@ class Scheduler:
         workflow_json: dict[str, Any] | None = None,
         enabled: bool | None = None,
     ) -> Job:
-        """Edit a job, revalidating its schedule and resetting the lease.
+        """Edit a job, revalidating its schedule and managing its lease.
 
         A disabled job keeps `next_run` empty, and re-enabling recomputes it from
         the current time rather than the last stored occurrence, so an old window
         never fires on enable. A schedule or timezone change also recomputes.
+
+        Only a reschedule or an enable/disable toggle invalidates a live lease:
+        renaming a job or editing its workflow must not make a running job
+        claimable again while its worker is still executing it.
         """
         job = self.jobs.require(self.jobs.get(job_id), "job", job_id)
-        fields: dict[str, Any] = {"lease_owner": None, "lease_until": None}
+        fields: dict[str, Any] = {}
         if name is not None:
             fields["name"] = name
         if workflow_json is not None:
@@ -202,6 +224,11 @@ class Scheduler:
         reschedule = (
             schedule is not None or timezone is not None or was_enabled != will_be_enabled
         )
+        if reschedule:
+            # The schedule moved or the job was switched off: any in-flight run
+            # no longer owns the occurrence being rescheduled.
+            fields["lease_owner"] = None
+            fields["lease_until"] = None
         if not will_be_enabled:
             fields["next_run"] = None
         elif reschedule:
@@ -300,6 +327,28 @@ class Scheduler:
                 return None
             return self.jobs.get(job_id)
 
+    def renew_lease(self, job_id: str, now: datetime | str | None = None) -> bool:
+        """Extend the lease this owner holds; `False` means it is no longer ours.
+
+        Only the current owner can renew, so an expired lease that another
+        worker already reclaimed cannot be stolen back. A run whose lease is
+        still ours but technically past `lease_until` (nobody reclaimed it) may
+        safely extend, which keeps a slow but healthy workflow alive.
+        """
+        now_text = _normalize_now(now)
+        lease_until = _to_db(
+            _parse_db(now_text) + timedelta(seconds=self.lease_seconds)
+        )
+        with self.jobs.write_transaction():
+            renewed = self.db.execute(
+                """
+                UPDATE jobs SET lease_until = ?
+                WHERE id = ? AND lease_owner = ?
+                """,
+                (lease_until, job_id, self.owner),
+            )
+            return renewed.rowcount == 1
+
     def complete(
         self,
         job_id: str,
@@ -313,9 +362,19 @@ class Scheduler:
         A manual run of a job that is not yet due passes
         ``advance_next_run=False``: the run is recorded, but the pending scheduled
         occurrence is preserved instead of being consumed by the manual trigger.
+
+        Completion is fenced by the lease: only the worker that owns the job may
+        record the run or advance `next_run`. A stale worker (its lease expired
+        and was reclaimed, or an edit invalidated it) raises
+        :class:`LeaseLostError` without touching `job_runs` or the schedule.
         """
         with self.jobs.write_transaction():
             job = self.jobs.require(self.jobs.get(job_id), "job", job_id)
+            if job.lease_owner != self.owner:
+                raise LeaseLostError(
+                    f"job {job_id!r} is leased by {job.lease_owner!r}, "
+                    f"not {self.owner!r}"
+                )
             finished_at = datetime.now(UTC)
             next_run: str | None = job.next_run if not advance_next_run else None
             # Surface the failure reason in its own column so the history view
@@ -378,6 +437,7 @@ class JobRunner:
         registry: Any = None,
         provider: Any = None,
         telegram_bot: Any = None,
+        heartbeat_seconds: float | None = None,
     ) -> None:
         self.scheduler = scheduler
         self.notify = notify
@@ -385,6 +445,7 @@ class JobRunner:
         self.registry = registry
         self.provider = provider
         self.telegram_bot = telegram_bot or notify
+        self.heartbeat_seconds = heartbeat_seconds
 
     async def run_once(self, now: datetime | str | None = None) -> list[Job]:
         """Lease and execute every job due at `now`; return the completed jobs."""
@@ -400,7 +461,14 @@ class JobRunner:
                         "steps": [],
                     },
                 )
-            completed.append(self.scheduler.complete(job.id, status, output))
+            try:
+                completed.append(self.scheduler.complete(job.id, status, output))
+            except LeaseLostError:
+                # Another worker owns the job now (lease expired or an edit
+                # invalidated it): never record or advance on its behalf.
+                logger.warning(
+                    "scheduler: lost the lease for job %s before completion", job.id
+                )
         return completed
 
     async def run_forever(self, interval_sec: float = 30) -> None:
@@ -446,11 +514,50 @@ class JobRunner:
                 {"error": f"{type(exc).__name__}: {exc}", "steps": []},
             )
         advance = claimed.next_run is not None and claimed.next_run <= now_text
-        return self.scheduler.complete(
-            job_id, status, output, advance_next_run=advance
+        try:
+            return self.scheduler.complete(
+                job_id, status, output, advance_next_run=advance
+            )
+        except LeaseLostError:
+            # The lease expired and moved on (or an edit invalidated it) while
+            # this manual run executed: report the job untouched instead of
+            # double-recording another worker's occurrence.
+            logger.warning(
+                "scheduler: lost the lease for job %s during run-now", job_id
+            )
+            return self.scheduler.jobs.require(
+                self.scheduler.jobs.get(job_id), "job", job_id
+            )
+
+    async def _heartbeat(self, job_id: str) -> None:
+        """Renew `lease_until` for as long as this worker executes the job."""
+        interval = (
+            self.heartbeat_seconds
+            if self.heartbeat_seconds is not None
+            else _heartbeat_interval(self.scheduler.lease_seconds)
         )
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                renewed = self.scheduler.renew_lease(job_id)
+            except Exception:  # a transient DB error must not kill the workflow
+                logger.exception("scheduler: heartbeat failed for job %s", job_id)
+                return
+            if not renewed:
+                # The lease is gone; let the run finish and completion fence it.
+                logger.warning("scheduler: heartbeat lost the lease for job %s", job_id)
+                return
 
     async def _execute(self, job: Job) -> tuple[str, dict[str, Any]]:
+        heartbeat = asyncio.create_task(self._heartbeat(job.id))
+        try:
+            return await self._run_workflow(job)
+        finally:
+            heartbeat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await heartbeat
+
+    async def _run_workflow(self, job: Job) -> tuple[str, dict[str, Any]]:
         workflow = job.workflow_json
         if not isinstance(workflow, dict):
             return "error", {"error": "workflow_json must be an object", "steps": []}

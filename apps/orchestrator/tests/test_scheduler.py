@@ -8,6 +8,7 @@ several windows fires once and jumps to the next future occurrence.
 
 from __future__ import annotations
 
+import asyncio
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -19,7 +20,7 @@ from app.config import Settings
 from app.db.repositories.job_runs import JobRunRepo
 from app.db.repositories.jobs import JobRepo
 from app.main import create_app
-from app.scheduler.runner import JobRunner, Scheduler
+from app.scheduler.runner import JobRunner, LeaseLostError, Scheduler
 
 
 def _utc_now_string(offset: timedelta = timedelta()) -> str:
@@ -197,12 +198,49 @@ def test_delete_missing_job_raises_lookup_error(db):
         Scheduler(db).delete_job("missing")
 
 
-def test_update_clears_a_live_lease(db):
+def test_rename_preserves_a_live_lease_and_keeps_the_job_unclaimable(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    # Make it due, then let this worker win the lease.
+    JobRepo(db).update(job.id, next_run="2000-01-01 00:00:00")
+    [leased] = s.lease_due()
+    assert leased.lease_owner is not None
+    lease_owner, lease_until = leased.lease_owner, leased.lease_until
+
+    renamed = s.update_job(
+        job.id, name="renamed", workflow_json={"steps": [{"type": "noop"}]}
+    )
+    assert renamed.name == "renamed"
+    # A presentation/workflow edit must not hand a running job to another worker.
+    assert renamed.lease_owner == lease_owner
+    assert renamed.lease_until == lease_until
+    assert renamed.next_run == leased.next_run
+
+    assert s.lease_due() == []
+    other = Scheduler(db, owner="other-worker")
+    assert other.lease_due() == []
+    assert other.lease_job(job.id) is None
+    assert other.claim_job(job.id) is None
+
+
+def test_schedule_change_invalidates_a_live_lease(db):
     s = Scheduler(db)
     job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
     [leased] = s.lease_due(now=job.next_run)
     assert leased.lease_owner is not None
-    updated = s.update_job(job.id, name="renamed")
+
+    updated = s.update_job(job.id, schedule="*/5 * * * *")
+    assert updated.lease_owner is None
+    assert updated.lease_until is None
+
+
+def test_disable_invalidates_a_live_lease(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    [leased] = s.lease_due(now=job.next_run)
+    assert leased.lease_owner is not None
+
+    updated = s.update_job(job.id, enabled=False)
     assert updated.lease_owner is None
     assert updated.lease_until is None
 
@@ -244,6 +282,46 @@ def test_claim_job_ignores_due_time_but_respects_the_lease(db):
     # Even once it falls due, the live lease still blocks the worker.
     JobRepo(db).update(job.id, next_run=now)
     assert s.lease_job(job.id, now=now) is None
+
+
+def test_stale_owner_completion_is_rejected(db):
+    holder = Scheduler(db, owner="worker-a")
+    job = holder.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    [leased] = holder.lease_due(now=job.next_run)
+
+    with pytest.raises(LeaseLostError):
+        Scheduler(db, owner="worker-b").complete(job.id, "success", {"text": "late"})
+
+    stored = JobRepo(db).get(job.id)
+    assert stored.lease_owner == leased.lease_owner == "worker-a"
+    assert stored.next_run == job.next_run
+    assert stored.attempt_count == 0
+    assert JobRunRepo(db).list_for_job(job.id) == []
+
+    # The owner still completes exactly once; no duplicate row and one advance.
+    holder.complete(job.id, "success", {})
+    runs = JobRunRepo(db).list_for_job(job.id)
+    assert len(runs) == 1
+    assert JobRepo(db).get(job.id).next_run > job.next_run
+
+
+def test_expired_lease_owner_cannot_complete_after_reclaim(db):
+    holder = Scheduler(db, owner="worker-a", lease_seconds=1)
+    job = holder.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    [leased] = holder.lease_due(now=job.next_run)
+    lease_until = datetime.fromisoformat(leased.lease_until).replace(tzinfo=UTC)
+
+    reclaimer = Scheduler(db, owner="worker-b")
+    [reclaimed] = reclaimer.lease_due(now=lease_until + timedelta(seconds=1))
+    assert reclaimed.id == job.id
+
+    with pytest.raises(LeaseLostError):
+        holder.complete(job.id, "success", {})
+    assert JobRunRepo(db).list_for_job(job.id) == []
+    assert JobRepo(db).get(job.id).next_run == job.next_run
+
+    reclaimer.complete(job.id, "success", {})
+    assert len(JobRunRepo(db).list_for_job(job.id)) == 1
 
 
 # -- JobRunner ------------------------------------------------------------
@@ -296,6 +374,55 @@ async def test_leased_job_is_not_run_twice(db):
     runner = JobRunner(s, notify)
     assert await runner.run_once(now=job.next_run) == []
     assert texts == []
+
+
+async def test_long_run_heartbeats_its_lease(db):
+    lease_seconds = 1.0
+    observed: dict[str, object] = {}
+    s = Scheduler(db, owner="worker-a", lease_seconds=lease_seconds)
+    job = s.create_job(
+        "j", "0 8 * * *", "UTC", {"steps": [{"type": "notify", "text": "slow"}]}
+    )
+    JobRepo(db).update(job.id, next_run="2000-01-01 00:00:00")
+
+    async def notify(text: str) -> None:
+        # Run for longer than one lease period, then check the lease is still live.
+        claimed_until = JobRepo(db).get(job.id).lease_until
+        await asyncio.sleep(lease_seconds * 1.5)
+        during = JobRepo(db).get(job.id)
+        observed["claimed_until"] = claimed_until
+        observed["lease_until"] = during.lease_until
+        observed["leased_by_other"] = Scheduler(db, owner="worker-b").lease_due()
+
+    [completed] = await JobRunner(s, notify).run_once()
+
+    assert observed["leased_by_other"] == []
+    assert observed["lease_until"] is not None
+    # The heartbeat moved the expiry past the lease handed out at claim time.
+    assert observed["lease_until"] > observed["claimed_until"]
+    assert completed.lease_owner is None
+    assert len(JobRunRepo(db).list_for_job(job.id)) == 1
+
+
+async def test_rename_during_a_run_does_not_allow_a_second_run(db):
+    observed: dict[str, object] = {}
+    s = Scheduler(db, owner="worker-a")
+    job = s.create_job(
+        "j", "0 8 * * *", "UTC", {"steps": [{"type": "notify", "text": "slow"}]}
+    )
+    JobRepo(db).update(job.id, next_run="2000-01-01 00:00:00")
+
+    async def notify(text: str) -> None:
+        # An operator renames the job while its run holds the lease.
+        s.update_job(job.id, name="renamed", workflow_json={"steps": []})
+        other = JobRunner(Scheduler(db, owner="worker-b"))
+        observed["other_completed"] = await other.run_once()
+
+    [completed] = await JobRunner(s, notify).run_once()
+
+    assert observed["other_completed"] == []
+    assert completed.name == "renamed"
+    assert len(JobRunRepo(db).list_for_job(job.id)) == 1
 
 
 async def test_runner_advances_next_run(db):
