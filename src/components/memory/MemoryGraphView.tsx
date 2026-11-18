@@ -29,6 +29,15 @@ interface SimulationNode extends GraphNode {
   radius: number;
 }
 
+export interface MemoryGraphViewProps {
+  /** Optional pre-loaded graph; when omitted the view fetches it. */
+  data?: MemoryGraphData;
+}
+
+function isRetracted(node: GraphNode): boolean {
+  return node.status === 'retracted';
+}
+
 function checkWebGLSupport(): boolean {
   try {
     if (typeof window === 'undefined') return false;
@@ -40,10 +49,13 @@ function checkWebGLSupport(): boolean {
   }
 }
 
-export function MemoryGraphView() {
+export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {}) {
   const { client, online } = useCore();
-  const [data, setData] = useState<MemoryGraphData>({ nodes: [], links: [] });
-  const [loading, setLoading] = useState(true);
+  const providedDataRef = useRef(providedData);
+  const [data, setData] = useState<MemoryGraphData>(
+    providedData ?? { nodes: [], links: [] }
+  );
+  const [loading, setLoading] = useState(!providedData);
   const [error, setError] = useState<string | null>(null);
 
   // Visualization state
@@ -52,6 +64,8 @@ export function MemoryGraphView() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('all');
   const [retractingId, setRetractingId] = useState<string | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   // Refs for 3D Three.js
   const container3dRef = useRef<HTMLDivElement>(null);
@@ -80,26 +94,28 @@ export function MemoryGraphView() {
     }
   }, []);
 
+  const fetchGraph = useCallback(async (): Promise<MemoryGraphData> => {
+    if (providedDataRef.current) return providedDataRef.current;
+    if (client?.getMemoryGraph) {
+      return client.getMemoryGraph();
+    }
+    // Fallback fetch
+    const res = await fetch('/v1/memory/graph');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }, [client]);
+
   const loadGraph = useCallback(async () => {
-    setLoading(true);
+    if (!providedDataRef.current) setLoading(true);
     setError(null);
     try {
-      if (client?.getMemoryGraph) {
-        const graphData = await client.getMemoryGraph();
-        setData(graphData);
-      } else {
-        // Fallback fetch
-        const res = await fetch('/v1/memory/graph');
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const graphData = await res.json();
-        setData(graphData);
-      }
+      setData(await fetchGraph());
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to fetch memory graph');
     } finally {
       setLoading(false);
     }
-  }, [client]);
+  }, [fetchGraph]);
 
   useEffect(() => {
     loadGraph();
@@ -263,13 +279,18 @@ export function MemoryGraphView() {
 
     simNodes.forEach((node) => {
       const typeCfg = TYPE_CONFIG[node.type] || TYPE_CONFIG.observation;
+      // Retracted memories stay in the graph for context, but render dimmed so
+      // they never look like active knowledge.
+      const dimmed = isRetracted(node);
       const geo = new THREE.SphereGeometry(node.radius, 16, 16);
       const mat = new THREE.MeshStandardMaterial({
-        color: typeCfg.three,
-        emissive: typeCfg.emissive,
-        emissiveIntensity: 0.5,
+        color: dimmed ? 0x334155 : typeCfg.three,
+        emissive: dimmed ? 0x0f172a : typeCfg.emissive,
+        emissiveIntensity: dimmed ? 0.1 : 0.5,
         roughness: 0.3,
         metalness: 0.2,
+        transparent: dimmed,
+        opacity: dimmed ? 0.35 : 1,
       });
 
       const mesh = new THREE.Mesh(geo, mat);
@@ -425,6 +446,7 @@ export function MemoryGraphView() {
     simNodes.forEach((node) => {
       const typeCfg = TYPE_CONFIG[node.type] || TYPE_CONFIG.observation;
       const isSelected = selectedNode?.id === node.id;
+      const dimmed = isRetracted(node);
       const isMatch =
         searchQuery &&
         (node.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -432,8 +454,16 @@ export function MemoryGraphView() {
 
       ctx.beginPath();
       ctx.arc(node.x, node.y, node.radius + (isSelected ? 3 : 0), 0, Math.PI * 2);
-      ctx.fillStyle = isMatch ? '#ec4899' : typeCfg.hex;
+      ctx.fillStyle = isMatch ? '#ec4899' : dimmed ? '#26314a' : typeCfg.hex;
       ctx.fill();
+
+      if (dimmed && !isSelected && !isMatch) {
+        ctx.setLineDash([4, 3]);
+        ctx.lineWidth = 1;
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.6)';
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
 
       if (isSelected || isMatch) {
         ctx.lineWidth = 2.5;
@@ -444,7 +474,7 @@ export function MemoryGraphView() {
       // Title label
       if (isSelected || isMatch || node.degree >= 3 || simNodes.length <= 40) {
         ctx.font = '10px ui-sans-serif, system-ui';
-        ctx.fillStyle = '#e2e8f0';
+        ctx.fillStyle = dimmed ? '#94a3b8' : '#e2e8f0';
         ctx.fillText(node.title.slice(0, 24), node.x + node.radius + 4, node.y + 3);
       }
     });
@@ -508,21 +538,53 @@ export function MemoryGraphView() {
 
   const handleRetractSelected = async () => {
     if (!selectedNode) return;
-    if (!confirm(`Are you sure you want to retract memory '${selectedNode.title}'?`)) return;
+    if (
+      !confirm(
+        'Stop using this memory? It stays saved, and you can put it back later.'
+      )
+    ) {
+      return;
+    }
 
-    setRetractingId(selectedNode.id);
+    const targetId = selectedNode.id;
+    setRetractingId(targetId);
+    setStatusMessage(null);
     try {
       if (client?.retractMemory) {
-        await client.retractMemory(selectedNode.id);
+        await client.retractMemory(targetId);
       } else {
-        await fetch(`/v1/memory/${encodeURIComponent(selectedNode.id)}/retract`, { method: 'POST' });
+        await fetch(`/v1/memory/${encodeURIComponent(targetId)}/retract`, { method: 'POST' });
       }
-      await loadGraph();
-      setSelectedNode(null);
+      const graph = await fetchGraph();
+      setData(graph);
+      setSelectedNode(graph.nodes.find((n) => n.id === targetId) ?? null);
+      setStatusMessage('Memory hidden. Put it back');
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to retract memory');
     } finally {
       setRetractingId(null);
+    }
+  };
+
+  const handleRestoreSelected = async () => {
+    if (!selectedNode) return;
+    const targetId = selectedNode.id;
+    setRestoringId(targetId);
+    setStatusMessage(null);
+    try {
+      if (client?.restoreMemory) {
+        await client.restoreMemory(targetId);
+      } else {
+        await fetch(`/v1/memory/${encodeURIComponent(targetId)}/restore`, { method: 'POST' });
+      }
+      const graph = await fetchGraph();
+      setData(graph);
+      setSelectedNode(graph.nodes.find((n) => n.id === targetId) ?? null);
+      setStatusMessage('Memory is in use again.');
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to restore memory');
+    } finally {
+      setRestoringId(null);
     }
   };
 
@@ -556,6 +618,9 @@ export function MemoryGraphView() {
     return true;
   });
 
+  const retractedCount = data.nodes.filter(isRetracted).length;
+  const selectedIsRetracted = selectedNode ? isRetracted(selectedNode) : false;
+
   return (
     <div className="relative w-full rounded-2xl border border-[var(--card-border)] bg-[#0a0f1d] overflow-hidden text-slate-200">
       {/* Control Bar */}
@@ -566,6 +631,7 @@ export function MemoryGraphView() {
           </span>
           <span className="text-xs px-2 py-0.5 rounded-full bg-slate-800 text-slate-400">
             {data.nodes.length} nodes &middot; {data.links.length} links
+            {retractedCount > 0 ? ` · ${retractedCount} not in use` : ''}
           </span>
         </div>
 
@@ -611,6 +677,23 @@ export function MemoryGraphView() {
 
       {/* Main Canvas / Viewport Area */}
       <div className="relative h-[550px] w-full select-none">
+        {statusMessage && (
+          <div
+            role="status"
+            className="absolute top-3 left-3 right-3 sm:right-auto z-30 flex items-center justify-between gap-3 rounded-xl border border-slate-700/80 bg-slate-900/95 px-3 py-2 text-xs text-slate-200 shadow-lg backdrop-blur-md"
+          >
+            <span>{statusMessage}</span>
+            <button
+              type="button"
+              onClick={() => setStatusMessage(null)}
+              className="p-0.5 rounded text-slate-400 hover:text-slate-100"
+              aria-label="Dismiss status"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {loading && (
           <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-[#0a0f1d]/80 backdrop-blur-sm">
             <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-potato-500" />
@@ -727,6 +810,12 @@ export function MemoryGraphView() {
                 <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-800 border border-slate-700/50 text-slate-300 font-medium">
                   Degree: {selectedNode.degree}
                 </span>
+
+                {selectedIsRetracted && (
+                  <span className="text-[11px] px-2 py-0.5 rounded-full border border-dashed border-rose-400/60 bg-rose-500/10 text-rose-300 font-medium">
+                    Retracted · Not in use
+                  </span>
+                )}
               </div>
 
               {/* Project Scope */}
@@ -779,21 +868,38 @@ export function MemoryGraphView() {
             </div>
 
             {/* Actions Footer */}
-            <div className="pt-4 border-t border-slate-800 flex items-center justify-between gap-2 mt-4">
-              <button
-                onClick={() => flyToNode(selectedNode)}
-                className="btn-secondary text-xs px-3 py-1.5 flex-1"
-              >
-                Fly To Node
-              </button>
+            <div className="pt-4 border-t border-slate-800 mt-4">
+              <p className="text-[11px] text-slate-400 mb-2">
+                {selectedIsRetracted
+                  ? 'This memory is saved but not in use. Put it back to let the agent use it again.'
+                  : 'It stays saved — you can put it back later. The agent just stops using it.'}
+              </p>
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  onClick={() => flyToNode(selectedNode)}
+                  className="btn-secondary text-xs px-3 py-1.5 flex-1"
+                >
+                  Fly To Node
+                </button>
 
-              <button
-                onClick={handleRetractSelected}
-                disabled={retractingId === selectedNode.id}
-                className="px-3 py-1.5 text-xs rounded-lg bg-rose-500/20 text-rose-400 hover:bg-rose-500 hover:text-white border border-rose-500/30 transition-colors disabled:opacity-50"
-              >
-                {retractingId === selectedNode.id ? 'Retracting...' : 'Retract Memory'}
-              </button>
+                {selectedIsRetracted ? (
+                  <button
+                    onClick={handleRestoreSelected}
+                    disabled={restoringId === selectedNode.id}
+                    className="px-3 py-1.5 text-xs rounded-lg bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500 hover:text-white border border-emerald-500/30 transition-colors disabled:opacity-50"
+                  >
+                    {restoringId === selectedNode.id ? 'Putting back...' : 'Put back'}
+                  </button>
+                ) : (
+                  <button
+                    onClick={handleRetractSelected}
+                    disabled={retractingId === selectedNode.id}
+                    className="px-3 py-1.5 text-xs rounded-lg bg-rose-500/20 text-rose-400 hover:bg-rose-500 hover:text-white border border-rose-500/30 transition-colors disabled:opacity-50"
+                  >
+                    {retractingId === selectedNode.id ? 'Hiding...' : 'Stop using this memory'}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         )}

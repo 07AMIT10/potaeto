@@ -172,3 +172,70 @@ def test_memory_api_lifecycle(client, paired_device, api_db):
     active_ids = [item["id"] for item in r_active.json()["memories"]]
     assert m.id not in active_ids
     assert new_id not in active_ids
+
+
+def _memory_auth_headers(paired_device):
+    return {"Authorization": f"Bearer {paired_device.token}"}
+
+
+def _add_memory(api_db, user_id: str, content: str = "Alex likes tea"):
+    from app.memory.service import MemoryService
+
+    return MemoryService(api_db).add(
+        user_id=user_id,
+        entity_id=None,
+        kind="fact",
+        content=content,
+        source="user",
+        source_ref=None,
+        confidence=0.9,
+        scope="global",
+        sensitivity="normal",
+        user_confirmed=True,
+    )
+
+
+def test_restore_endpoint(client, paired_device, api_db):
+    from app.memory.service import MemoryService
+
+    headers = _memory_auth_headers(paired_device)
+    m = _add_memory(api_db, paired_device.user_id)
+    assert client.post(f"/v1/memory/{m.id}/retract", headers=headers).status_code == 200
+
+    res = client.post(f"/v1/memory/{m.id}/restore", headers=headers)
+    assert res.status_code == 200
+    assert res.json() == {"status": "active", "id": m.id}
+    assert MemoryService(api_db).recall(m.id).status == "active"
+
+
+def test_restore_endpoint_preserves_expired_state(client, paired_device, api_db):
+    from app.memory.service import MemoryService
+
+    headers = _memory_auth_headers(paired_device)
+    m = MemoryService(api_db).add(
+        user_id=paired_device.user_id,
+        content="Alex used Provider C",
+        source="user",
+        valid_to="2000-01-01 00:00:00",
+    )
+    client.post(f"/v1/memory/{m.id}/retract", headers=headers)
+
+    res = client.post(f"/v1/memory/{m.id}/restore", headers=headers)
+    assert res.status_code == 200
+    assert res.json()["status"] == "active"
+    restored = MemoryService(api_db).recall(m.id)
+    assert restored.valid_to == "2000-01-01 00:00:00"
+
+
+def test_restore_endpoint_conflicts_when_not_retracted(client, paired_device, api_db):
+    headers = _memory_auth_headers(paired_device)
+    m = _add_memory(api_db, paired_device.user_id)
+
+    res = client.post(f"/v1/memory/{m.id}/restore", headers=headers)
+    assert res.status_code == 409
+
+
+def test_restore_endpoint_missing_memory_is_404(client, paired_device):
+    headers = _memory_auth_headers(paired_device)
+    res = client.post("/v1/memory/mem_missing/restore", headers=headers)
+    assert res.status_code == 404

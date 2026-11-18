@@ -13,6 +13,7 @@ const mockGraphData: MemoryGraphData = {
       confidence: 0.95,
       degree: 2,
       project: 'projects/Anveshak',
+      status: 'active',
     },
     {
       id: 'node_beta',
@@ -22,6 +23,7 @@ const mockGraphData: MemoryGraphData = {
       confidence: 0.9,
       degree: 1,
       project: 'projects/Anveshak',
+      status: 'active',
     },
     {
       id: 'node_gamma',
@@ -31,6 +33,7 @@ const mockGraphData: MemoryGraphData = {
       confidence: 0.8,
       degree: 1,
       project: '_global',
+      status: 'active',
     },
   ],
   links: [
@@ -50,11 +53,13 @@ const mockGraphData: MemoryGraphData = {
 const mocks = vi.hoisted(() => ({
   getMemoryGraph: vi.fn(),
   retractMemory: vi.fn(),
+  restoreMemory: vi.fn(),
 }));
 
 const mockClient = {
   getMemoryGraph: mocks.getMemoryGraph,
   retractMemory: mocks.retractMemory,
+  restoreMemory: mocks.restoreMemory,
 };
 
 vi.mock('@/components/providers/CoreProvider', () => ({
@@ -67,9 +72,11 @@ vi.mock('@/components/providers/CoreProvider', () => ({
 beforeEach(() => {
   mocks.getMemoryGraph.mockReset();
   mocks.retractMemory.mockReset();
+  mocks.restoreMemory.mockReset();
 
   mocks.getMemoryGraph.mockResolvedValue({ ...mockGraphData });
   mocks.retractMemory.mockResolvedValue(undefined);
+  mocks.restoreMemory.mockResolvedValue(undefined);
 
   vi.stubGlobal('confirm', vi.fn().mockReturnValue(true));
 
@@ -87,6 +94,7 @@ beforeEach(() => {
     arc: vi.fn(),
     fill: vi.fn(),
     fillText: vi.fn(),
+    setLineDash: vi.fn(),
   }) as any;
 });
 
@@ -183,9 +191,62 @@ describe('MemoryGraphView', () => {
     const drawer = screen.queryByTestId('node-inspector-drawer');
     if (drawer) {
       expect(screen.getByText('Connected Relationships')).toBeInTheDocument();
-      const retractBtn = screen.getByRole('button', { name: 'Retract Memory' });
-      fireEvent.click(retractBtn);
+      const stopButton = screen.getByRole('button', { name: /stop using this memory/i });
+      fireEvent.click(stopButton);
       expect(mocks.retractMemory).toHaveBeenCalled();
     }
+  });
+
+  it('marks a retracted node as not in use', () => {
+    render(
+      <MemoryGraphView
+        data={{
+          nodes: [{ ...mockGraphData.nodes[0], status: 'retracted' }],
+          links: [],
+        }}
+      />
+    );
+
+    expect(screen.getByText(/not in use/i)).toBeInTheDocument();
+  });
+
+  it('offers to put a retracted memory back from the inspector', async () => {
+    const retractedNode = {
+      ...mockGraphData.nodes[1],
+      id: 'mem_retracted',
+      title: 'Old provider fact',
+      status: 'retracted',
+    };
+
+    render(<MemoryGraphView data={{ nodes: [retractedNode], links: [] }} />);
+
+    fireEvent.click(screen.getByRole('button', { name: '2D Canvas' }));
+    fireEvent.click(screen.getByTestId('canvas-2d'), { clientX: 450, clientY: 275 });
+
+    const drawer = await screen.findByTestId('node-inspector-drawer');
+    expect(drawer).toBeInTheDocument();
+    expect(screen.getByText(/retracted · not in use/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /put back/i }));
+
+    await waitFor(() => {
+      expect(mocks.restoreMemory).toHaveBeenCalledWith('mem_retracted');
+    });
+  });
+
+  it('explains that stopping use keeps the memory saved', async () => {
+    render(
+      <MemoryGraphView
+        data={{ nodes: [{ ...mockGraphData.nodes[1], id: 'mem_active' }], links: [] }}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '2D Canvas' }));
+    fireEvent.click(screen.getByTestId('canvas-2d'), { clientX: 450, clientY: 275 });
+
+    const drawer = await screen.findByTestId('node-inspector-drawer');
+    expect(drawer).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /stop using this memory/i })).toBeInTheDocument();
+    expect(screen.getByText(/stays saved/i)).toBeInTheDocument();
   });
 });

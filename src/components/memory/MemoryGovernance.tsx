@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { useCore } from '@/components/providers/CoreProvider';
+import type { CoreClient } from '@/lib/core/client';
 import type { MemoryItem, MemoryStatus } from '@/lib/core/types';
 
 type FilterTab = 'all' | MemoryStatus;
@@ -13,14 +14,22 @@ interface SupersedeState {
   error: string | null;
 }
 
-export function MemoryGovernance() {
-  const { client, online } = useCore();
+export interface MemoryGovernanceProps {
+  /** Optional client override; defaults to the Core provider's client. */
+  client?: CoreClient;
+}
+
+export function MemoryGovernance({ client: providedClient }: MemoryGovernanceProps = {}) {
+  const core = useCore();
+  const client = providedClient ?? core.client;
+  const { online } = core;
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<FilterTab>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [actionLoadingId, setActionLoadingId] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
   const [supersedeModal, setSupersedeModal] = useState<SupersedeState>({
     memory: null,
@@ -48,15 +57,35 @@ export function MemoryGovernance() {
   }, [loadMemories]);
 
   const handleRetract = async (id: string) => {
-    if (!confirm('Are you sure you want to retract this memory? It will no longer influence agent turns.')) {
+    if (
+      !confirm(
+        'Stop using this memory? It stays saved, and you can put it back later.'
+      )
+    ) {
       return;
     }
     setActionLoadingId(id);
+    setStatusMessage(null);
     try {
       await client.retractMemory(id);
       await loadMemories();
+      setStatusMessage('Memory hidden. Put it back');
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to retract memory');
+    } finally {
+      setActionLoadingId(null);
+    }
+  };
+
+  const handleRestore = async (id: string) => {
+    setActionLoadingId(id);
+    setStatusMessage(null);
+    try {
+      await client.restoreMemory(id);
+      await loadMemories();
+      setStatusMessage('Memory is in use again.');
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Failed to restore memory');
     } finally {
       setActionLoadingId(null);
     }
@@ -175,6 +204,24 @@ export function MemoryGovernance() {
       {!online && (
         <div className="rounded-xl bg-amber-50 dark:bg-amber-900/20 border border-amber-200 dark:border-amber-800 p-3 text-xs text-amber-800 dark:text-amber-200">
           Device is currently offline. Showing cached memory state.
+        </div>
+      )}
+
+      {/* Lifecycle feedback */}
+      {statusMessage && (
+        <div
+          role="status"
+          className="flex items-center justify-between gap-3 rounded-xl border border-[var(--card-border)] bg-[var(--card-bg)] px-3 py-2 text-xs text-[var(--foreground)]"
+        >
+          <span>{statusMessage}</span>
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            className="text-[var(--muted)] hover:text-[var(--foreground)]"
+            aria-label="Dismiss status"
+          >
+            ✕
+          </button>
         </div>
       )}
 
@@ -298,6 +345,12 @@ export function MemoryGovernance() {
                     )}
                     <span>{new Date(m.createdAt).toLocaleDateString()}</span>
                   </div>
+
+                  {m.status === 'retracted' && (
+                    <p className="text-xs text-rose-600 dark:text-rose-300">
+                      Not in use — the agent ignores this memory. Put it back any time.
+                    </p>
+                  )}
                 </div>
 
                 {/* Actions */}
@@ -335,6 +388,18 @@ export function MemoryGovernance() {
                       className="text-xs px-3 py-1.5 rounded-xl text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition-all font-medium"
                     >
                       {isActing ? 'Retracting...' : 'Retract'}
+                    </button>
+                  )}
+
+                  {/* Put back button for retracted facts */}
+                  {m.status === 'retracted' && (
+                    <button
+                      type="button"
+                      onClick={() => handleRestore(m.id)}
+                      disabled={isActing}
+                      className="text-xs px-3 py-1.5 rounded-xl text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/30 hover:bg-emerald-100 dark:hover:bg-emerald-900/40 transition-all font-medium"
+                    >
+                      {isActing ? 'Putting back...' : 'Put back'}
                     </button>
                   )}
                 </div>

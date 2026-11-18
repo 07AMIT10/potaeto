@@ -41,6 +41,9 @@ class Memory:
     deleted: int
     content_hash: str | None = None
     rrf_score: float | None = None
+    status_before_retract: str | None = None
+    valid_to_before_retract: str | None = None
+    retracted_at: str | None = None
 
     def __getitem__(self, item: str) -> Any:
         if item == "body":
@@ -72,6 +75,9 @@ class MemoryRepo(BaseRepo):
         "user_confirmed",
         "deleted",
         "content_hash",
+        "status_before_retract",
+        "valid_to_before_retract",
+        "retracted_at",
     )
 
     def _to_model(self, row) -> Memory:
@@ -236,7 +242,7 @@ class MemoryRepo(BaseRepo):
         match = fts_query(query)
         if not match:
             return []
-        clauses = ["memories_fts MATCH ?", "m.deleted = 0"]
+        clauses = ["memories_fts MATCH ?", "m.deleted = 0", "m.status = 'active'"]
         params: list[Any] = [match]
         if user_id is not None:
             clauses.append("m.user_id = ?")

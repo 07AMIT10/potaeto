@@ -194,6 +194,8 @@ export interface GraphNode {
   degree: number;
   project: string;
   content?: string;
+  /** Lifecycle state; `retracted` nodes stay visible but are not in use. */
+  status: string;
 }
 
 export interface GraphLink {

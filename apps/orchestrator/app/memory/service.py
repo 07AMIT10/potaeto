@@ -214,16 +214,73 @@ class MemoryService:
             )
 
     def retract(self, memory_id: str | Memory) -> None:
-        """Revoke a memory; it disappears from retrieval and prompts."""
+        """Revoke a memory; it disappears from retrieval and prompts.
+
+        The prior ``status`` and ``valid_to`` are kept on the row so a later
+        :meth:`restore` can return the memory to exactly the lifecycle state it
+        had before, instead of resurrecting an expired or superseded fact.
+        """
         target_id = getattr(memory_id, "id", str(memory_id))
         memory = self.recall(target_id)
-        self.repo.update(target_id, status=RETRACTED, valid_to=utc_now())
-        self._audit(
-            memory.user_id,
-            "memory_retract",
-            target_id,
-            {"previous_status": memory.status},
-        )
+        if memory.status == RETRACTED:
+            # Retracting twice is a no-op, so the recorded prior state and the
+            # original retraction timestamp survive a repeated tap.
+            return
+        now = utc_now()
+        with self.repo.write_transaction():
+            self.repo.update(
+                target_id,
+                status=RETRACTED,
+                valid_to=now,
+                status_before_retract=memory.status,
+                valid_to_before_retract=memory.valid_to,
+                retracted_at=now,
+            )
+            self._audit(
+                memory.user_id,
+                "memory_retract",
+                target_id,
+                {"previous_status": memory.status},
+            )
+
+    def restore(self, memory_id: str | Memory) -> Memory:
+        """Put a retracted memory back into the state it had before retraction.
+
+        Only a retracted memory can be restored. The prior ``status`` and
+        ``valid_to`` are reinstated verbatim, so an already-expired memory stays
+        expired and a superseded memory stays superseded instead of quietly
+        becoming a current fact again.
+        """
+        target_id = getattr(memory_id, "id", str(memory_id))
+        memory = self.recall(target_id)
+        if memory.status != RETRACTED:
+            raise ValueError("memory is not retracted")
+        if memory.status_before_retract is None:
+            # Rows retracted before the pre-retract state existed cannot be
+            # restored honestly: their prior validity is unknown.
+            raise ValueError("memory has no recorded pre-retract state")
+
+        restored_status = memory.status_before_retract
+        restored_valid_to = memory.valid_to_before_retract
+        with self.repo.write_transaction():
+            updated = self.repo.update(
+                target_id,
+                status=restored_status,
+                valid_to=restored_valid_to,
+                status_before_retract=None,
+                valid_to_before_retract=None,
+                retracted_at=None,
+            )
+            self._audit(
+                memory.user_id,
+                "memory_restore",
+                target_id,
+                {
+                    "restored_status": restored_status,
+                    "restored_valid_to": restored_valid_to,
+                },
+            )
+        return updated
 
     def confirm(self, memory_id: str | Memory) -> Memory:
         """Mark a memory confirmed by the user, promoting it from candidate."""

@@ -47,6 +47,7 @@ const mockMemories: MemoryItem[] = [
 const mocks = vi.hoisted(() => ({
   getMemories: vi.fn(),
   retractMemory: vi.fn(),
+  restoreMemory: vi.fn(),
   supersedeMemory: vi.fn(),
   confirmMemory: vi.fn(),
 }));
@@ -56,6 +57,7 @@ vi.mock('@/components/providers/CoreProvider', () => ({
     client: {
       getMemories: mocks.getMemories,
       retractMemory: mocks.retractMemory,
+      restoreMemory: mocks.restoreMemory,
       supersedeMemory: mocks.supersedeMemory,
       confirmMemory: mocks.confirmMemory,
     },
@@ -66,11 +68,13 @@ vi.mock('@/components/providers/CoreProvider', () => ({
 beforeEach(() => {
   mocks.getMemories.mockReset();
   mocks.retractMemory.mockReset();
+  mocks.restoreMemory.mockReset();
   mocks.supersedeMemory.mockReset();
   mocks.confirmMemory.mockReset();
 
   mocks.getMemories.mockResolvedValue([...mockMemories]);
   mocks.retractMemory.mockResolvedValue(undefined);
+  mocks.restoreMemory.mockResolvedValue(undefined);
   mocks.supersedeMemory.mockResolvedValue(undefined);
   mocks.confirmMemory.mockResolvedValue(undefined);
 
@@ -162,5 +166,48 @@ describe('MemoryGovernance', () => {
     await waitFor(() => {
       expect(mocks.supersedeMemory).toHaveBeenCalledWith('mem_1', 'User prefers Emacs');
     });
+  });
+
+  it('restores a retracted memory', async () => {
+    mocks.getMemories.mockResolvedValue([
+      { ...mockMemories[0], status: 'retracted' as const },
+    ]);
+
+    const client = {
+      getMemories: mocks.getMemories,
+      retractMemory: mocks.retractMemory,
+      restoreMemory: mocks.restoreMemory,
+      supersedeMemory: mocks.supersedeMemory,
+      confirmMemory: mocks.confirmMemory,
+    };
+
+    render(<MemoryGovernance client={client as never} />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /put back/i }));
+
+    await waitFor(() => {
+      expect(client.restoreMemory).toHaveBeenCalledWith('mem_1');
+    });
+    expect(mocks.retractMemory).not.toHaveBeenCalled();
+  });
+
+  it('keeps active actions and explains that a put-back memory is in use again', async () => {
+    mocks.getMemories.mockResolvedValue([
+      { ...mockMemories[0], status: 'retracted' as const },
+    ]);
+
+    render(<MemoryGovernance />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/not in use/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /put back/i }));
+
+    await waitFor(() => {
+      expect(mocks.restoreMemory).toHaveBeenCalledWith('mem_1');
+    });
+    expect(await screen.findByText(/in use again/i)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^retract$/i })).not.toBeInTheDocument();
   });
 });

@@ -73,7 +73,8 @@ function MemoryPageContent() {
             Governed Long-Term Memory
           </h1>
           <p className="text-sm text-[var(--muted)] mt-1">
-            Review facts, inspect 3D relational graphs, confirm candidates, and retract stale memories.
+            Review facts, inspect 3D relational graphs, confirm candidates, and put memories back
+            when you need them again.
           </p>
         </div>
 

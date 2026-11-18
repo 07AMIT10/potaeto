@@ -128,6 +128,7 @@ def build_memory_graph(
                     "confidence": float(n.get("confidence", 0.8)),
                     "degree": 0,
                     "project": str(n.get("project", "_global")),
+                    "status": "active",
                 }
 
             # Edges may be named 'edges' or 'links'
@@ -156,7 +157,7 @@ def build_memory_graph(
         try:
             rows = db.execute(
                 """
-                SELECT id, content, kind, confidence, supersedes, scope, entity_id
+                SELECT id, content, kind, confidence, supersedes, scope, entity_id, status
                 FROM memories
                 WHERE deleted = 0
                 """
@@ -170,6 +171,7 @@ def build_memory_graph(
                 confidence = float(row["confidence"] or 0.8)
                 supersedes = str(row["supersedes"]) if row["supersedes"] else None
                 project = str(row["scope"] or row["entity_id"] or "_global")
+                status = str(row["status"] or "active")
 
                 node_type = normalize_node_type(kind)
 
@@ -182,7 +184,10 @@ def build_memory_graph(
                         "confidence": round(confidence, 2),
                         "degree": 0,
                         "project": project,
+                        "status": status,
                     }
+                else:
+                    nodes_by_id[mid]["status"] = status
 
                 # Link if supersedes an older memory
                 if supersedes:
@@ -209,6 +214,7 @@ def build_memory_graph(
                     "confidence": 0.8,
                     "degree": 0,
                     "project": "projects" if endpoint.startswith("project") else "_global",
+                    "status": "active",
                 }
 
     # 5. Compute degree for all nodes

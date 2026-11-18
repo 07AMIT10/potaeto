@@ -230,6 +230,13 @@ export class CoreClient {
     });
   }
 
+  /** Put a retracted memory back into use. */
+  async restoreMemory(memoryId: string): Promise<void> {
+    await this.requestJson<unknown>(`/v1/memory/${encodeURIComponent(memoryId)}/restore`, {
+      method: 'POST',
+    });
+  }
+
   /** Supersede an older memory with new content. */
   async supersedeMemory(memoryId: string, content: string): Promise<void> {
     await this.requestJson<unknown>(`/v1/memory/${encodeURIComponent(memoryId)}/supersede`, {

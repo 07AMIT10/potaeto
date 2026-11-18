@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from app.db.connection import connect_db, run_migrations
+from app.db.repositories.memories import MemoryRepo
 from app.memory.indexer import MemoryIndexer
 from app.memory.service import MemoryService
 from app.memory.tools import MemoryTools
@@ -55,6 +56,91 @@ def test_retracted_memory_is_not_retrieved(db):
     m = _add(svc)
     svc.retract(m.id)
     assert m.id not in _ids(svc.search("u1", "OpenCode"))
+
+
+def test_retract_preserves_prior_state(db):
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    svc.retract(m.id)
+    row = MemoryRepo(db).get(m.id)
+    assert row.status == "retracted"
+    assert row.status_before_retract == "active"
+    assert row.retracted_at is not None
+    assert row.valid_to_before_retract is None
+
+
+def test_restore_active_memory(db):
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    svc.retract(m.id)
+    assert svc.search("u1", "tea") == []
+    restored = svc.restore(m.id)
+    assert restored.status == "active"
+    assert restored.valid_to is None
+    assert restored.status_before_retract is None
+    assert restored.valid_to_before_retract is None
+    assert restored.retracted_at is None
+    assert m.id in [r.id for r in svc.search("u1", "tea")]
+
+
+def test_restore_expired_memory_stays_expired(db):
+    svc = MemoryService(db)
+    m = svc.add(
+        "u1", "e1", "fact", "Alex used Provider C", "user", None, 0.9,
+        "global", "normal", True, valid_to="2000-01-01 00:00:00",
+    )
+    svc.retract(m.id)
+    restored = svc.restore(m.id)
+    assert restored.status == "active"
+    assert restored.valid_to == "2000-01-01 00:00:00"
+    assert svc.search("u1", "Provider") == []
+
+
+def test_restore_superseded_memory_stays_superseded(db):
+    svc = MemoryService(db)
+    old = svc.add("u1", "e1", "fact", "Alex uses Provider A", "user", None, 0.9, "global", "normal", True)
+    new = svc.add("u1", "e1", "fact", "Alex uses Provider B", "user", None, 0.9, "global", "normal", True)
+    svc.supersede(old.id, new.id)
+    svc.retract(old.id)
+    restored = svc.restore(old.id)
+    assert restored.status == "superseded"
+    assert svc.recall(old.id).status == "superseded"
+    assert svc.recall(new.id).supersedes == old.id
+
+
+def test_retract_is_idempotent(db):
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    svc.retract(m.id)
+    first = svc.recall(m.id)
+    svc.retract(m.id)
+    second = svc.recall(m.id)
+    assert second.status == "retracted"
+    assert second.status_before_retract == "active"
+    assert second.retracted_at == first.retracted_at
+    assert second.valid_to == first.valid_to
+    assert svc.restore(m.id).status == "active"
+
+
+def test_restore_requires_a_retracted_memory(db):
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    with pytest.raises(ValueError):
+        svc.restore(m.id)
+    svc.retract(m.id)
+    svc.restore(m.id)
+    with pytest.raises(ValueError):
+        svc.restore(m.id)
+
+
+def test_restore_refuses_rows_without_recorded_state(db):
+    """A row retracted before pre-retract state existed is never resurrected."""
+    svc = MemoryService(db)
+    m = svc.add("u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True)
+    svc.repo.update(m.id, status="retracted", valid_to="2026-01-01 00:00:00")
+    with pytest.raises(ValueError):
+        svc.restore(m.id)
+    assert svc.recall(m.id).status == "retracted"
 
 
 def test_supersede_hides_old_fact(db):
@@ -488,3 +574,21 @@ def test_eval_7_project_scope_isolation(db):
     assert kraken.id not in global_hits
     assert atlas.id not in global_hits
     assert _ids(svc.search("u1", "host")) == {shared.id}
+
+
+def test_search_fallback_excludes_retracted(db, monkeypatch):
+    from app.memory import embeddings
+
+    def _vector_path_unavailable(_text):
+        raise RuntimeError("vector path unavailable")
+
+    monkeypatch.setattr(embeddings, "generate_embedding", _vector_path_unavailable)
+
+    svc = MemoryService(db)
+    m = _add(svc, "Alex likes tea")
+    repo = MemoryRepo(db)
+    assert [r.id for r in repo.hybrid_search("tea", user_id="u1")] == [m.id]
+
+    svc.retract(m.id)
+    assert repo.hybrid_search("tea", user_id="u1") == []
+    assert repo.search("tea", user_id="u1") == []
