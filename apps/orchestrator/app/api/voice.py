@@ -273,6 +273,7 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
     steps = request.steps if request.steps is not None else 2
     use_parallel = request.parallel is not False
     cache_key: str | None = None
+    pcm: bytes | None = None
 
     if use_parallel:
         parallel_mgr = get_parallel_tts_manager(engine=engine_name)
@@ -286,14 +287,23 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
             )
         else:
             pcm = parallel_mgr.synthesize_parallel_pcm(request.text, voice=voice, speed=speed)
-        content = wav_bytes(pcm, sample_rate=int(sample_rate))
-    elif engine_name == "piper":
+        if pcm:
+            content = wav_bytes(pcm, sample_rate=int(sample_rate))
+        else:
+            # The engine produced nothing; degrade to the direct path instead
+            # of returning (or caching) an empty/silent result.
+            logger.warning(
+                "Parallel TTS produced no audio for engine %s; using direct synthesis", engine_name
+            )
+            use_parallel = False
+
+    if not use_parallel and engine_name == "piper":
         engine_obj = get_tts()
         cache_hit = _engine_cache_hit(engine_obj, request.text, voice, speed, steps)
         wav_path = engine_obj.synthesize(request.text, voice=voice)
         cache_key = Path(wav_path).stem
         content = _wav_bytes_from_path(wav_path)
-    elif engine_name == "supertonic":
+    elif not use_parallel and engine_name == "supertonic":
         engine_obj = get_supertonic_tts()
         cache_path = _engine_cache_path(engine_obj, request.text, voice, speed, steps)
         cache_hit = bool(cache_path and cache_path.exists())
@@ -305,7 +315,7 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
         if cache_path is not None and not cache_hit and pcm:
             write_wav_file(cache_path, pcm, sample_rate=engine_obj.sample_rate)
         content = wav_bytes(pcm, sample_rate=int(sample_rate))
-    else:
+    elif not use_parallel:
         engine_obj = get_kokoro_tts()
         cache_path = _engine_cache_path(engine_obj, request.text, voice, speed, steps)
         cache_hit = bool(cache_path and cache_path.exists())

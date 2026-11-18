@@ -100,6 +100,32 @@ def merge_short_units(
     return merged
 
 
+def _signature_accepts(fn: Any, parameter: str) -> bool:
+    """True when ``fn`` explicitly declares ``parameter``."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # pragma: no cover - builtins may not expose a signature
+        return False
+    return parameter in params
+
+
+def _accepted_kwargs(fn: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """Filter ``kwargs`` down to parameters ``fn`` actually accepts.
+
+    Engines have deliberately different signatures (Kokoro takes ``speed``,
+    Piper does not, SuperTonic takes ``style``/``steps``). Passing an
+    unsupported keyword raises ``TypeError``, which used to be swallowed and
+    cached as silence. Filtering keeps every engine on its supported path.
+    """
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):  # pragma: no cover - builtins may not expose a signature
+        return dict(kwargs)
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return dict(kwargs)
+    return {key: value for key, value in kwargs.items() if key in params}
+
+
 def compute_engine_cache_key(
     engine: Any,
     clean_text: str,
@@ -330,11 +356,13 @@ class ParallelStreamingTtsManager:
         # 1. Native synthesize_pcm method
         if hasattr(self.engine, "synthesize_pcm"):
             try:
-                call_kwargs = dict(kwargs)
-                if hasattr(self.engine, "load_style") and "style" not in call_kwargs:
-                    call_kwargs["style"] = voice
-                else:
-                    call_kwargs["voice"] = voice
+                synth_pcm = self.engine.synthesize_pcm
+                call_kwargs = _accepted_kwargs(synth_pcm, kwargs)
+                if voice is not None:
+                    if _signature_accepts(synth_pcm, "voice"):
+                        call_kwargs.setdefault("voice", voice)
+                    elif hasattr(self.engine, "load_style"):
+                        call_kwargs.setdefault("style", voice)
                 return self.engine.synthesize_pcm(clean_text, **call_kwargs)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("engine.synthesize_pcm failed (%s); trying fallback", exc)
@@ -342,24 +370,34 @@ class ParallelStreamingTtsManager:
         # 2. Legacy synthesize_sentence_pcm method (e.g. StreamingTtsManager)
         if hasattr(self.engine, "synthesize_sentence_pcm"):
             try:
-                return self.engine.synthesize_sentence_pcm(clean_text, voice=voice or "en_US-lessac-medium")
+                synth_sentence = self.engine.synthesize_sentence_pcm
+                call_kwargs = _accepted_kwargs(synth_sentence, kwargs)
+                if _signature_accepts(synth_sentence, "voice"):
+                    call_kwargs.setdefault("voice", voice or "en_US-lessac-medium")
+                return synth_sentence(clean_text, **call_kwargs)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("engine.synthesize_sentence_pcm failed: %s", exc)
 
         # 3. File-based synthesize method returning WAV path (e.g. PiperTts)
         if hasattr(self.engine, "synthesize"):
             try:
-                kwargs_copy = dict(kwargs)
-                if voice:
-                    kwargs_copy["voice"] = voice
-                wav_path = self.engine.synthesize(clean_text, **kwargs_copy)
+                synth = self.engine.synthesize
+                call_kwargs = _accepted_kwargs(synth, kwargs)
+                if voice is not None and _signature_accepts(synth, "voice"):
+                    call_kwargs["voice"] = voice
+                wav_path = synth(clean_text, **call_kwargs)
                 with wave.open(str(wav_path), "rb") as wf:
-                    return wf.readframes(wf.getnframes())
+                    frames = wf.readframes(wf.getnframes())
+                    if not hasattr(self.engine, "sample_rate"):
+                        # Piper reports its rate in the WAV header, not on the object.
+                        self.sample_rate = wf.getframerate()
+                    return frames
             except Exception as exc:  # noqa: BLE001
                 logger.warning("engine.synthesize failed: %s", exc)
 
-        # 4. Minimal valid fallback PCM silence
-        return b"\x00\x00" * int(self.sample_rate * 0.2)
+        # Never fabricate silence here: callers must be able to tell that
+        # synthesis failed so they never cache a fake engine result.
+        return b""
 
     def cache_path_for(
         self,
@@ -400,8 +438,7 @@ class ParallelStreamingTtsManager:
             sentences = [clean_text]
 
         if len(sentences) == 1:
-            pcm = self.synthesize_sentence_pcm(sentences[0], voice=voice, speed=speed, **kwargs)
-            return pcm or b"\x00\x00" * int(self.sample_rate * 0.2)
+            return self.synthesize_sentence_pcm(sentences[0], voice=voice, speed=speed, **kwargs)
 
         futures = [
             self.executor.submit(
@@ -419,12 +456,9 @@ class ParallelStreamingTtsManager:
         for i, fut in enumerate(futures):
             chunk = fut.result()
             if chunk:
-                if i > 0 and pause_bytes:
+                if i > 0 and pcm_chunks:
                     pcm_chunks.append(pause_bytes)
                 pcm_chunks.append(chunk)
-
-        if not pcm_chunks:
-            pcm_chunks.append(b"\x00\x00" * int(self.sample_rate * 0.2))
 
         return b"".join(pcm_chunks)
 
@@ -454,6 +488,10 @@ class ParallelStreamingTtsManager:
                 pass
 
         combined_pcm = self._render_combined_pcm(clean_text, voice, speed, **kwargs)
+        if not combined_pcm:
+            # Never poison the cache with fabricated/silent output.
+            logger.warning("Parallel TTS produced no audio; skipping cache write")
+            return b""
         write_wav_file(output_file, combined_pcm, sample_rate=self.sample_rate)
         return combined_pcm
 
@@ -482,6 +520,9 @@ class ParallelStreamingTtsManager:
             return str(output_file)
 
         combined_pcm = self._render_combined_pcm(clean_text, voice, speed, **kwargs)
+        if not combined_pcm:
+            logger.warning("Parallel TTS produced no audio; skipping cache write")
+            return ""
         write_wav_file(output_file, combined_pcm, sample_rate=self.sample_rate)
         return str(output_file)
 

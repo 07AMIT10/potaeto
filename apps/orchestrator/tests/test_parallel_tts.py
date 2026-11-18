@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import wave
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -349,3 +350,113 @@ def test_api_synthesize_with_parallel_flag(tmp_path: Path, monkeypatch: pytest.M
     assert response.status_code == 200
     assert response.headers["content-type"] == "audio/wav"
     assert response.content[:4] == b"RIFF"
+
+
+class _PiperLikeEngine:
+    """Piper-shaped engine: ``synthesize(text, voice)`` with no ``speed`` param."""
+
+    sample_rate = 16000
+
+    def __init__(self, cache_dir: Path, frames: int = 1600) -> None:
+        self.cache_dir = cache_dir
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.frames = frames
+        self.calls: list[tuple[str, str]] = []
+
+    def synthesize(self, text: str, voice: str = "en_US-lessac-medium") -> str:
+        self.calls.append((text, voice))
+        path = self.cache_dir / f"piper-{abs(hash((text, voice)))}.wav"
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(self.sample_rate)
+            wf.writeframes(b"\x01\x00" * self.frames)
+        return str(path)
+
+
+class _ExplodingEngine:
+    """Engine whose every synthesis path raises."""
+
+    sample_rate = 24000
+
+    def __init__(self, cache_dir: Path) -> None:
+        self.cache_dir = cache_dir
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def synthesize_pcm(self, text: str, **kwargs: object) -> bytes:
+        raise RuntimeError("engine unavailable")
+
+    def synthesize_sentence_pcm(self, text: str, voice: str | None = None) -> bytes:
+        raise RuntimeError("engine unavailable")
+
+    def synthesize(self, text: str, voice: str | None = None) -> str:
+        raise RuntimeError("engine unavailable")
+
+
+def test_piper_like_engine_does_not_receive_unsupported_speed(tmp_path: Path) -> None:
+    """Parallel synthesis filters kwargs so ``speed`` never reaches ``PiperTts.synthesize``."""
+    engine = _PiperLikeEngine(tmp_path)
+    manager = ParallelStreamingTtsManager(engine=engine)
+
+    pcm = manager.synthesize_parallel_pcm(
+        "First sentence for piper. Second sentence for piper.", speed=1.25
+    )
+
+    assert pcm
+    assert len(engine.calls) == 2
+    # Two 1600-frame sentences plus the inter-sentence pause; no 200ms silence.
+    assert len(pcm) >= engine.frames * 2 * 2
+    manager.shutdown(wait=True)
+
+
+def test_piper_like_parallel_result_is_cached_as_real_audio(tmp_path: Path) -> None:
+    """A successful Piper-shaped result is cached and reused instead of silent poison."""
+    engine = _PiperLikeEngine(tmp_path)
+    manager = ParallelStreamingTtsManager(engine=engine)
+    text = "Cache me once. Cache me twice."
+
+    first = manager.synthesize_parallel_pcm(text, speed=1.0)
+    cached_paths = list(tmp_path.glob("*.wav"))
+    assert cached_paths
+    with wave.open(str(cached_paths[0]), "rb") as wf:
+        cached_frames = wf.readframes(wf.getnframes())
+    assert cached_frames == first
+
+    calls_before = len(engine.calls)
+    second = manager.synthesize_parallel_pcm(text, speed=1.0)
+    assert second == first
+    assert len(engine.calls) == calls_before
+
+    wav_path = manager.synthesize_parallel(text, speed=1.0)
+    assert Path(wav_path).exists()
+    manager.shutdown(wait=True)
+
+
+def test_failed_synthesis_is_not_cached(tmp_path: Path) -> None:
+    """A total engine failure returns no audio and never writes a cache entry."""
+    engine = _ExplodingEngine(tmp_path)
+    manager = ParallelStreamingTtsManager(engine=engine)
+
+    assert manager.synthesize_parallel_pcm("Nothing works here.") == b""
+    assert manager.synthesize_parallel("Nothing works here.") == ""
+    assert list(tmp_path.glob("*.wav")) == []
+    manager.shutdown(wait=True)
+
+
+def test_stream_text_chunks_passes_speed_to_piper_like_engine(tmp_path: Path) -> None:
+    """Streaming keeps working for engines without ``synthesize_pcm``."""
+    engine = _PiperLikeEngine(tmp_path)
+    manager = ParallelStreamingTtsManager(engine=engine)
+
+    received: list[bytes] = []
+
+    async def run() -> None:
+        async for _sentence, chunk in manager.stream_text_chunks(
+            "Stream one sentence. Stream another sentence.", speed=1.1
+        ):
+            received.append(chunk)
+
+    asyncio.run(run())
+    assert received
+    assert len(engine.calls) == 2
+    manager.shutdown(wait=True)
