@@ -218,6 +218,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const [isOverflowOpen, setIsOverflowOpen] = useState<boolean>(false);
   const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
+  const streamingSpeechRef = useRef<StreamingSpeechPlayer | null>(null);
 
   // Close overflow menu on outside click or Escape
   useEffect(() => {
@@ -345,9 +346,33 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   // Poll speech player speaking state for reactive avatar expressions
   useEffect(() => {
     const interval = setInterval(() => {
-      setIsSpeaking(speechPlayer.isSpeaking());
+      setIsSpeaking(
+        speechPlayer.isSpeaking() || streamingSpeechRef.current?.isSpeaking() === true
+      );
     }, 150);
     return () => clearInterval(interval);
+  }, []);
+
+  // One streaming player owns one AudioContext for the whole chat surface;
+  // release it when the view unmounts so mobile browsers keep granting contexts.
+  useEffect(() => {
+    return () => {
+      streamingSpeechRef.current?.dispose();
+      streamingSpeechRef.current = null;
+      speechPlayer.stop();
+    };
+  }, []);
+
+  const getStreamingSpeech = useCallback((): StreamingSpeechPlayer => {
+    if (!streamingSpeechRef.current) {
+      streamingSpeechRef.current = new StreamingSpeechPlayer();
+    }
+    return streamingSpeechRef.current;
+  }, []);
+
+  const stopAllSpeech = useCallback(() => {
+    speechPlayer.stop();
+    streamingSpeechRef.current?.stop();
   }, []);
 
   // Check for any pending unexpired approvals on load or reconnect
@@ -458,16 +483,16 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       setMessages((m) => [...m, { role: 'model', parts: '' }]);
       setStreaming(true);
 
-      const speechStream = isSoundEnabled()
-        ? new StreamingSpeechPlayer({
-            voice: selectedVoice,
-            rate: speechSpeed,
-            onEngine: setSpeechEngine,
-          })
-        : null;
+      const speechStream = isSoundEnabled() ? getStreamingSpeech() : null;
       if (speechStream) {
-        speechStream.startStream();
+        speechStream.startStream({
+          voice: selectedVoice,
+          rate: speechSpeed,
+          onEngine: setSpeechEngine,
+        });
         handsFreeControllerRef.current?.notifyAssistantSpeaking();
+      } else {
+        streamingSpeechRef.current?.stop();
       }
 
       try {
@@ -555,7 +580,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         setLoading(false);
       }
     },
-    [client, db, conversationId, entityId, selectedVoice, speechSpeed]
+    [client, db, conversationId, entityId, selectedVoice, speechSpeed, getStreamingSpeech]
   );
 
   const streamTurnRef = useRef(streamTurn);
@@ -587,7 +612,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         void streamTurnRef.current(text, { addUser: true });
       },
       onBargeIn: () => {
-        speechPlayer.stop();
+        stopAllSpeech();
         avatar3DRef.current?.reactBargeIn();
       },
       onError: () => {
@@ -606,7 +631,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         handsFreeControllerRef.current = null;
       }
     };
-  }, [handsFreeMode]);
+  }, [handsFreeMode, stopAllSpeech]);
 
   const send = useCallback(() => {
     const text = input.trim();
@@ -1014,7 +1039,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
                 onToggleHandsFree={handleToggleHandsFree}
                 onInterrupt={() => {
                   avatar3DRef.current?.reactBargeIn();
-                  speechPlayer.stop();
+                  stopAllSpeech();
                   handsFreeControllerRef.current?.interrupt();
                 }}
               />
