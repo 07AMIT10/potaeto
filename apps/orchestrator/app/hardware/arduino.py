@@ -43,7 +43,9 @@ class ArduinoBridge:
     ) -> None:
         # An explicit port wins; otherwise honour POTAETO_ARDUINO_PORT before
         # falling back to the canonical udev symlink.
-        self.port = port or os.environ.get(PORT_ENV_VAR) or DEFAULT_PORT
+        explicit_port = port or os.environ.get(PORT_ENV_VAR)
+        self.port = explicit_port or DEFAULT_PORT
+        self._explicit_port = bool(explicit_port)
         self.baudrate = baudrate
         self.timeout = timeout
         self.db = db
@@ -195,7 +197,7 @@ class ArduinoBridge:
             return True
 
         target_port = self.port
-        if not os.path.exists(target_port):
+        if not os.path.exists(target_port) and not self._explicit_port:
             candidate = self.find_available_port(self.port)
             if candidate and os.path.exists(candidate):
                 target_port = candidate

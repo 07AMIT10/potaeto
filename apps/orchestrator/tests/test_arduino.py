@@ -170,6 +170,19 @@ def test_serial_events_pruning_older_than_7_days(db: sqlite3.Connection):
 
 
 @pytest.mark.asyncio
+async def test_explicit_missing_port_does_not_fall_back(monkeypatch):
+    """An explicitly configured port must never silently use another device."""
+    bridge = ArduinoBridge(port="/dev/nonexistent-potaeto-serial")
+
+    def discover(*args, **kwargs):
+        raise AssertionError("explicit port must not trigger discovery")
+
+    monkeypatch.setattr(bridge, "find_available_port", discover)
+    assert await bridge.connect() is False
+    assert bridge.port == "/dev/nonexistent-potaeto-serial"
+
+
+@pytest.mark.asyncio
 async def test_graceful_behavior_when_serial_unavailable():
     """Bridge and tools must gracefully return error dicts without crashing or hanging."""
     bridge = ArduinoBridge(port="/dev/nonexistent-potaeto-serial")
