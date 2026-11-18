@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import time
 import wave
 from pathlib import Path
@@ -14,6 +15,7 @@ from app.voice.kokoro_tts import KokoroTts
 from app.voice.parallel_tts import (
     ClausePrioritySentenceSplitter,
     ParallelStreamingTtsManager,
+    compute_engine_cache_key,
     merge_short_units,
 )
 
@@ -351,7 +353,10 @@ def test_api_synthesize_with_parallel_flag(tmp_path: Path, monkeypatch: pytest.M
     )
     assert response.status_code == 200
     assert response.headers["content-type"] == "audio/wav"
+    assert response.headers["x-audio-rate"] == "24000"
     assert response.content[:4] == b"RIFF"
+    with wave.open(io.BytesIO(response.content), "rb") as wf:
+        assert wf.getframerate() == 24000
 
 
 class _PiperLikeEngine:
@@ -461,4 +466,119 @@ def test_stream_text_chunks_passes_speed_to_piper_like_engine(tmp_path: Path) ->
     asyncio.run(run())
     assert received
     assert len(engine.calls) == 2
+    manager.shutdown(wait=True)
+
+
+def _reset_voice_singletons(voice_module: object) -> None:
+    voice_module._tts = None  # type: ignore[attr-defined]
+    voice_module._kokoro_tts = None  # type: ignore[attr-defined]
+    voice_module._supertonic_tts = None  # type: ignore[attr-defined]
+    voice_module._parallel_managers.clear()  # type: ignore[attr-defined]
+
+
+def test_api_synthesize_piper_parallel_advertises_the_real_wav_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Parallel Piper audio is 22.05kHz and its WAV header must say so."""
+    from fastapi.testclient import TestClient
+
+    import app.api.voice as voice_module
+    from app.voice.server import app as voice_app
+
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("POTAETO_PIPER_MODEL", "dummy.onnx")
+    _reset_voice_singletons(voice_module)
+    try:
+        client = TestClient(voice_app)
+        response = client.post(
+            "/v1/voice/synthesize",
+            json={
+                "text": "First Piper clause here. Second Piper clause here.",
+                "engine": "piper",
+                "parallel": True,
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers["x-audio-rate"] == "22050"
+        with wave.open(io.BytesIO(response.content), "rb") as wf:
+            assert wf.getframerate() == 22050
+            assert wf.getnchannels() == 1
+            assert wf.getsampwidth() == 2
+    finally:
+        _reset_voice_singletons(voice_module)
+
+
+def test_api_synthesize_piper_non_parallel_advertises_the_real_wav_rate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The direct Piper path reports the rate of the WAV it actually returns."""
+    from fastapi.testclient import TestClient
+
+    import app.api.voice as voice_module
+    from app.voice.server import app as voice_app
+
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("POTAETO_PIPER_MODEL", "dummy.onnx")
+    _reset_voice_singletons(voice_module)
+    try:
+        client = TestClient(voice_app)
+        response = client.post(
+            "/v1/voice/synthesize",
+            json={"text": "Direct Piper sentence.", "engine": "piper", "parallel": False},
+        )
+        assert response.status_code == 200
+        assert response.headers["x-audio-rate"] == "22050"
+        with wave.open(io.BytesIO(response.content), "rb") as wf:
+            assert wf.getframerate() == 22050
+    finally:
+        _reset_voice_singletons(voice_module)
+
+
+def test_api_synthesize_supertonic_parallel_uses_24khz(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SuperTonic keeps its 24kHz rate on the parallel path."""
+    from fastapi.testclient import TestClient
+
+    import app.api.voice as voice_module
+    from app.voice.server import app as voice_app
+
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    _reset_voice_singletons(voice_module)
+    try:
+        client = TestClient(voice_app)
+        response = client.post(
+            "/v1/voice/synthesize",
+            json={
+                "text": "First SuperTonic clause. Second SuperTonic clause.",
+                "engine": "supertonic",
+                "parallel": True,
+            },
+        )
+        assert response.status_code == 200
+        assert response.headers["x-audio-rate"] == "24000"
+        with wave.open(io.BytesIO(response.content), "rb") as wf:
+            assert wf.getframerate() == 24000
+    finally:
+        _reset_voice_singletons(voice_module)
+
+
+def test_unversioned_parallel_cache_with_a_bad_header_is_ignored(tmp_path: Path) -> None:
+    """Combined WAVs written by the old 16kHz-header build must not be reused."""
+    engine = _PiperLikeEngine(tmp_path)
+    manager = ParallelStreamingTtsManager(engine=engine)
+    text = "Stale cache sentence."
+    stale_key = compute_engine_cache_key(engine, text, None, 1.0)
+    stale_path = tmp_path / f"{stale_key}.wav"
+    with wave.open(str(stale_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x01\x00" * 100)
+
+    pcm = manager.synthesize_parallel_pcm(text, speed=1.0)
+
+    assert len(pcm) > 100 * 2
+    with wave.open(str(manager.cache_path_for(text, speed=1.0)), "rb") as wf:
+        assert wf.getframerate() == engine.sample_rate
     manager.shutdown(wait=True)

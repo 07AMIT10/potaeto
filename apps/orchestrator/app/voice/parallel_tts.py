@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 MAX_SYNTH_WORDS = 18
 MIN_SYNTH_WORDS = 3
 
+# Bumped when the on-disk combined-WAV format changes. v1 files were written
+# with a hard-coded 16kHz header around 22.05kHz Piper frames, so they must not
+# be served as-is.
+PARALLEL_CACHE_VERSION = 2
+
 _CLAUSE_END_RE = re.compile(r"[,;:—\-]+$")
 _SENTENCE_END_RE = re.compile(r"""[.?!]["')\]]?$""")
 _WORD_RE = re.compile(r"\S+")
@@ -388,9 +393,9 @@ class ParallelStreamingTtsManager:
                 wav_path = synth(clean_text, **call_kwargs)
                 with wave.open(str(wav_path), "rb") as wf:
                     frames = wf.readframes(wf.getnframes())
-                    if not hasattr(self.engine, "sample_rate"):
-                        # Piper reports its rate in the WAV header, not on the object.
-                        self.sample_rate = wf.getframerate()
+                    # The WAV header is the ground truth for file-based engines
+                    # (Piper can be 16k, 22.05k, or a custom rate).
+                    self.sample_rate = wf.getframerate()
                     return frames
             except Exception as exc:  # noqa: BLE001
                 logger.warning("engine.synthesize failed: %s", exc)
@@ -409,7 +414,7 @@ class ParallelStreamingTtsManager:
         """Return the cache file path this manager would use for the text."""
         clean_text = sanitize_speech_text(text).strip() or "..."
         key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
-        return self.cache_dir / f"{key}.wav"
+        return self.cache_dir / f"v{PARALLEL_CACHE_VERSION}-{key}.wav"
 
     def is_cached(
         self,
@@ -479,10 +484,11 @@ class ParallelStreamingTtsManager:
             clean_text = "..."
 
         cache_key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
-        output_file = self.cache_dir / f"{cache_key}.wav"
+        output_file = self.cache_dir / f"v{PARALLEL_CACHE_VERSION}-{cache_key}.wav"
         if output_file.exists():
             try:
                 with wave.open(str(output_file), "rb") as wf:
+                    self.sample_rate = wf.getframerate()
                     return wf.readframes(wf.getnframes())
             except (wave.Error, OSError):
                 pass
@@ -514,7 +520,7 @@ class ParallelStreamingTtsManager:
             clean_text = "..."
 
         cache_key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
-        output_file = self.cache_dir / f"{cache_key}.wav"
+        output_file = self.cache_dir / f"v{PARALLEL_CACHE_VERSION}-{cache_key}.wav"
         if output_file.exists():
             logger.debug("synthesize_parallel cache hit for key %s", cache_key)
             return str(output_file)

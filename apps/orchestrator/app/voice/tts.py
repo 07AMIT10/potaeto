@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
 import shutil
@@ -11,6 +12,30 @@ import wave
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
+
+# Piper medium/high voices synthesize at 22.05 kHz. A model's ``.onnx.json``
+# (or a previously synthesized WAV) can override this; the fallback tone uses
+# the same rate so the advertised header always matches the audio.
+PIPER_SAMPLE_RATE = 22050
+
+
+def wav_sample_rate(path: Path | str) -> int | None:
+    """Read the sample rate from a WAV file, or ``None`` when unreadable."""
+    try:
+        with wave.open(str(path), "rb") as wf:
+            return int(wf.getframerate())
+    except (wave.Error, OSError, EOFError):
+        return None
+
+
+def _model_sample_rate(model_path: Path) -> int | None:
+    """Return ``audio.sample_rate`` from Piper's ``<model>.onnx.json`` config."""
+    try:
+        config = json.loads(Path(f"{model_path}.json").read_text(encoding="utf-8"))
+        rate = config.get("audio", {}).get("sample_rate")
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+    return int(rate) if isinstance(rate, (int, float)) and rate > 0 else None
 
 
 def sanitize_speech_text(text: str) -> str:
@@ -29,13 +54,15 @@ def sanitize_speech_text(text: str) -> str:
     return cleaned if cleaned else text
 
 
-def _write_fallback_wav(path: Path | str, duration_sec: float = 0.5) -> None:
-    """Generate a minimal valid 16kHz 16-bit mono WAV file."""
+def _write_fallback_wav(
+    path: Path | str, duration_sec: float = 0.5, sample_rate: int = PIPER_SAMPLE_RATE
+) -> None:
+    """Generate a minimal valid 22.05kHz 16-bit mono WAV file."""
     with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)      # mono
-        wf.setsampwidth(2)     # 16-bit
-        wf.setframerate(16000) # 16kHz
-        n_frames = int(16000 * duration_sec)
+        wf.setnchannels(1)  # mono
+        wf.setsampwidth(2)  # 16-bit
+        wf.setframerate(sample_rate)
+        n_frames = int(sample_rate * duration_sec)
         wf.writeframes(b"\x00\x00" * n_frames)
 
 
@@ -61,6 +88,16 @@ class PiperTts:
         self.model_path = p_model
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        # Learned from a synthesized/cached WAV so the advertised rate follows
+        # what was actually written (models can be 16k, 22.05k, or custom).
+        self._sample_rate: int | None = None
+
+    @property
+    def sample_rate(self) -> int:
+        """Real output rate: observed WAV header, model config, then 22.05kHz."""
+        if self._sample_rate:
+            return self._sample_rate
+        return _model_sample_rate(self.model_path) or PIPER_SAMPLE_RATE
 
     @staticmethod
     def compute_cache_key(text: str, voice: str) -> str:
@@ -86,6 +123,9 @@ class PiperTts:
         # Cache hit: return immediately without invoking subprocess
         if output_file.exists():
             logger.debug("Piper TTS cache hit for key %s", cache_key)
+            observed = wav_sample_rate(output_file)
+            if observed:
+                self._sample_rate = observed
             return str(output_file)
 
         logger.info("Piper TTS synthesizing key %s (voice=%s)", cache_key, voice)
@@ -107,9 +147,12 @@ class PiperTts:
                 exc,
             )
             if not output_file.exists():
-                _write_fallback_wav(output_file)
+                _write_fallback_wav(output_file, sample_rate=self.sample_rate)
 
         if not output_file.exists():
-            _write_fallback_wav(output_file)
+            _write_fallback_wav(output_file, sample_rate=self.sample_rate)
 
+        observed = wav_sample_rate(output_file)
+        if observed:
+            self._sample_rate = observed
         return str(output_file)
