@@ -476,3 +476,107 @@ def test_command_timeout_records_last_error():
     assert bridge.last_error is not None
     assert "timed out" in bridge.last_error.lower()
 
+
+# -- Telemetry history & continuous alerts ---------------------------------
+
+
+def _insert_telemetry(conn: sqlite3.Connection, payload: dict, created_at: float) -> None:
+    conn.execute(
+        "INSERT INTO serial_events (event_type, payload_json, created_at) VALUES (?, ?, ?)",
+        ("telemetry", json.dumps(payload), created_at),
+    )
+
+
+def test_history_buckets_aliases_and_filters(client, api_db: sqlite3.Connection):
+    """History normalizes aliases, averages into buckets, and honours fields."""
+    now = int(time.time())
+    for i in range(100):
+        _insert_telemetry(
+            api_db,
+            {
+                "evt": "telemetry",
+                "tempC": 20.0 + i * 0.1,
+                "hum": 40.0,
+                "pressHpa": 1013.0,
+                "a": 100 + i,
+            },
+            now + i,
+        )
+    api_db.commit()
+
+    body = client.get(
+        "/v1/hardware/telemetry/history",
+        params={
+            "since": now - 5,
+            "until": now + 200,
+            "fields": "temp,hum,press,light",
+            "bucket": 10,
+        },
+    ).json()
+
+    assert body["fields"] == ["temp", "hum", "press", "light"]
+    assert body["bucket"] == 10
+    assert body["points"], "expected bucketed points"
+    assert len(body["points"]) <= 2000
+    assert all(point["t"] % 10 == 0 for point in body["points"])
+    timestamps = [point["t"] for point in body["points"]]
+    assert timestamps == sorted(timestamps)
+    for point in body["points"]:
+        assert set(point["values"]) <= {"temp", "hum", "press", "light"}
+        assert point["values"]["hum"] == 40.0
+        assert point["values"]["press"] == 1013.0
+
+
+def test_history_caps_points_at_2000(client, api_db: sqlite3.Connection):
+    """A dense window is capped at 2,000 points instead of returning raw rows."""
+    now = int(time.time())
+    for i in range(2500):
+        _insert_telemetry(api_db, {"evt": "telemetry", "temp": 20.0 + (i % 5)}, now - 2500 + i)
+    api_db.commit()
+
+    body = client.get(
+        "/v1/hardware/telemetry/history",
+        params={"since": now - 3000, "until": now + 10, "fields": "temp", "bucket": 1},
+    ).json()
+
+    assert len(body["points"]) == 2000
+
+
+def test_history_is_empty_without_rows(client):
+    """No history returns an empty points list, not a fake flat line."""
+    body = client.get("/v1/hardware/telemetry/history").json()
+    assert body["points"] == []
+    assert body["ok"] is True
+
+
+def test_alert_manager_updates_on_ingest(db: sqlite3.Connection):
+    """Ingested telemetry feeds the alert manager without an explicit /alerts read."""
+    from app.hardware.alerts import get_alert_manager
+
+    manager = get_alert_manager()
+    manager.reset()
+    bridge = ArduinoBridge(port="/dev/null", db=db)
+
+    bridge.handle_line(json.dumps({"evt": "telemetry", "v": 1, "tempC": 36.0, "hum": 40.0}))
+
+    history = manager.get_history()
+    assert any(alert.metric == "temperature" for alert in history)
+    manager.reset()
+
+
+def test_alerts_history_endpoint(client):
+    """The alerts history endpoint returns recent alert entries."""
+    from app.hardware.alerts import get_alert_manager
+
+    manager = get_alert_manager()
+    manager.reset()
+    manager.update({"temperature": 40.0, "sound": 90.0})
+
+    body = client.get("/v1/hardware/sensors/alerts/history").json()
+
+    assert body["ok"] is True
+    assert body["count"] >= 1
+    assert {alert["metric"] for alert in body["alerts"]} >= {"temperature"}
+    manager.reset()
+
+

@@ -29,6 +29,15 @@ CPU_TEMP_TRIGGER = 82.0
 CPU_TEMP_RECOVER = 79.0
 
 
+def _first_present(data: dict[str, Any], *keys: str) -> Any:
+    """Return the first non-None value among aliases (0 is a valid reading)."""
+    for key in keys:
+        value = data.get(key)
+        if value is not None:
+            return value
+    return None
+
+
 class EnvironmentalAlert(BaseModel):
     id: str
     metric: str
@@ -172,10 +181,10 @@ class EnvironmentalAlertManager:
         """Convenience method to check a telemetry dictionary and host CPU temperature."""
         sensor_data: dict[str, Any] = {}
         if telemetry:
-            temp = telemetry.get("temperature") or telemetry.get("temp")
+            temp = _first_present(telemetry, "temperature", "temp", "tempC")
             if temp is not None:
                 sensor_data["temperature"] = temp
-            snd = telemetry.get("sound") or telemetry.get("snd")
+            snd = _first_present(telemetry, "sound", "snd")
             if snd is not None:
                 sensor_data["sound"] = snd
 

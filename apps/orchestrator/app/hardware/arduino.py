@@ -470,7 +470,19 @@ class ArduinoBridge:
     # -- Telemetry Storage & Retention -----------------------------------
 
     def record_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        """Persist a serial event or telemetry reading to the database."""
+        """Persist a serial event or telemetry reading to the database.
+
+        Telemetry also feeds the environmental alert manager immediately, so
+        alerts accumulate even when nobody polls ``/sensors/alerts``.
+        """
+        if event_type in ("telemetry", "ble_telemetry"):
+            try:
+                from app.hardware.alerts import get_alert_manager
+
+                get_alert_manager().check_telemetry(telemetry=payload)
+            except Exception as exc:  # noqa: BLE001 - alerting must not drop frames
+                logger.debug("Alert update failed for telemetry frame: %s", exc)
+
         if self.db is None:
             return
 
