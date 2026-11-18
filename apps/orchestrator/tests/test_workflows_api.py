@@ -180,9 +180,15 @@ def test_monitor_status_endpoint(test_client):
     assert "cpu_pct" in data
     assert "memory_rss_mb" in data
     assert isinstance(data["active_tasks"], list)
-    assert len(data["active_tasks"]) >= 1
+    assert data["active_tasks"] == []
     assert isinstance(data["scheduled_timers"], list)
     assert len(data["scheduled_timers"]) >= 1
     assert isinstance(data["pending_approvals"], list)
     assert len(data["pending_approvals"]) >= 1
     assert data["uptime_seconds"] >= 0.0
+
+
+def test_monitor_status_has_no_synthetic_active_tasks(test_client):
+    client, _, _ = test_client
+    body = client.get("/v1/monitor/status").json()
+    assert body["active_tasks"] == []

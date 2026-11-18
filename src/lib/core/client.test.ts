@@ -76,6 +76,14 @@ describe('CoreClient', () => {
     });
   });
 
+  it('lists tasks with a status filter and limit', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([]));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+    await client.listTasks('running', 20);
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks?status=running&limit=20');
+  });
+
   it('maps the sync wire shape to camelCase', async () => {
     vi.stubGlobal(
       'fetch',

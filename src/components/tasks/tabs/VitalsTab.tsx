@@ -1,10 +1,11 @@
 'use client';
 
-import type { MonitorStatus, TelemetryData } from '@/lib/core/types';
+import { useState } from 'react';
+import type { MonitorStatus, TaskSummary, TelemetryData } from '@/lib/core/types';
 
 /**
  * Minimal task shape rendered by the vitals list. The drawer passes the real
- * `GET /v1/tasks` rows here; historical monitor rows use `name` instead of
+ * `GET /v1/tasks` rows here; historical monitor rows used `name` instead of
  * `title` and remain supported while the backend field is retired.
  */
 export interface VitalsTask {
@@ -18,9 +19,13 @@ export interface VitalsTask {
   error?: string | null;
 }
 
+export type { TaskSummary };
+
 export interface VitalsTabProps {
   monitorStatus: MonitorStatus | null;
-  tasks: VitalsTask[];
+  tasks: TaskSummary[];
+  tasksLoading: boolean;
+  tasksError: string | null;
   telemetry: TelemetryData | null;
   loading: boolean;
   error: string | null;
@@ -32,6 +37,8 @@ export interface VitalsTabProps {
 export function VitalsTab({
   monitorStatus,
   tasks,
+  tasksLoading,
+  tasksError,
   telemetry,
   loading,
   error,
@@ -39,6 +46,8 @@ export function VitalsTab({
   onRefresh,
   onResolveApproval,
 }: VitalsTabProps) {
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+
   return (
     <div className="space-y-6 animate-fade-in" data-testid="vitals-tab-content">
       {error && (
@@ -137,37 +146,82 @@ export function VitalsTab({
           </span>
         </div>
 
+        {tasksError && (
+          <div
+            role="alert"
+            data-testid="tasks-error"
+            className="card p-3 text-xs border border-rose-300 dark:border-rose-900 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+          >
+            ⚠️ {tasksError}
+          </div>
+        )}
+
         <div className="space-y-2">
-          {tasks.length > 0 ? (
-            tasks.map((task) => (
-              <div
-                key={task.id}
-                className="card p-3 space-y-2 border-l-4 border-l-potato-500"
-                data-testid={`active-task-${task.id}`}
-              >
-                <div className="flex items-center justify-between text-xs">
-                  <span className="font-semibold text-[var(--foreground)] flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-potato-500 animate-pulse" />
-                    {task.title ?? task.name ?? task.id}
-                  </span>
-                  <span className="font-mono text-potato-600 dark:text-potato-400 font-bold">
-                    {task.progress ?? 100}%
-                  </span>
+          {tasksLoading && tasks.length === 0 ? (
+            <div className="card p-4 text-center text-xs text-[var(--muted)]">
+              Loading active tasks…
+            </div>
+          ) : tasks.length > 0 ? (
+            tasks.map((task) => {
+              const isExpanded = expandedTaskId === task.id;
+              const progress = task.progress ?? 0;
+              return (
+                <div
+                  key={task.id}
+                  className="card p-3 space-y-2 border-l-4 border-l-potato-500"
+                  data-testid={`active-task-${task.id}`}
+                >
+                  <button
+                    type="button"
+                    aria-expanded={isExpanded}
+                    aria-controls={`task-details-${task.id}`}
+                    onClick={() => setExpandedTaskId(isExpanded ? null : task.id)}
+                    className="w-full text-left"
+                  >
+                    <span className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[var(--foreground)] flex items-center gap-1.5">
+                        <span className="w-2 h-2 rounded-full bg-potato-500 animate-pulse" />
+                        {task.title ?? task.name ?? task.id}
+                      </span>
+                      <span className="font-mono text-potato-600 dark:text-potato-400 font-bold">
+                        {progress}%
+                      </span>
+                    </span>
+                  </button>
+                  <div className="w-full bg-black/10 dark:bg-white/10 h-1 rounded-full overflow-hidden">
+                    <div
+                      className="bg-potato-500 h-full rounded-full transition-all duration-300"
+                      style={{ width: `${Math.min(100, Math.max(0, progress))}%` }}
+                    />
+                  </div>
+                  {isExpanded && (
+                    <dl
+                      id={`task-details-${task.id}`}
+                      data-testid={`task-details-${task.id}`}
+                      className="grid grid-cols-2 gap-1 pt-1 text-[11px] text-[var(--muted)]"
+                    >
+                      <dt>ID</dt>
+                      <dd className="font-mono text-[var(--foreground)]">{task.id}</dd>
+                      <dt>Status</dt>
+                      <dd className="font-mono text-[var(--foreground)]">{task.status ?? 'unknown'}</dd>
+                      <dt>Progress</dt>
+                      <dd className="font-mono text-[var(--foreground)]">{progress}%</dd>
+                      <dt>Started</dt>
+                      <dd className="font-mono text-[var(--foreground)]">
+                        {task.started_at ?? 'not started'}
+                      </dd>
+                      <dt>Error</dt>
+                      <dd className="font-mono text-[var(--foreground)]">
+                        {task.error ?? 'none'}
+                      </dd>
+                    </dl>
+                  )}
                 </div>
-                {task.details && (
-                  <p className="text-xs text-[var(--muted)]">{task.details}</p>
-                )}
-                <div className="w-full bg-black/10 dark:bg-white/10 h-1 rounded-full overflow-hidden">
-                  <div
-                    className="bg-potato-500 h-full rounded-full transition-all duration-300"
-                    style={{ width: `${task.progress ?? 100}%` }}
-                  />
-                </div>
-              </div>
-            ))
+              );
+            })
           ) : (
             <div className="card p-4 text-center text-xs text-[var(--muted)]">
-              No active background tasks running.
+              No active background tasks.
             </div>
           )}
         </div>

@@ -2,7 +2,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskWorkflowDrawer } from './TaskWorkflowDrawer';
 import type { CoreClient } from '@/lib/core/client';
-import type { MonitorStatus, TelemetryData, WorkflowExecutionResponse } from '@/lib/core/types';
+import type {
+  MonitorStatus,
+  TaskSummary,
+  TelemetryData,
+  WorkflowExecutionResponse,
+} from '@/lib/core/types';
 
 const mockMonitorStatus: MonitorStatus = {
   status: 'healthy',
@@ -10,15 +15,7 @@ const mockMonitorStatus: MonitorStatus = {
   memory_rss_mb: 112.5,
   temperature_c: 44.2,
   load_1m: 0.15,
-  active_tasks: [
-    {
-      id: 'task_1',
-      name: 'Cognitive Memory Consolidation',
-      status: 'running',
-      progress: 60,
-      details: 'Indexing vector memory nodes and maintaining RRF graph',
-    },
-  ],
+  active_tasks: [],
   scheduled_timers: [
     {
       id: 'timer_1',
@@ -51,6 +48,18 @@ const mockTelemetry: TelemetryData = {
   accelerometer: [0.01, -0.02, 9.8],
   ok: true,
 };
+
+const mockTasks: TaskSummary[] = [
+  {
+    id: 'task_1',
+    title: 'Cognitive Memory Consolidation',
+    status: 'running',
+    progress: 60,
+    started_at: '2026-11-14T09:58:00Z',
+    finished_at: null,
+    error: null,
+  },
+];
 
 const mockWorkflowResponse: WorkflowExecutionResponse = {
   workflow: 'morning-briefing',
@@ -92,11 +101,27 @@ beforeEach(() => {
   mocks.getTelemetry.mockReset();
   mocks.executeWorkflow.mockReset();
   mocks.resolveApproval.mockReset();
+  mocks.listTasks.mockReset();
+  mocks.listWorkflows.mockReset();
+  mocks.listDagWorkflows.mockReset();
+  mocks.createDagWorkflow.mockReset();
+  mocks.executeDagWorkflow.mockReset();
+  mocks.getSwarmStatus.mockReset();
+  mocks.subscribeTask.mockReset();
 
   mocks.getMonitorStatus.mockResolvedValue(mockMonitorStatus);
   mocks.getTelemetry.mockResolvedValue(mockTelemetry);
   mocks.executeWorkflow.mockResolvedValue(mockWorkflowResponse);
   mocks.resolveApproval.mockResolvedValue({ id: 'appr_1', status: 'approved' });
+  mocks.listTasks.mockResolvedValue(mockTasks);
+  mocks.listWorkflows.mockResolvedValue([]);
+  mocks.listDagWorkflows.mockResolvedValue([]);
+  mocks.getSwarmStatus.mockResolvedValue({
+    max_concurrency: 2,
+    active_slots: 0,
+    subagents: [],
+  });
+  mocks.subscribeTask.mockReturnValue(() => undefined);
 });
 
 afterEach(() => {
@@ -258,6 +283,41 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     expect(screen.getByTestId('dag-tab-content')).toBeInTheDocument();
     expect(screen.getByTestId('workflow-canvas')).toBeInTheDocument();
     expect(screen.getByText(/Kahn Cycle Check: 0 cycles/i)).toBeInTheDocument();
+  });
+
+  it('renders real tasks and shows a task error', async () => {
+    client.listTasks = vi.fn().mockResolvedValue([
+      { id: 't1', title: 'Real background task', status: 'running', progress: 42 },
+    ]);
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    expect(await screen.findByText('Real background task')).toBeInTheDocument();
+  });
+
+  it('expands a task row to show its real details', async () => {
+    client.listTasks = vi.fn().mockResolvedValue([
+      {
+        id: 't1',
+        title: 'Real background task',
+        status: 'running',
+        progress: 42,
+        started_at: '2026-11-14T09:58:00Z',
+        error: null,
+      },
+    ]);
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+
+    const row = await screen.findByRole('button', { name: /Real background task/i });
+    expect(row).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(row);
+    expect(row).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('task-details-t1')).toHaveTextContent('t1');
+    expect(screen.getByTestId('task-details-t1')).toHaveTextContent('42%');
+  });
+
+  it('shows an error banner when the task list fails', async () => {
+    client.listTasks = vi.fn().mockRejectedValue(new Error('tasks offline'));
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    expect(await screen.findByTestId('tasks-error')).toHaveTextContent(/tasks offline/i);
   });
 
   it('switches to Active Swarms & Tasks tab and renders subagent roster & lease health', async () => {

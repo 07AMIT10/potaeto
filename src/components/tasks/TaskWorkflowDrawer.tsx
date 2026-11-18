@@ -5,6 +5,7 @@ import { CoreClient } from '@/lib/core/client';
 import type {
   ApprovalRequest,
   MonitorStatus,
+  TaskSummary,
   TelemetryData,
   WorkflowExecutionResponse,
   WorkflowInfo,
@@ -13,7 +14,7 @@ import { coreBaseUrl, useCore } from '@/components/providers/CoreProvider';
 import type { WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
 import { DagTab } from './tabs/DagTab';
 import { SwarmsTab } from './tabs/SwarmsTab';
-import { VitalsTab, type VitalsTask } from './tabs/VitalsTab';
+import { VitalsTab } from './tabs/VitalsTab';
 import { WorkflowsTab } from './tabs/WorkflowsTab';
 import type { ExecutionState, TabKey } from './tabs/types';
 
@@ -156,6 +157,9 @@ export function TaskWorkflowDrawer({
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [vitalsLoading, setVitalsLoading] = useState<boolean>(true);
   const [vitalsError, setVitalsError] = useState<string | null>(null);
+  const [tasks, setTasks] = useState<TaskSummary[]>([]);
+  const [tasksLoading, setTasksLoading] = useState<boolean>(true);
+  const [tasksError, setTasksError] = useState<string | null>(null);
 
   const [workflowStates, setWorkflowStates] = useState<Record<string, ExecutionState>>({});
   const [approvalsResolving, setApprovalsResolving] = useState<Record<string, boolean>>({});
@@ -165,17 +169,6 @@ export function TaskWorkflowDrawer({
   const [dagEdges, setDagEdges] = useState<WorkflowEdge[]>(DEFAULT_DAG_EDGES);
   const [selectedNode, setSelectedNode] = useState<WorkflowNode | null>(null);
   const [dagRunning, setDagRunning] = useState<boolean>(false);
-
-  // Monitor rows are only a compatibility bridge until the real task list is
-  // wired in; the tab renders whatever real rows the drawer passes.
-  const monitorTasks: VitalsTask[] = (monitorStatus?.active_tasks ?? []).map((task) => ({
-    id: task.id,
-    title: task.name,
-    status: task.status,
-    progress: task.progress ?? null,
-    details: task.details ?? null,
-    started_at: task.started_at ?? null,
-  }));
 
   const handleNodeMove = (nodeId: string, newPos: { x: number; y: number }) => {
     setDagNodes((prev) =>
@@ -199,12 +192,13 @@ export function TaskWorkflowDrawer({
     }, 1200);
   };
 
-  // 1. Fetch monitor status and telemetry
+  // 1. Fetch monitor status, telemetry, and the real background task list
   const fetchStatus = useCallback(async () => {
     try {
-      const [statusRes, telemetryRes] = await Promise.allSettled([
+      const [statusRes, telemetryRes, tasksRes] = await Promise.allSettled([
         client.getMonitorStatus(),
         client.getTelemetry(),
+        client.listTasks('running', 20),
       ]);
 
       if (statusRes.status === 'fulfilled') {
@@ -217,10 +211,20 @@ export function TaskWorkflowDrawer({
       if (telemetryRes.status === 'fulfilled') {
         setTelemetry(telemetryRes.value);
       }
+
+      if (tasksRes.status === 'fulfilled') {
+        setTasks(tasksRes.value);
+        setTasksError(null);
+      } else {
+        setTasksError(
+          tasksRes.reason instanceof Error ? tasksRes.reason.message : 'Failed to query tasks'
+        );
+      }
     } catch (err) {
       setVitalsError(err instanceof Error ? err.message : 'Error polling executive status');
     } finally {
       setVitalsLoading(false);
+      setTasksLoading(false);
     }
   }, [client]);
 
@@ -404,7 +408,9 @@ export function TaskWorkflowDrawer({
             {activeTab === 'vitals' && (
               <VitalsTab
                 monitorStatus={monitorStatus}
-                tasks={monitorTasks}
+                tasks={tasks}
+                tasksLoading={tasksLoading}
+                tasksError={tasksError}
                 telemetry={telemetry}
                 loading={vitalsLoading}
                 error={vitalsError}

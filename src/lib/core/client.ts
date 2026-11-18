@@ -28,6 +28,7 @@ import type {
   PushStatus,
   ScheduledTimerItem,
   SyncResponse,
+  TaskSummary,
   TelemetryData,
   WorkflowExecutionResponse,
   WorkflowInfo,
@@ -377,6 +378,15 @@ export class CoreClient {
   /** List available one-tap workflows. */
   async listWorkflows(): Promise<WorkflowInfo[]> {
     return this.requestJson<WorkflowInfo[]>('/v1/workflows');
+  }
+
+  /** List real background task runs, optionally filtered by status. */
+  async listTasks(status?: string, limit?: number): Promise<TaskSummary[]> {
+    const params = new URLSearchParams();
+    if (status) params.set('status', status);
+    if (limit !== undefined) params.set('limit', String(limit));
+    const qs = params.toString();
+    return this.requestJson<TaskSummary[]>(`/v1/tasks${qs ? `?${qs}` : ''}`);
   }
 
   /** Trigger an executive workflow pipeline. */

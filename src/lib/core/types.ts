@@ -270,6 +270,17 @@ export interface WorkflowInfo {
   endpoint: string;
 }
 
+/** A real background task row from `GET /v1/tasks`. */
+export interface TaskSummary {
+  id: string;
+  title: string;
+  status: string;
+  progress?: number | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+  error?: string | null;
+}
+
 export interface WorkflowExecutionResponse {
   workflow: string;
   status: 'completed' | 'failed' | 'running' | string;
