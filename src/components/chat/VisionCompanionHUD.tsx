@@ -7,11 +7,44 @@ import { captureScreen } from '@/lib/vision/screen';
 import {
   MAX_UPLOAD_BYTES,
   isSupportedImageFile,
-  readFileAsDataUrl,
+  prepareImageForUpload,
   stripDataUrlPrefix,
 } from '@/lib/vision/image';
 import { CoreClient } from '@/lib/core/client';
 import type { VisionAnalyzeResult } from '@/lib/core/types';
+
+/** Survives a WebView renderer kill so the next mount can explain the failure. */
+export const VISION_UPLOAD_PENDING_KEY = 'potaeto_vision_upload_pending';
+
+function readUploadPendingFlag(): boolean {
+  try {
+    return typeof sessionStorage !== 'undefined' &&
+      sessionStorage.getItem(VISION_UPLOAD_PENDING_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setUploadPendingFlag(): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(VISION_UPLOAD_PENDING_KEY, '1');
+    }
+  } catch {
+    // Private mode may reject storage; the upload still works without the hint.
+  }
+}
+
+function clearUploadPendingFlag(): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(VISION_UPLOAD_PENDING_KEY);
+    }
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
 
 export interface TelemetryData {
   temperature?: number | null;
@@ -50,6 +83,8 @@ export function VisionCompanionHUD({
   const videoRef = useRef<HTMLVideoElement>(null);
   const cameraServiceRef = useRef<CameraService | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadPreviewUrlRef = useRef<string | null>(null);
+  const uploadOpRef = useRef(0);
 
   const client = useMemo(() => new CoreClient(coreBaseUrl), [coreBaseUrl]);
 
@@ -60,18 +95,72 @@ export function VisionCompanionHUD({
   const [captureNote, setCaptureNote] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
+  const [preparingUpload, setPreparingUpload] = useState(false);
   const [lastAnalysis, setLastAnalysis] = useState<string | null>(null);
   const [lastHash, setLastHash] = useState<string | null>(null);
   const [sceneStatus, setSceneStatus] = useState<'live' | 'static'>('live');
   const [prompt, setPrompt] = useState(initialPrompt);
+  const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [uploadPreview, setUploadPreview] = useState<string | null>(null);
-  const [uploadBase64, setUploadBase64] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploadInterrupted, setUploadInterrupted] = useState(false);
+
+  const busy = analyzing || preparingUpload;
 
   // Initialize camera service singleton
   if (!cameraServiceRef.current) {
     cameraServiceRef.current = new CameraService();
   }
+
+  /** Revoke the current preview URL; safe to call repeatedly. */
+  const releasePreviewUrl = useCallback(() => {
+    const url = uploadPreviewUrlRef.current;
+    uploadPreviewUrlRef.current = null;
+    if (!url) return;
+    try {
+      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(url);
+      }
+    } catch {
+      // Revoking is best-effort.
+    }
+  }, []);
+
+  /** Drop the selected file and its preview (keeps any visible error). */
+  const releaseSelectedUpload = useCallback(() => {
+    releasePreviewUrl();
+    setUploadPreview(null);
+    setUploadFile(null);
+  }, [releasePreviewUrl]);
+
+  const clearUpload = useCallback(() => {
+    releaseSelectedUpload();
+    setUploadError(null);
+  }, [releaseSelectedUpload]);
+
+  // A pending flag means the renderer died while the picker was open.
+  useEffect(() => {
+    if (!isOpen) return;
+    if (readUploadPendingFlag()) setUploadInterrupted(true);
+  }, [isOpen]);
+
+  // Closing the HUD must not keep the selected file or its object URL alive.
+  useEffect(() => {
+    if (isOpen) return;
+    uploadOpRef.current += 1;
+    releaseSelectedUpload();
+    setUploadError(null);
+    setPreparingUpload(false);
+    setAnalyzing(false);
+  }, [isOpen, releaseSelectedUpload]);
+
+  // Belt-and-braces cleanup for a full unmount.
+  useEffect(() => {
+    return () => {
+      uploadOpRef.current += 1;
+      releasePreviewUrl();
+    };
+  }, [releasePreviewUrl]);
 
   // Update HUD screen position for Mascot Gaze tracking
   const updatePosition = useCallback(() => {
@@ -129,16 +218,22 @@ export function VisionCompanionHUD({
     }
 
     let isCancelled = false;
+    let attachedVideo: HTMLVideoElement | null = null;
     const startCam = async () => {
       try {
         setCameraError(null);
         const stream = await cameraServiceRef.current?.start({
           deviceId: selectedDeviceId || undefined,
         });
-        if (isCancelled) return;
+        if (isCancelled) {
+          // The HUD closed while getUserMedia was pending: release it ourselves.
+          stream?.getTracks().forEach((track) => track.stop());
+          return;
+        }
         if (videoRef.current && stream) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(() => {});
+          attachedVideo = videoRef.current;
+          attachedVideo.srcObject = stream;
+          attachedVideo.play().catch(() => {});
           setIsStreaming(true);
         }
       } catch (err: unknown) {
@@ -154,6 +249,9 @@ export function VisionCompanionHUD({
     return () => {
       isCancelled = true;
       cameraServiceRef.current?.stop();
+      if (attachedVideo) {
+        attachedVideo.srcObject = null;
+      }
       setIsStreaming(false);
     };
   }, [isOpen, selectedDeviceId]);
@@ -252,7 +350,7 @@ export function VisionCompanionHUD({
 
   // Frame Capture and Vision Analysis
   const handleSnapAndAnalyze = async () => {
-    if (analyzing) return;
+    if (busy) return;
     setAnalyzing(true);
     setCaptureNote(null);
     try {
@@ -285,11 +383,17 @@ export function VisionCompanionHUD({
     }
   };
 
-  const handleUploadChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadChange = (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    // Allow re-selecting the same file later.
+    // Allow re-selecting the same file later and clear the restart hint now
+    // that the picker returned.
     event.target.value = '';
+    clearUploadPendingFlag();
+    setUploadInterrupted(false);
     if (!file) return;
+
+    // Any new selection replaces the previous one.
+    releaseSelectedUpload();
 
     if (!isSupportedImageFile(file)) {
       setUploadError('Please choose an image file');
@@ -300,29 +404,77 @@ export function VisionCompanionHUD({
       return;
     }
 
+    let previewUrl: string | null = null;
     try {
-      const dataUrl = await readFileAsDataUrl(file);
-      setUploadPreview(dataUrl);
-      setUploadBase64(stripDataUrlPrefix(dataUrl));
-      setUploadError(null);
-      setCaptureNote(null);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setUploadError(msg || 'Could not read image file');
+      if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
+        previewUrl = URL.createObjectURL(file);
+      }
+    } catch {
+      previewUrl = null;
     }
+
+    if (!previewUrl) {
+      setUploadError('Could not preview this image. Try a JPEG or PNG.');
+      return;
+    }
+
+    uploadPreviewUrlRef.current = previewUrl;
+    setUploadPreview(previewUrl);
+    setUploadFile(file);
+    setUploadError(null);
+    setCaptureNote(null);
   };
 
   const handleAnalyzeUpload = async () => {
-    if (!uploadBase64 || analyzing) return;
-    setAnalyzing(true);
+    const file = uploadFile;
+    if (!file || busy) return;
+
+    const op = uploadOpRef.current + 1;
+    uploadOpRef.current = op;
+    setPreparingUpload(true);
+    setUploadError(null);
+
+    // Drop the preview <img> and its decoded bitmap before decoding again, so
+    // the renderer does not hold two full images at once. The File is kept.
+    releasePreviewUrl();
+    setUploadPreview(null);
+
     try {
-      await submitAnalysis(uploadBase64);
+      // Read and downscale only now, so an idle preview costs no base64 memory.
+      const prepared = await prepareImageForUpload(file);
+      if (uploadOpRef.current !== op) return;
+
+      setPreparingUpload(false);
+      setAnalyzing(true);
+      await submitAnalysis(prepared.base64);
     } catch (err: unknown) {
+      if (uploadOpRef.current !== op) return;
       const msg = err instanceof Error ? err.message : String(err);
+      setUploadError(msg || 'Could not process image');
       setLastAnalysis(`Error: ${msg}`);
     } finally {
-      setAnalyzing(false);
+      if (uploadOpRef.current === op) {
+        setPreparingUpload(false);
+        setAnalyzing(false);
+        // Large decoded/base64 and preview state do not outlive the analysis.
+        releaseSelectedUpload();
+      }
     }
+  };
+
+  const openUploadPicker = () => {
+    // Best-effort breadcrumb for the next launch if the renderer is killed
+    // while the system picker is in the foreground. This cannot prevent the
+    // OS from killing the process.
+    setUploadPendingFlag();
+    fileInputRef.current?.click();
+  };
+
+  const handleClose = () => {
+    clearUploadPendingFlag();
+    setUploadInterrupted(false);
+    clearUpload();
+    onClose();
   };
 
   if (!isOpen) return null;
@@ -373,9 +525,9 @@ export function VisionCompanionHUD({
           )}
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="Close Vision HUD"
-            className="p-1 rounded-full hover:bg-white/10 text-white/70 hover:text-white transition-colors"
+            className="shrink-0 p-1 rounded-full hover:bg-white/10 text-white/70 hover:text-white transition-colors"
           >
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M6 18L18 6M6 6l12 12" />
@@ -466,7 +618,7 @@ export function VisionCompanionHUD({
           <button
             type="button"
             onClick={handleSnapAndAnalyze}
-            disabled={analyzing}
+            disabled={busy}
             className="flex-1 flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-potato-500 hover:bg-potato-600 active:scale-[0.98] text-white text-xs font-semibold shadow-md transition disabled:opacity-50"
           >
             {analyzing ? (
@@ -487,8 +639,8 @@ export function VisionCompanionHUD({
 
           <button
             type="button"
-            onClick={() => fileInputRef.current?.click()}
-            disabled={analyzing}
+            onClick={openUploadPicker}
+            disabled={busy}
             className="flex items-center justify-center gap-1.5 py-2 px-3 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 text-white text-xs font-semibold transition disabled:opacity-50"
           >
             <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -507,24 +659,27 @@ export function VisionCompanionHUD({
           />
         </div>
 
-        {uploadPreview && (
+        {uploadInterrupted && (
+          <p className="text-[10px] text-amber-300/90 leading-snug" role="status">
+            Upload was interrupted. Please choose the image again.
+          </p>
+        )}
+
+        {uploadFile && (
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={handleAnalyzeUpload}
-              disabled={analyzing || !uploadBase64}
+              disabled={busy || !uploadFile}
               className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition disabled:opacity-50"
             >
-              Analyze uploaded image
+              {preparingUpload ? 'Processing image…' : 'Analyze uploaded image'}
             </button>
             <button
               type="button"
-              onClick={() => {
-                setUploadPreview(null);
-                setUploadBase64(null);
-                setUploadError(null);
-              }}
-              className="py-1.5 px-3 rounded-lg bg-white/10 hover:bg-white/20 border border-white/20 text-white text-[11px] transition"
+              onClick={clearUpload}
+              disabled={busy}
+              className="py-1.5 px-3 rounded-lg bg-white/10 hover:bg-white/20 border border-white/20 text-white text-[11px] transition disabled:opacity-50"
             >
               Clear
             </button>

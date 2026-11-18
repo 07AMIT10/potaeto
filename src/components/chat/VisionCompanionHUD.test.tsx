@@ -1,7 +1,7 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
-import { VisionCompanionHUD } from './VisionCompanionHUD';
+import { VisionCompanionHUD, VISION_UPLOAD_PENDING_KEY } from './VisionCompanionHUD';
 import { captureScreen } from '@/lib/vision/screen';
 import { MAX_UPLOAD_BYTES } from '@/lib/vision/image';
 
@@ -71,16 +71,108 @@ function makeImageFile(name = 'desk.png') {
   return new File([new Uint8Array([137, 80, 78, 71])], name, { type: 'image/png' });
 }
 
+function makeBitmap(width: number, height: number) {
+  return {
+    width,
+    height,
+    close: vi.fn(),
+  } as unknown as ImageBitmap;
+}
+
+const originalMediaDevices = Object.getOwnPropertyDescriptor(navigator, 'mediaDevices');
+const originalCreateObjectURL = Object.getOwnPropertyDescriptor(URL, 'createObjectURL');
+const originalRevokeObjectURL = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL');
+
+function installObjectUrlMock() {
+  let counter = 0;
+  const create = vi.fn(() => `blob:vision-upload-${++counter}`);
+  const revoke = vi.fn();
+  Object.defineProperty(URL, 'createObjectURL', {
+    value: create,
+    configurable: true,
+    writable: true,
+  });
+  Object.defineProperty(URL, 'revokeObjectURL', {
+    value: revoke,
+    configurable: true,
+    writable: true,
+  });
+  return { create, revoke };
+}
+
+function installCanvasMock(dataUrl = 'data:image/jpeg;base64,VVBMT0FERUQ=') {
+  const drawImage = vi.fn();
+  const toDataURL = vi.fn(() => dataUrl);
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+    drawImage,
+  } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockImplementation(toDataURL);
+  return { drawImage, toDataURL };
+}
+
+function installCameraMock() {
+  const track = { stop: vi.fn() };
+  const stream = {
+    active: true,
+    getTracks: () => [track],
+  } as unknown as MediaStream;
+  const getUserMedia = vi.fn().mockResolvedValue(stream);
+  Object.defineProperty(navigator, 'mediaDevices', {
+    configurable: true,
+    value: {
+      enumerateDevices: vi.fn().mockResolvedValue([]),
+      getUserMedia,
+    },
+  });
+  if (!Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'srcObject')) {
+    Object.defineProperty(HTMLMediaElement.prototype, 'srcObject', {
+      configurable: true,
+      writable: true,
+      value: null,
+    });
+  }
+  vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
+  return { track, stream, getUserMedia };
+}
+
+let createImageBitmapMock: ReturnType<typeof vi.fn>;
+
 describe('VisionCompanionHUD', () => {
   beforeEach(() => {
     cleanup();
     vi.clearAllMocks();
     localStorage.clear();
+    sessionStorage.clear();
     vi.mocked(captureScreen).mockResolvedValue('data:image/png;base64,U0NSRUVO');
+    installObjectUrlMock();
+    createImageBitmapMock = vi.fn(async (_source, options?: ImageBitmapOptions) =>
+      options?.resizeWidth ? makeBitmap(1600, 600) : makeBitmap(3200, 1200),
+    );
+    vi.stubGlobal('createImageBitmap', createImageBitmapMock);
   });
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    if (originalMediaDevices) {
+      Object.defineProperty(navigator, 'mediaDevices', originalMediaDevices);
+    } else {
+      // @ts-expect-error test cleanup of an optional browser API
+      delete navigator.mediaDevices;
+    }
+    if (originalCreateObjectURL) {
+      Object.defineProperty(URL, 'createObjectURL', originalCreateObjectURL);
+    } else {
+      // @ts-expect-error test cleanup of an optional browser API
+      delete URL.createObjectURL;
+    }
+    if (originalRevokeObjectURL) {
+      Object.defineProperty(URL, 'revokeObjectURL', originalRevokeObjectURL);
+    } else {
+      // @ts-expect-error test cleanup of an optional browser API
+      delete URL.revokeObjectURL;
+    }
   });
 
   it('does not render when isOpen is false', () => {
@@ -103,11 +195,10 @@ describe('VisionCompanionHUD', () => {
     );
 
     expect(screen.getByTestId('vision-companion-hud')).toBeDefined();
-    expect(screen.getByText(/Po Vision HUD/i)).toBeDefined();
     expect(screen.getByText(/Snap & Analyze/i)).toBeDefined();
     expect(screen.getByText(/Upload image/i)).toBeDefined();
     expect(screen.getByLabelText('Upload image')).toBeDefined();
-    expect(screen.getByPlaceholderText(/Vision instruction for Po/i)).toBeDefined();
+    expect(screen.getByPlaceholderText(/Vision instruction/i)).toBeDefined();
   });
 
   it('calls onClose when close button is clicked', () => {
@@ -242,9 +333,36 @@ describe('VisionCompanionHUD', () => {
     });
   });
 
-  it('uploads an image, previews it, and analyzes through the same path', async () => {
+  it('previews a selected file with an object URL and defers reading until Analyze', async () => {
+    const readAsDataUrl = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+    const calls = installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    const file = makeImageFile();
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [file] },
+    });
+
+    const preview = await screen.findByTestId('upload-preview');
+    expect(preview.getAttribute('src')).toMatch(/^blob:/);
+    expect(readAsDataUrl).not.toHaveBeenCalled();
+    expect(createImageBitmapMock).not.toHaveBeenCalled();
+    expect(calls.some(([url]) => url.includes('/vision/analyze'))).toBe(false);
+  });
+
+  it('downscales and sends bounded base64 on Analyze, then releases the preview', async () => {
     const handleAnalyze = vi.fn();
     const calls = installFetch();
+    const { revoke } = { revoke: URL.revokeObjectURL as unknown as ReturnType<typeof vi.fn> };
+    const canvas = installCanvasMock();
+
+    let resolveBitmap: (bitmap: ImageBitmap) => void = () => {};
+    createImageBitmapMock.mockReturnValueOnce(
+      new Promise<ImageBitmap>((resolve) => {
+        resolveBitmap = resolve;
+      }),
+    );
 
     render(
       <VisionCompanionHUD
@@ -254,14 +372,19 @@ describe('VisionCompanionHUD', () => {
       />
     );
 
-    const input = screen.getByLabelText('Upload image');
-    fireEvent.change(input, { target: { files: [makeImageFile()] } });
-
-    await waitFor(() => {
-      expect(screen.getByTestId('upload-preview')).toBeDefined();
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile()] },
     });
+    const preview = await screen.findByTestId('upload-preview');
+    const previewUrl = preview.getAttribute('src');
 
     fireEvent.click(screen.getByText(/Analyze uploaded image/i));
+
+    const processing = await screen.findByRole('button', { name: /Processing image/i });
+    expect(processing).toBeDisabled();
+    expect(handleAnalyze).not.toHaveBeenCalled();
+
+    resolveBitmap(makeBitmap(1600, 600));
 
     await waitFor(() => {
       expect(handleAnalyze).toHaveBeenCalledWith(
@@ -274,8 +397,47 @@ describe('VisionCompanionHUD', () => {
     const analyzeCall = calls.find(([url]) => url.includes('/vision/analyze'));
     expect(analyzeCall).toBeDefined();
     const body = JSON.parse(String(analyzeCall![1]?.body));
-    expect(body.image_base64).toBeTruthy();
+    expect(body.image_base64).toBe('VVBMT0FERUQ=');
     expect(body.image_base64.startsWith('data:')).toBe(false);
+
+    expect(canvas.toDataURL).toHaveBeenCalledWith('image/jpeg', 0.85);
+    expect(canvas.drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 1600, 600);
+    expect(revoke).toHaveBeenCalledWith(previewUrl);
+    expect(screen.queryByTestId('upload-preview')).toBeNull();
+    expect(screen.queryByText(/Analyze uploaded image/i)).toBeNull();
+    expect(screen.getByText(/Identified a silver laptop and coffee cup on table/i)).toBeDefined();
+  });
+
+  it('releases the preview and shows an error when an upload cannot be decoded', async () => {
+    const calls = installFetch();
+    const revoke = URL.revokeObjectURL as unknown as ReturnType<typeof vi.fn>;
+    createImageBitmapMock.mockRejectedValue(new Error('bad data'));
+    class FailingImage {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      naturalWidth = 0;
+      naturalHeight = 0;
+      set src(_value: string) {
+        queueMicrotask(() => this.onerror?.());
+      }
+    }
+    vi.stubGlobal('Image', FailingImage);
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile('broken.png')] },
+    });
+    const preview = await screen.findByTestId('upload-preview');
+
+    fireEvent.click(screen.getByText(/Analyze uploaded image/i));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/Could not decode this image/i);
+    });
+    expect(revoke).toHaveBeenCalledWith(preview.getAttribute('src'));
+    expect(screen.queryByTestId('upload-preview')).toBeNull();
+    expect(calls.some(([url]) => url.includes('/vision/analyze'))).toBe(false);
   });
 
   it('rejects non-image uploads with a visible error', async () => {
@@ -308,5 +470,78 @@ describe('VisionCompanionHUD', () => {
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent(/max 8 MB/i);
     });
+  });
+
+  it('revokes the preview URL and stops the camera when the HUD closes', async () => {
+    const { track } = installCameraMock();
+    const { revoke } = {
+      revoke: URL.revokeObjectURL as unknown as ReturnType<typeof vi.fn>,
+    };
+    installFetch();
+
+    const { rerender } = render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => expect(track.stop).not.toHaveBeenCalled());
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile()] },
+    });
+    const preview = await screen.findByTestId('upload-preview');
+
+    rerender(<VisionCompanionHUD isOpen={false} onClose={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(revoke).toHaveBeenCalledWith(preview.getAttribute('src'));
+    });
+    expect(track.stop).toHaveBeenCalled();
+  });
+
+  it('revokes the preview URL and stops the camera on unmount', async () => {
+    const { track, stream } = installCameraMock();
+    const { revoke } = {
+      revoke: URL.revokeObjectURL as unknown as ReturnType<typeof vi.fn>,
+    };
+    installFetch();
+
+    const { unmount } = render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+    const video = screen.getByTestId('hud-video-element') as HTMLVideoElement;
+
+    await waitFor(() => expect(video.srcObject).toBe(stream));
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile()] },
+    });
+    const preview = await screen.findByTestId('upload-preview');
+
+    unmount();
+
+    expect(revoke).toHaveBeenCalledWith(preview.getAttribute('src'));
+    expect(track.stop).toHaveBeenCalled();
+    expect(video.srcObject).toBeNull();
+  });
+
+  it('flags a pending picker and clears it when a selection arrives', async () => {
+    installFetch();
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    fireEvent.click(screen.getByText(/Upload image/i));
+    expect(sessionStorage.getItem(VISION_UPLOAD_PENDING_KEY)).toBe('1');
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile()] },
+    });
+
+    expect(sessionStorage.getItem(VISION_UPLOAD_PENDING_KEY)).toBeNull();
+  });
+
+  it('shows a recovery notice when a previous upload was interrupted', async () => {
+    installFetch();
+    sessionStorage.setItem(VISION_UPLOAD_PENDING_KEY, '1');
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    expect(
+      await screen.findByText(/Upload was interrupted\. Please choose the image again\./i),
+    ).toBeDefined();
   });
 });
