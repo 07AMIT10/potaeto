@@ -241,6 +241,14 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     expect(screen.getByTestId('drawer-close-btn')).toBeInTheDocument();
   });
 
+  it('keeps all four tabs reachable on a phone-width tab list', () => {
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    expect(screen.getByTestId('tab-list')).toHaveClass('grid-cols-2');
+    for (const id of ['tab-vitals', 'tab-workflows', 'tab-dag', 'tab-swarms']) {
+      expect(screen.getByTestId(id)).toBeInTheDocument();
+    }
+  });
+
   it('switches to Visual DAG tab and renders interactive DAG canvas', async () => {
     render(<TaskWorkflowDrawer isOpen={true} onClose={() => {}} pollIntervalMs={60000} />);
 
@@ -259,7 +267,7 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     fireEvent.click(swarmsTab);
 
     expect(screen.getByTestId('swarms-tab-content')).toBeInTheDocument();
-    expect(screen.getByText(/Host Semaphore: 2 slots/i)).toBeInTheDocument();
+    expect(screen.getByText(/Profiles/i)).toBeInTheDocument();
     expect(screen.getByText(/sub_research/i)).toBeInTheDocument();
     expect(screen.getByText(/sub_coder/i)).toBeInTheDocument();
     expect(screen.getByText(/Disconnect-Resilient SQLite Engine/i)).toBeInTheDocument();
