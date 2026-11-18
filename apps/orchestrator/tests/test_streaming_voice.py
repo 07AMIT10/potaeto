@@ -330,3 +330,103 @@ def test_http_stream_tts_accepts_request_id(client: TestClient, tmp_path: Path) 
     )
     assert response.status_code == 200
     assert response.headers["x-request-id"] == "req-5f2a"
+
+
+# ---------------------------------------------------------------------------
+# 7. Engine identity and parameter forwarding on the streaming route
+# ---------------------------------------------------------------------------
+
+
+def test_stream_tts_routes_piper_to_a_piper_manager(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Piper request must not reuse a Kokoro manager while claiming Piper."""
+    from app.voice.kokoro_tts import KokoroTts
+    from app.voice.parallel_tts import ParallelStreamingTtsManager
+    import app.api.voice as voice_module
+
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("POTAETO_PIPER_MODEL", "dummy.onnx")
+    voice_module._parallel_managers.clear()
+    voice_module._tts_manager = ParallelStreamingTtsManager(
+        engine=KokoroTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
+    )
+    requested_engines: list[str] = []
+    real_get = voice_module.get_parallel_tts_manager
+
+    def recording_get(engine: str = "kokoro") -> ParallelStreamingTtsManager:
+        requested_engines.append(engine)
+        return real_get(engine)
+
+    monkeypatch.setattr(voice_module, "get_parallel_tts_manager", recording_get)
+    try:
+        response = client.post(
+            "/v1/voice/stream/tts",
+            json={"text": "Hello Piper stream. Second sentence.", "engine": "piper", "speed": 1.2},
+        )
+        assert response.status_code == 200
+        assert response.headers["x-tts-engine"] == "piper"
+        assert response.headers["x-audio-rate"] == "16000"
+        assert "piper" in requested_engines
+        assert len(response.content) > 0
+    finally:
+        voice_module._tts_manager = None
+        voice_module._parallel_managers.clear()
+
+
+def test_stream_tts_forwards_speed_to_the_parallel_manager(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``request.speed`` reaches ``stream_text_chunks`` on the streaming route."""
+    from app.voice.parallel_tts import ParallelStreamingTtsManager
+    import app.api.voice as voice_module
+
+    captured: dict[str, object] = {}
+
+    class _Engine:
+        engine_name = "kokoro"
+        sample_rate = 24000
+
+    class _Manager(ParallelStreamingTtsManager):
+        def __init__(self) -> None:
+            self.engine = _Engine()  # type: ignore[assignment]
+
+        async def stream_text_chunks(self, text, **kwargs):  # type: ignore[override]
+            captured.update(kwargs)
+            yield "Hello speed.", b"\x00\x00" * 8
+
+    monkeypatch.setattr(voice_module, "get_parallel_tts_manager", lambda engine="kokoro": _Manager())
+    response = client.post(
+        "/v1/voice/stream/tts",
+        json={"text": "Hello speed.", "engine": "kokoro", "speed": 1.35},
+    )
+    assert response.status_code == 200
+    assert captured["speed"] == pytest.approx(1.35)
+    assert "is_disconnected" in captured
+
+
+def test_stream_tts_engine_header_reflects_the_real_engine(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The header reports the engine that actually synthesizes, including fallback."""
+    from app.voice.parallel_tts import ParallelStreamingTtsManager
+    import app.api.voice as voice_module
+
+    class _Engine:
+        engine_name = "fallback"
+        sample_rate = 24000
+
+    class _Manager(ParallelStreamingTtsManager):
+        def __init__(self) -> None:
+            self.engine = _Engine()  # type: ignore[assignment]
+
+        async def stream_text_chunks(self, text, **kwargs):  # type: ignore[override]
+            yield "Tone only.", b"\x00\x00" * 8
+
+    monkeypatch.setattr(voice_module, "get_parallel_tts_manager", lambda engine="kokoro": _Manager())
+    response = client.post(
+        "/v1/voice/stream/tts",
+        json={"text": "Tone only.", "engine": "kokoro"},
+    )
+    assert response.status_code == 200
+    assert response.headers["x-tts-engine"] == "fallback"

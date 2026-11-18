@@ -128,6 +128,11 @@ class SuperTonicTts:
         """Load and return custom voice style configuration."""
         return load_style_file(style_path_or_dict)
 
+    @property
+    def engine_name(self) -> str:
+        """``supertonic`` when a model loaded, otherwise the synthetic fallback."""
+        return "supertonic" if (self._supertonic is not None or self._session is not None) else "fallback"
+
     @staticmethod
     def compute_cache_key(
         text: str,

@@ -68,6 +68,11 @@ class PiperTts:
         raw = f"{voice}:{text}".encode()
         return hashlib.sha256(raw).hexdigest()
 
+    @property
+    def engine_name(self) -> str:
+        """Identity reported in ``X-TTS-Engine`` for the Piper synth path."""
+        return "piper"
+
     def synthesize(self, text: str, voice: str = "en_US-lessac-medium") -> str:
         """Synthesize text to a WAV audio file, returning the file path.
 
