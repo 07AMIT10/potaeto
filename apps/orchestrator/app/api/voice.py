@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import tempfile
+import time
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -22,17 +23,19 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.voice.duplex import DuplexSession
-from app.voice.kokoro_tts import DEFAULT_VOICE, KokoroTts
+from app.voice.kokoro_tts import DEFAULT_VOICE, KokoroTts, log_engine_report
 from app.voice.parallel_tts import (
     ClausePrioritySentenceSplitter,
     ParallelStreamingTtsManager,
+    compute_engine_cache_key,
     synthesize_parallel,
 )
 from app.voice.streaming_stt import StreamingSttManager
 from app.voice.streaming_tts import StreamingTtsManager
 from app.voice.stt import WhisperStt
 from app.voice.supertonic_tts import SuperTonicTts
-from app.voice.tts import PiperTts
+from app.voice.tts import PiperTts, sanitize_speech_text
+
 
 logger = logging.getLogger(__name__)
 
@@ -158,40 +161,109 @@ def resolve_engine(request: SynthesizeRequest, fallback_manager: Any = None) -> 
     return engine_name, resolved_voice, sample_rate
 
 
+def _engine_label(engine_name: str, engine_obj: Any) -> str:
+    """Human-readable engine identity for the ``X-TTS-Engine`` header/logs."""
+    if engine_name == "supertonic":
+        return "supertonic"
+    if engine_name == "piper":
+        return "piper"
+    label = getattr(engine_obj, "engine_name", "kokoro")
+    return label if label in {"kokoro", "piper", "fallback"} else "fallback"
+
+
+def _engine_cache_hit(
+    engine_obj: Any,
+    text: str,
+    voice: str | None,
+    speed: float,
+    steps: int,
+) -> bool:
+    """Check the engine's disk cache before synthesizing (best-effort)."""
+    try:
+        clean_text = sanitize_speech_text(text).strip() or "..."
+        key = compute_engine_cache_key(engine_obj, clean_text, voice, speed, steps=steps)
+        cache_dir = Path(getattr(engine_obj, "cache_dir", "data/audio_cache"))
+        return (cache_dir / f"{key}.wav").exists()
+    except Exception:  # noqa: BLE001 - instrumentation must never break a request
+        return False
+
+
+def _tts_response_headers(
+    engine_obj: Any,
+    engine_label: str,
+    text: str,
+    cache_hit: bool,
+    synth_ms: float,
+) -> dict[str, str]:
+    """Build cache/timing/engine headers shared by the synth and stream routes."""
+    words = len(sanitize_speech_text(text).split())
+    return {
+        "Server-Timing": f"synth;dur={synth_ms:.1f}",
+        "X-TTS-Engine": engine_label,
+        "X-TTS-Cache": "hit" if cache_hit else "miss",
+        "X-TTS-Words": str(words),
+        "X-TTS-Model-Loaded": "1" if getattr(engine_obj, "model_loaded", False) else "0",
+    }
+
+
+def log_tts_engine_report() -> None:
+    """Log the active TTS engine identity at startup (never logs user text)."""
+    log_engine_report(get_kokoro_tts())
+
+
 @router.post("/synthesize")
 def synthesize(request: SynthesizeRequest) -> FileResponse:
     """Synthesize text to speech using Kokoro, SuperTonic, or Piper TTS with SHA-256 hash caching and parallel sentence synthesis."""
+    started = time.perf_counter()
     engine_name, voice, sample_rate = resolve_engine(request, fallback_manager=_tts_manager)
     speed = request.speed or 1.0
+    steps = request.steps if request.steps is not None else 2
     use_parallel = request.parallel is not False
 
     if use_parallel:
         parallel_mgr = get_parallel_tts_manager(engine=engine_name)
+        engine_obj: Any = parallel_mgr.engine
+        cache_hit = parallel_mgr.is_cached(request.text, voice=voice, speed=speed, steps=steps)
         if engine_name == "supertonic":
-            steps = request.steps if request.steps is not None else 2
-            wav_path = parallel_mgr.synthesize_parallel(request.text, voice=voice, speed=speed, steps=steps)
+            wav_path = parallel_mgr.synthesize_parallel(
+                request.text, voice=voice, speed=speed, steps=steps
+            )
         else:
             wav_path = parallel_mgr.synthesize_parallel(request.text, voice=voice, speed=speed)
     elif engine_name == "piper":
-        engine_p = get_tts()
-        wav_path = engine_p.synthesize(request.text, voice=voice)
+        engine_obj = get_tts()
+        cache_hit = _engine_cache_hit(engine_obj, request.text, voice, speed, steps)
+        wav_path = engine_obj.synthesize(request.text, voice=voice)
     elif engine_name == "supertonic":
-        engine_st = get_supertonic_tts()
-        steps = request.steps if request.steps is not None else 2
-        wav_path = engine_st.synthesize(request.text, style=voice, steps=steps, speed=speed)
+        engine_obj = get_supertonic_tts()
+        cache_hit = _engine_cache_hit(engine_obj, request.text, voice, speed, steps)
+        wav_path = engine_obj.synthesize(request.text, style=voice, steps=steps, speed=speed)
     else:
-        engine_k = get_kokoro_tts()
-        wav_path = engine_k.synthesize(request.text, voice=voice, speed=speed)
+        engine_obj = get_kokoro_tts()
+        cache_hit = _engine_cache_hit(engine_obj, request.text, voice, speed, steps)
+        wav_path = engine_obj.synthesize(request.text, voice=voice, speed=speed)
+
+    synth_ms = (time.perf_counter() - started) * 1000.0
+    headers = {
+        "X-Audio-Rate": sample_rate,
+        "X-Audio-Channels": "1",
+        "X-Audio-Format": "s16le",
+    }
+    headers.update(
+        _tts_response_headers(
+            engine_obj,
+            _engine_label(engine_name, engine_obj),
+            request.text,
+            cache_hit,
+            synth_ms,
+        )
+    )
 
     return FileResponse(
         wav_path,
         media_type="audio/wav",
         filename=Path(wav_path).name,
-        headers={
-            "X-Audio-Rate": sample_rate,
-            "X-Audio-Channels": "1",
-            "X-Audio-Format": "s16le",
-        },
+        headers=headers,
     )
 
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import re
 import wave
@@ -16,6 +17,42 @@ from app.voice.kokoro_tts import KokoroTts, write_wav_file
 from app.voice.tts import sanitize_speech_text
 
 logger = logging.getLogger(__name__)
+
+MAX_SYNTH_WORDS = 18
+MIN_SYNTH_WORDS = 3
+
+
+def compute_engine_cache_key(
+    engine: Any,
+    clean_text: str,
+    voice: str | dict[str, float] | None = None,
+    speed: float = 1.0,
+    **kwargs: Any,
+) -> str:
+    """Return the disk-cache key an engine will use for this request.
+
+    Engines expose different ``compute_cache_key`` signatures (Kokoro takes
+    speed, Piper does not, SuperTonic takes a style id and step count). Inspect
+    the signature instead of guessing so the cache-hit header is truthful.
+    """
+    if hasattr(engine, "compute_cache_key"):
+        try:
+            key_fn = engine.compute_cache_key
+            params = inspect.signature(key_fn).parameters
+            if "style_id" in params:
+                steps = kwargs.get("steps", 2)
+                style_cfg = engine.load_style(voice) if hasattr(engine, "load_style") else None
+                style_id = (
+                    style_cfg.get("style_name", "default") if isinstance(style_cfg, dict) else "default"
+                )
+                return str(key_fn(clean_text, style_id, steps, speed))
+            if "speed" in params:
+                return str(key_fn(clean_text, voice, speed))
+            return str(key_fn(clean_text, voice))
+        except Exception:  # noqa: BLE001 - fall back to a deterministic key
+            logger.debug("Falling back to generic cache key for %s", type(engine).__name__)
+    v_str = str(voice or "default")
+    return hashlib.sha256(f"{v_str}:{speed:.2f}:{clean_text}".encode()).hexdigest()
 
 
 class ClausePrioritySentenceSplitter:
@@ -212,6 +249,31 @@ class ParallelStreamingTtsManager:
         # 4. Minimal valid fallback PCM silence
         return b"\x00\x00" * int(self.sample_rate * 0.2)
 
+    def cache_path_for(
+        self,
+        text: str,
+        voice: str | dict[str, float] | None = None,
+        speed: float = 1.0,
+        **kwargs: Any,
+    ) -> Path:
+        """Return the cache file path this manager would use for the text."""
+        clean_text = sanitize_speech_text(text).strip() or "..."
+        key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
+        return self.cache_dir / f"{key}.wav"
+
+    def is_cached(
+        self,
+        text: str,
+        voice: str | dict[str, float] | None = None,
+        speed: float = 1.0,
+        **kwargs: Any,
+    ) -> bool:
+        """True when a previous request already wrote this text to the cache."""
+        try:
+            return self.cache_path_for(text, voice=voice, speed=speed, **kwargs).exists()
+        except Exception:  # noqa: BLE001 - probes must never break synthesis
+            return False
+
     def synthesize_parallel(
         self,
         text: str,
@@ -232,21 +294,7 @@ class ParallelStreamingTtsManager:
             clean_text = "..."
 
         # 1. Full-text cache lookup
-        if hasattr(self.engine, "compute_cache_key"):
-            try:
-                if hasattr(self.engine, "load_style"):
-                    steps = kwargs.get("steps", 2)
-                    style_id = voice if isinstance(voice, str) else "default"
-                    cache_key = self.engine.compute_cache_key(clean_text, style_id, steps, speed)
-                else:
-                    cache_key = self.engine.compute_cache_key(clean_text, voice, speed)
-            except Exception:
-                v_str = str(voice or "default")
-                cache_key = hashlib.sha256(f"{v_str}:{speed:.2f}:{clean_text}".encode()).hexdigest()
-        else:
-            v_str = str(voice or "default")
-            cache_key = hashlib.sha256(f"{v_str}:{speed:.2f}:{clean_text}".encode()).hexdigest()
-
+        cache_key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
         output_file = self.cache_dir / f"{cache_key}.wav"
         if output_file.exists():
             logger.debug("synthesize_parallel cache hit for key %s", cache_key)

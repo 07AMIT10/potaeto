@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import logging
 import math
 import re
 import shutil
 import struct
 import threading
+import time
 import wave
 from pathlib import Path
 from typing import Any
@@ -179,6 +181,21 @@ def write_wav_file(path: Path | str, pcm_bytes: bytes, sample_rate: int = SAMPLE
         wf.writeframes(pcm_bytes)
 
 
+def wav_bytes(pcm_bytes: bytes, sample_rate: int = SAMPLE_RATE) -> bytes:
+    """Wrap raw 16-bit mono PCM bytes in a WAV container held in memory.
+
+    Used by the HTTP layer so a synthesized reply can be returned without
+    re-reading the cached file from disk.
+    """
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buffer.getvalue()
+
+
 class KokoroTts:
     """Kokoro-82M Text-to-Speech Engine with 24kHz Studio Synthesis and Voice Blending."""
 
@@ -222,13 +239,46 @@ class KokoroTts:
         self._kokoro: Any = None
         self._voice_lock = threading.Lock()
         self._voice_cache: dict[str, Any] = {}
+        self.kokoro_available = False
+        init_started = time.perf_counter()
         self._init_engine()
+        self.load_ms = (time.perf_counter() - init_started) * 1000.0
+
+    @property
+    def model_loaded(self) -> bool:
+        """True when the Kokoro ONNX model is resident in this process."""
+        return self._kokoro is not None
+
+    @property
+    def engine_name(self) -> str:
+        """Identity of the engine that will synthesize audio.
+
+        ``kokoro`` when the ONNX model loaded, ``piper`` when the Piper binary
+        and model are present, otherwise ``fallback`` (synthetic test tone).
+        """
+        if self.model_loaded:
+            return "kokoro"
+        if self._piper_ready():
+            return "piper"
+        return "fallback"
+
+    def _piper_ready(self) -> bool:
+        """Cheap check for a usable Piper binary and model on disk."""
+        try:
+            from app.voice.tts import PiperTts
+
+            custom_piper = Path.home() / "potaeto/bin/piper"
+            has_binary = shutil.which("piper") is not None or custom_piper.exists()
+            return bool(has_binary and PiperTts().model_path.exists())
+        except Exception:  # noqa: BLE001 - availability probe must never raise
+            return False
 
     def _init_engine(self) -> None:
         """Initialize Kokoro ONNX model if installed and model files exist."""
         if _HAS_KOKORO_ONNX and self.model_path.exists() and self.voices_path.exists():
             try:
                 self._kokoro = Kokoro(str(self.model_path), str(self.voices_path))
+                self.kokoro_available = True
                 # Pre-cache voice style arrays in memory to prevent NpzFile zip concurrency race
                 with self._voice_lock:
                     if hasattr(self._kokoro, "voices"):
@@ -376,3 +426,19 @@ class KokoroTts:
             logger.warning("Piper fallback failed (%s); using fallback PCM", exc)
 
         return generate_fallback_pcm(clean_text, sample_rate=self.sample_rate)
+
+
+def log_engine_report(engine: KokoroTts) -> None:
+    """Emit the one-line TTS engine report used at startup.
+
+    Deliberately logs paths and timings only — never synthesized text or voice
+    content.
+    """
+    logger.info(
+        "tts engine=%s kokoro_available=%s model=%s voices=%s load_ms=%.1f",
+        engine.engine_name,
+        str(engine.kokoro_available).lower(),
+        engine.model_path,
+        engine.voices_path,
+        engine.load_ms,
+    )

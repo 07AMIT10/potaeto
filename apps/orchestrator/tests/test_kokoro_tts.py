@@ -135,6 +135,37 @@ def test_kokoro_onnx_runtime_mock_branch(tmp_path: Path) -> None:
     assert mock_kokoro.create.called
 
 
+def test_synthesize_reports_engine_and_cache(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The synthesize route reports engine identity, timing, and cache state."""
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    import app.api.voice as voice_module
+
+    voice_module._kokoro_tts = None
+    voice_module._tts_manager = None
+    voice_module._parallel_managers.clear()
+
+    payload = {"text": "Hello there", "voice": "af_bella"}
+    try:
+        first = client.post("/v1/voice/synthesize", json=payload)
+        assert first.status_code == 200
+        assert first.headers["X-TTS-Engine"] in {"kokoro", "piper", "supertonic", "fallback"}
+        assert "Server-Timing" in first.headers
+        assert "synth;dur=" in first.headers["Server-Timing"]
+        assert first.headers["X-TTS-Words"] == "2"
+        assert first.headers["X-TTS-Model-Loaded"] in {"0", "1"}
+        assert first.headers["X-TTS-Cache"] in {"hit", "miss"}
+
+        second = client.post("/v1/voice/synthesize", json=payload)
+        assert second.status_code == 200
+        assert second.headers["X-TTS-Cache"] == "hit"
+    finally:
+        voice_module._kokoro_tts = None
+        voice_module._tts_manager = None
+        voice_module._parallel_managers.clear()
+
+
 def test_voice_api_synthesize_kokoro(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test POST /v1/voice/synthesize with Kokoro engine and 24kHz rate header."""
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))

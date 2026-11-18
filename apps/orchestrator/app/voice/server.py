@@ -2,18 +2,37 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.api.voice import log_tts_engine_report
 from app.api.voice import router as voice_router
 from app.config import get_settings
 
+logger = logging.getLogger(__name__)
+
 settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Report the active TTS engine at startup (load time is measured on init)."""
+    try:
+        log_tts_engine_report()
+    except Exception as exc:  # noqa: BLE001 - startup diagnostics must not block
+        logger.warning("Could not report TTS engine at startup: %s", exc)
+    yield
+
 
 app = FastAPI(
     title="Potaeto Voice Subsystem",
     description="Piper TTS and Whisper STT voice worker",
     version="0.1.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
