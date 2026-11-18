@@ -144,9 +144,9 @@ async def _provider_models(
         )
 
     # Stale-while-error fallback: return last cached entries rather than raising error
-    cache = getattr(provider, "_cache", None)
-    if cache is not None and hasattr(cache, "get_stale_snapshot"):
-        snapshot = cache.get_stale_snapshot(name)
+    provider_cache = getattr(provider, "_cache", None)
+    if provider_cache is not None and hasattr(provider_cache, "get_stale_snapshot"):
+        snapshot = provider_cache.get_stale_snapshot(name)
         if snapshot is not None and snapshot.models:
             return snapshot
     if db is not None and name:
