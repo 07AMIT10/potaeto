@@ -35,7 +35,7 @@
 
 **Files:**
 - Create: `apps/orchestrator/app/db/repositories/job_runs.py`
-- Create: `apps/orchestrator/app/db/migrations/0009_job_runs_recovery.sql`
+- Create: `apps/orchestrator/app/db/migrations/0010_job_runs_recovery.sql`
 - Test: `apps/orchestrator/tests/test_job_runs.py`
 
 **Interfaces:**
@@ -88,7 +88,7 @@ Expected: FAIL — module missing.
 
 - [ ] **Step 3: Implement the repo and migration**
 
-`0009_job_runs_recovery.sql`:
+`0010_job_runs_recovery.sql`:
 
 ```sql
 CREATE INDEX IF NOT EXISTS idx_job_runs_job_finished
@@ -106,7 +106,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add apps/orchestrator/app/db/repositories/job_runs.py apps/orchestrator/app/db/migrations/0009_job_runs_recovery.sql apps/orchestrator/tests/test_job_runs.py
+git add apps/orchestrator/app/db/repositories/job_runs.py apps/orchestrator/app/db/migrations/0010_job_runs_recovery.sql apps/orchestrator/tests/test_job_runs.py
 git commit -m "feat(scheduler): add job run repository and index"
 ```
 
