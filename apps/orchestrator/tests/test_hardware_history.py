@@ -355,4 +355,3 @@ def test_history_reads_through_locked_fetch_all(
     assert body["points"][0]["values"]["temp"] == pytest.approx(21.0)
     assert len(calls) == 1
     assert "GROUP BY bucket_start" in calls[0]
-
