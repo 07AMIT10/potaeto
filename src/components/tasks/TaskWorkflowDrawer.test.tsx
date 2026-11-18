@@ -336,6 +336,36 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     expect(handleClose).toHaveBeenCalledTimes(1);
   });
 
+  it('does not close when the tap lands inside the DAG canvas', async () => {
+    const handleClose = vi.fn();
+    client.listDagWorkflows = vi.fn().mockResolvedValue([
+      {
+        id: 'wf1',
+        name: 'Real DAG',
+        description: '',
+        enabled: true,
+        dag: {
+          nodes: [{ id: 'a', type: 'trigger', label: 'Start', position: { x: 20, y: 20 } }],
+          edges: [],
+        },
+      },
+    ]);
+
+    render(<TaskWorkflowDrawer isOpen onClose={handleClose} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-dag'));
+
+    const canvas = await screen.findByTestId('workflow-canvas');
+    fireEvent.pointerDown(canvas, { pointerId: 1, clientX: 10, clientY: 10 });
+    fireEvent.pointerUp(canvas, { pointerId: 1, clientX: 10, clientY: 10 });
+    fireEvent.click(canvas);
+
+    expect(handleClose).not.toHaveBeenCalled();
+
+    // A true backdrop click still dismisses the drawer.
+    fireEvent.click(screen.getByRole('dialog', { name: /potaeto executive center/i }));
+    expect(handleClose).toHaveBeenCalledTimes(1);
+  });
+
   it('renders a single scrollable sheet without the swipe carousel', () => {
     const { container } = render(
       <TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />

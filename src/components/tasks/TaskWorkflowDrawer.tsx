@@ -229,9 +229,11 @@ export function TaskWorkflowDrawer({
     }
   }, [isOpen]);
 
-  // 3. Close on backdrop tap (click inside dialog but outside sheet)
+  // 3. Close only on a true backdrop tap. Native <dialog> retargets the
+  // backdrop click to the dialog element itself; a descendant (including the
+  // DAG canvas, a node, or a scrollbar) must never dismiss the drawer.
   const handleDialogClick = (e: React.MouseEvent<HTMLDialogElement>) => {
-    if (sheetRef.current && !sheetRef.current.contains(e.target as Node)) {
+    if (e.target === dialogRef.current) {
       onClose();
     }
   };
