@@ -74,7 +74,7 @@ beforeEach(() => {
 
   mocks.getMemories.mockResolvedValue([...mockMemories]);
   mocks.retractMemory.mockResolvedValue(undefined);
-  mocks.restoreMemory.mockResolvedValue(undefined);
+  mocks.restoreMemory.mockResolvedValue({ status: 'active', id: 'mem_1', validTo: null });
   mocks.supersedeMemory.mockResolvedValue(undefined);
   mocks.confirmMemory.mockResolvedValue(undefined);
 
@@ -209,5 +209,41 @@ describe('MemoryGovernance', () => {
     });
     expect(await screen.findByText(/in use again/i)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^retract$/i })).not.toBeInTheDocument();
+  });
+
+  it('does not claim an expired restored memory is in use again', async () => {
+    mocks.getMemories.mockResolvedValue([
+      { ...mockMemories[0], status: 'retracted' as const },
+    ]);
+    mocks.restoreMemory.mockResolvedValue({
+      status: 'active',
+      id: 'mem_1',
+      validTo: '2000-01-01 00:00:00',
+    });
+
+    render(<MemoryGovernance />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /put back/i }));
+
+    expect(await screen.findByText(/has expired/i)).toBeInTheDocument();
+    expect(screen.queryByText(/in use again/i)).not.toBeInTheDocument();
+  });
+
+  it('does not claim a superseded restored memory is in use again', async () => {
+    mocks.getMemories.mockResolvedValue([
+      { ...mockMemories[0], status: 'retracted' as const },
+    ]);
+    mocks.restoreMemory.mockResolvedValue({
+      status: 'superseded',
+      id: 'mem_1',
+      validTo: null,
+    });
+
+    render(<MemoryGovernance />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /put back/i }));
+
+    expect(await screen.findByText(/stays superseded/i)).toBeInTheDocument();
+    expect(screen.queryByText(/in use again/i)).not.toBeInTheDocument();
   });
 });

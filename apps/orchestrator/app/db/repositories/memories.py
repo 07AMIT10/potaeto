@@ -242,7 +242,12 @@ class MemoryRepo(BaseRepo):
         match = fts_query(query)
         if not match:
             return []
-        clauses = ["memories_fts MATCH ?", "m.deleted = 0", "m.status = 'active'"]
+        clauses = [
+            "memories_fts MATCH ?",
+            "m.deleted = 0",
+            "m.status = 'active'",
+            "(m.valid_to IS NULL OR datetime(m.valid_to) > datetime('now'))",
+        ]
         params: list[Any] = [match]
         if user_id is not None:
             clauses.append("m.user_id = ?")
@@ -311,6 +316,12 @@ class MemoryRepo(BaseRepo):
         if status is not None:
             filter_clauses.append("m.status = ?")
             filter_params.append(status)
+        if status in (None, "active"):
+            # Retrieval never returns a fact outside its validity window, even
+            # when a restore leaves the row ``active`` but already expired.
+            filter_clauses.append(
+                "(m.valid_to IS NULL OR datetime(m.valid_to) > datetime('now'))"
+            )
         if user_id is not None:
             filter_clauses.append("m.user_id = ?")
             filter_params.append(user_id)

@@ -200,6 +200,46 @@ def test_search_excludes_expired_memories(db):
     assert svc.recall(expired.id).status == "active"
 
 
+def test_hybrid_search_excludes_expired_restored_memory(db):
+    """A restored-but-expired active memory cannot reappear in hybrid search."""
+    svc = MemoryService(db)
+    expired = _add(svc, "Alex used Provider C", valid_to="2000-01-01 00:00:00")
+    current = _add(svc, "Alex uses Provider D", valid_to="2999-01-01 00:00:00")
+
+    # Retract/restore keeps the row active but past its validity window.
+    svc.retract(expired.id)
+    assert svc.restore(expired.id).status == "active"
+
+    repo = MemoryRepo(db)
+    ids = [m.id for m in repo.hybrid_search("Provider", user_id="u1", top_k=10)]
+    assert current.id in ids
+    assert expired.id not in ids
+
+    # The service and API-facing path agree with the repository.
+    service_ids = [m.id for m in svc.hybrid_search("Provider", user_id="u1", top_k=10)]
+    assert current.id in service_ids
+    assert expired.id not in service_ids
+
+
+def test_hybrid_search_fts_fallback_excludes_expired_memory(db, monkeypatch):
+    """The lexical fallback used when embeddings fail keeps the validity filter."""
+    from app.memory import embeddings
+
+    svc = MemoryService(db)
+    expired = _add(svc, "Alex used Provider C", valid_to="2000-01-01 00:00:00")
+    current = _add(svc, "Alex uses Provider D", valid_to="2999-01-01 00:00:00")
+    svc.retract(expired.id)
+    svc.restore(expired.id)
+
+    def _vector_path_unavailable(_text):
+        raise RuntimeError("vector path unavailable")
+
+    monkeypatch.setattr(embeddings, "generate_embedding", _vector_path_unavailable)
+    ids = [m.id for m in MemoryRepo(db).hybrid_search("Provider", user_id="u1")]
+    assert current.id in ids
+    assert expired.id not in ids
+
+
 def test_recall_missing_memory_raises(db):
     with pytest.raises(LookupError):
         MemoryService(db).recall("mem_missing")

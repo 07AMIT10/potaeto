@@ -118,11 +118,12 @@ async def _provider_models(
 ) -> CatalogSnapshot:
     name = getattr(provider, "name", "unknown")
     if refresh:
+        # Only drop the provider's in-memory discovery cache. The persisted
+        # catalog is replaced by ``cache.set`` after a successful fetch, so a
+        # failed refresh still has a stale snapshot to fall back to.
         invalidate = getattr(provider, "invalidate_cache", None)
         if callable(invalidate):
             invalidate()
-        if db is not None and name:
-            CatalogCache(db=db).invalidate(name)
 
     try:
         models = await asyncio.wait_for(provider.list_models(), CATALOG_TIMEOUT_SEC)

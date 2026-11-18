@@ -166,18 +166,31 @@ def restore_memory(
     """Put a retracted memory back; only a retracted memory can be restored."""
     service = MemoryService(db)
     try:
-        restored = service.restore(memory_id)
+        memory = service.recall(memory_id)
     except LookupError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"memory {memory_id} not found",
+            detail="memory not found",
         ) from exc
+    if memory.user_id != ctx.user_id:
+        # Same response as a missing id: never confirm another user's memory
+        # exists (IDOR).
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="memory not found",
+        )
+    try:
+        restored = service.restore(memory)
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=str(exc),
         ) from exc
-    return {"status": restored.status, "id": restored.id}
+    return {
+        "status": restored.status,
+        "id": restored.id,
+        "valid_to": restored.valid_to,
+    }
 
 
 @router.post("/{memory_id}/supersede")

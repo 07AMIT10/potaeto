@@ -4,7 +4,14 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useCore } from '@/components/providers/CoreProvider';
-import type { GraphLink, GraphNode, GraphNodeType, MemoryGraphData } from '@/lib/core/types';
+import { restoreMemoryMessage } from '@/lib/core/memory-restore';
+import type {
+  GraphLink,
+  GraphNode,
+  GraphNodeType,
+  MemoryGraphData,
+  RestoreMemoryResult,
+} from '@/lib/core/types';
 
 export const TYPE_CONFIG: Record<
   GraphNodeType,
@@ -572,15 +579,31 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     setRestoringId(targetId);
     setStatusMessage(null);
     try {
+      let restored: RestoreMemoryResult | null = null;
       if (client?.restoreMemory) {
-        await client.restoreMemory(targetId);
+        restored = await client.restoreMemory(targetId);
       } else {
-        await fetch(`/v1/memory/${encodeURIComponent(targetId)}/restore`, { method: 'POST' });
+        const res = await fetch(`/v1/memory/${encodeURIComponent(targetId)}/restore`, {
+          method: 'POST',
+        });
+        const body = (await res.json().catch(() => null)) as {
+          status?: RestoreMemoryResult['status'];
+          id?: string;
+          valid_to?: string | null;
+          detail?: string;
+        } | null;
+        if (!res.ok) {
+          throw new Error(body?.detail || 'Failed to restore memory');
+        }
+        restored =
+          body?.status && body.id
+            ? { status: body.status, id: body.id, validTo: body.valid_to ?? null }
+            : null;
       }
       const graph = await fetchGraph();
       setData(graph);
       setSelectedNode(graph.nodes.find((n) => n.id === targetId) ?? null);
-      setStatusMessage('Memory is in use again.');
+      setStatusMessage(restoreMemoryMessage(restored));
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to restore memory');
     } finally {
