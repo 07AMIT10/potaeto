@@ -1,0 +1,134 @@
+{
+  "engine": "kokoro",
+  "kokoro_available": true,
+  "model": "kokoro-v1.0.onnx",
+  "voices": "voices-v1.0.bin",
+  "engine_load_ms": 737.1,
+  "engine_reported_load_ms": 736.94,
+  "sample_rate": 24000,
+  "voice": null,
+  "speed": 1.0,
+  "words": {
+    "3": {
+      "cold_cache_miss_ms": 687.75,
+      "warm_cache_hit_ms": {
+        "p50": 0.1,
+        "p95": 0.18,
+        "mean": 0.12,
+        "min": 0.08,
+        "max": 0.18
+      },
+      "uncached_synthesis_ms": {
+        "p50": 669.31,
+        "p95": 692.36,
+        "mean": 676.48,
+        "min": 667.78,
+        "max": 692.36
+      }
+    },
+    "8": {
+      "cold_cache_miss_ms": 1241.1,
+      "warm_cache_hit_ms": {
+        "p50": 0.11,
+        "p95": 0.16,
+        "mean": 0.12,
+        "min": 0.09,
+        "max": 0.16
+      },
+      "uncached_synthesis_ms": {
+        "p50": 1256.75,
+        "p95": 1257.19,
+        "mean": 1253.44,
+        "min": 1246.38,
+        "max": 1257.19
+      }
+    },
+    "15": {
+      "cold_cache_miss_ms": 2055.04,
+      "warm_cache_hit_ms": {
+        "p50": 0.11,
+        "p95": 0.21,
+        "mean": 0.14,
+        "min": 0.1,
+        "max": 0.21
+      },
+      "uncached_synthesis_ms": {
+        "p50": 2299.63,
+        "p95": 2976.28,
+        "mean": 2452.37,
+        "min": 2081.2,
+        "max": 2976.28
+      }
+    },
+    "30": {
+      "cold_cache_miss_ms": 5315.44,
+      "warm_cache_hit_ms": {
+        "p50": 0.26,
+        "p95": 0.37,
+        "mean": 0.29,
+        "min": 0.23,
+        "max": 0.37
+      },
+      "uncached_synthesis_ms": {
+        "p50": 5236.19,
+        "p95": 5284.7,
+        "mean": 5236.53,
+        "min": 5188.69,
+        "max": 5284.7
+      }
+    },
+    "60": {
+      "cold_cache_miss_ms": 9885.7,
+      "warm_cache_hit_ms": {
+        "p50": 0.32,
+        "p95": 0.42,
+        "mean": 0.34,
+        "min": 0.3,
+        "max": 0.42
+      },
+      "uncached_synthesis_ms": {
+        "p50": 9886.74,
+        "p95": 10019.5,
+        "mean": 9921.69,
+        "min": 9858.81,
+        "max": 10019.5
+      }
+    }
+  },
+  "concurrency": {
+    "1": {
+      "requests": 3,
+      "wall_ms": 14553.63,
+      "latency_ms": {
+        "p50": 4840.96,
+        "p95": 4925.05,
+        "mean": 4850.83,
+        "min": 4786.48,
+        "max": 4925.05
+      }
+    },
+    "2": {
+      "requests": 3,
+      "wall_ms": 13633.11,
+      "latency_ms": {
+        "p50": 8748.58,
+        "p95": 9067.21,
+        "mean": 7566.24,
+        "min": 4882.94,
+        "max": 9067.21
+      }
+    },
+    "3": {
+      "requests": 3,
+      "wall_ms": 12526.26,
+      "latency_ms": {
+        "p50": 12511.81,
+        "p95": 12524.34,
+        "mean": 11914.81,
+        "min": 10708.29,
+        "max": 12524.34
+      }
+    }
+  },
+  "ttfa_note": "Direct-engine benchmark: synthesize_pcm latency is a TTFA proxy for one capped clause. Streaming TTFA on the phone also depends on network and client buffering."
+}
