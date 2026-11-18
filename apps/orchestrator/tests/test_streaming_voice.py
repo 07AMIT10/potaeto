@@ -341,9 +341,9 @@ def test_stream_tts_routes_piper_to_a_piper_manager(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Piper request must not reuse a Kokoro manager while claiming Piper."""
+    import app.api.voice as voice_module
     from app.voice.kokoro_tts import KokoroTts
     from app.voice.parallel_tts import ParallelStreamingTtsManager
-    import app.api.voice as voice_module
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("POTAETO_PIPER_MODEL", "dummy.onnx")
@@ -378,8 +378,8 @@ def test_stream_tts_forwards_speed_to_the_parallel_manager(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``request.speed`` reaches ``stream_text_chunks`` on the streaming route."""
-    from app.voice.parallel_tts import ParallelStreamingTtsManager
     import app.api.voice as voice_module
+    from app.voice.parallel_tts import ParallelStreamingTtsManager
 
     captured: dict[str, object] = {}
 
@@ -409,8 +409,8 @@ def test_stream_tts_engine_header_reflects_the_real_engine(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The header reports the engine that actually synthesizes, including fallback."""
-    from app.voice.parallel_tts import ParallelStreamingTtsManager
     import app.api.voice as voice_module
+    from app.voice.parallel_tts import ParallelStreamingTtsManager
 
     class _Engine:
         engine_name = "fallback"

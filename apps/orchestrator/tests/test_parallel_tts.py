@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+
 from app.voice.kokoro_tts import KokoroTts
 from app.voice.parallel_tts import (
     ClausePrioritySentenceSplitter,
@@ -334,8 +335,9 @@ def test_synthesize_parallel_multi_sentence(tmp_path: Path) -> None:
 def test_api_synthesize_with_parallel_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """POST /v1/voice/synthesize with parallel=True synthesizes multi-sentence audio successfully."""
     from fastapi.testclient import TestClient
-    from app.voice.server import app as voice_app
+
     import app.api.voice as voice_module
+    from app.voice.server import app as voice_app
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     voice_module._parallel_managers.clear()
