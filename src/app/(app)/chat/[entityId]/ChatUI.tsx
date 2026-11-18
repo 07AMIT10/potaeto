@@ -850,7 +850,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         data-testid="header-overflow-menu"
         role="region"
         aria-label="Additional chat controls"
-        className={`absolute right-2 sm:right-4 top-[calc(100%+0.5rem)] z-50 w-72 max-w-[calc(100vw-1rem)] p-3 rounded-2xl bg-[var(--card-bg)]/95 backdrop-blur-xl border border-[var(--card-border)] shadow-2xl space-y-3 transition-all ${
+        className={`absolute right-2 sm:right-4 top-[calc(100%+0.5rem)] z-50 w-72 max-w-[calc(100vw-1rem)] max-h-[calc(100dvh-5.5rem)] space-y-3 overflow-y-auto overscroll-contain p-3 rounded-2xl bg-[var(--card)] sm:bg-[var(--card-bg)]/95 sm:backdrop-blur-xl border border-[var(--card-border)] shadow-2xl transition-all ${
           isOverflowOpen ? 'opacity-100 scale-100' : 'hidden pointer-events-none'
         }`}
       >
