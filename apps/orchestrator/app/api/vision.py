@@ -4,20 +4,25 @@ Provides POST /v1/vision/analyze:
 - Accepts multipart/form-data or application/json payloads.
 - Validates dimensions and downsamples to max 1024x1024 (default 768x768).
 - Retrieves real-time hardware telemetry from ArduinoBridge for SAMP context binding.
-- Routes to active provider (Gemini multimodal part, OpenRouter OpenAI vision, or local mock).
+- Routes to a vision-capable provider (OpenRouter OpenAI vision, optional Gemini).
+- Returns a clear 503 when no vision provider is configured; the canned mock is
+  only available behind the explicit ``POTAETO_VISION_MOCK`` test flag.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import logging
+import os
 from io import BytesIO
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request
 from PIL import Image
+from pydantic import BaseModel
 
+from app.auth.dependencies import AuthContext, require_device
 from app.hardware.unified_bridge import get_unified_bridge
 
 logger = logging.getLogger(__name__)
@@ -25,7 +30,21 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/v1/vision", tags=["vision"])
 
 MAX_ALLOWED_DIMENSION = 1024
+MIN_ALLOWED_DIMENSION = 64
 DEFAULT_TARGET_DIMENSION = 768
+
+#: Hard cap on the raw HTTP request body (JSON base64 or multipart upload).
+MAX_REQUEST_BYTES = 8 * 1024 * 1024
+#: Hard cap on decoded image pixels, checked from the header before decoding.
+MAX_IMAGE_PIXELS = 40_000_000
+
+#: The free, vision-capable OpenRouter model used when ``POTAETO_VISION_MODEL``
+#: is unset. Discovered from ``GET https://openrouter.ai/api/v1/models``.
+DEFAULT_VISION_MODEL = "nvidia/nemotron-3.5-super-vl:free"
+
+# Let Pillow refuse decompression bombs. The explicit header-size check below
+# rejects anything above ``MAX_IMAGE_PIXELS`` before pixels are decoded.
+Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
 class VisionDimensions(BaseModel):
@@ -109,6 +128,56 @@ def build_samp_context(telemetry: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def clamp_dimension(value: int) -> int:
+    """Clamp a validated dimension into the supported 64–1024 range."""
+    return min(max(value, MIN_ALLOWED_DIMENSION), MAX_ALLOWED_DIMENSION)
+
+
+def parse_max_dimension(value: Any, *, form_value: bool = False) -> int:
+    """Validate ``max_dimension`` strictly and return the clamped target.
+
+    JSON sends real numbers; multipart sends strings. Anything else (``None``,
+    booleans, floats, arbitrary strings) is a 400 instead of a 500.
+    """
+    if form_value and isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or not stripped.lstrip("+-").isdigit():
+            raise HTTPException(
+                status_code=400,
+                detail="max_dimension must be an integer between 64 and 1024",
+            )
+        parsed = int(stripped)
+    elif isinstance(value, bool) or not isinstance(value, int):
+        raise HTTPException(
+            status_code=400,
+            detail="max_dimension must be an integer between 64 and 1024",
+        )
+    else:
+        parsed = value
+    return clamp_dimension(parsed)
+
+
+def parse_include_telemetry(value: Any, *, form_value: bool = False) -> bool:
+    """Validate ``include_telemetry`` strictly.
+
+    JSON must send a real boolean (the string ``"false"`` is truthy and used to
+    leak telemetry into SAMP prompts). Multipart fields are strings, so accept
+    only the unambiguous boolean spellings.
+    """
+    if isinstance(value, bool):
+        return value
+    if form_value and isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in {"true", "1", "yes", "on"}:
+            return True
+        if normalized in {"false", "0", "no", "off"}:
+            return False
+    raise HTTPException(
+        status_code=400,
+        detail="include_telemetry must be a boolean",
+    )
+
+
 def process_and_downsample_image(
     raw_bytes: bytes,
     target_dimension: int = DEFAULT_TARGET_DIMENSION,
@@ -121,16 +190,42 @@ def process_and_downsample_image(
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Empty image payload provided")
 
+    if len(raw_bytes) > MAX_REQUEST_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Image payload exceeds the {MAX_REQUEST_BYTES} byte limit",
+        )
+
     try:
         img = Image.open(BytesIO(raw_bytes))
-        img.verify()
-        # verify() invalidates file pointer; reopen for processing
-        img = Image.open(BytesIO(raw_bytes))
+        orig_w, orig_h = img.size
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Image exceeds the {MAX_IMAGE_PIXELS} pixel limit",
+        ) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid image format: {exc}") from exc
 
-    orig_w, orig_h = img.size
-    clamped_target = min(max(target_dimension, 64), MAX_ALLOWED_DIMENSION)
+    if orig_w * orig_h > MAX_IMAGE_PIXELS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Image exceeds the {MAX_IMAGE_PIXELS} pixel limit",
+        )
+
+    try:
+        img.verify()
+        # verify() invalidates file pointer; reopen for processing
+        img = Image.open(BytesIO(raw_bytes))
+    except Image.DecompressionBombError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Image exceeds the {MAX_IMAGE_PIXELS} pixel limit",
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid image format: {exc}") from exc
+
+    clamped_target = clamp_dimension(target_dimension)
 
     # Downsample if exceeds target
     if max(orig_w, orig_h) > clamped_target:
@@ -158,8 +253,177 @@ def process_and_downsample_image(
     return processed_bytes, "image/jpeg", orig_w, orig_h, proc_w, proc_h
 
 
+def _decode_base64_image(value: str, *, detail: str) -> bytes:
+    b64_str = value
+    if "," in b64_str:
+        b64_str = b64_str.split(",", 1)[1]
+    try:
+        return base64.b64decode(b64_str)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=detail) from exc
+
+
+async def _read_limited_body(request: Request) -> bytes:
+    """Read the request body, rejecting anything above ``MAX_REQUEST_BYTES``."""
+    declared = request.headers.get("content-length")
+    if declared:
+        try:
+            declared_bytes = int(declared)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header") from exc
+        if declared_bytes > MAX_REQUEST_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Request body exceeds the {MAX_REQUEST_BYTES} byte limit",
+            )
+
+    body = await request.body()
+    if len(body) > MAX_REQUEST_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Request body exceeds the {MAX_REQUEST_BYTES} byte limit",
+        )
+    return body
+
+
+def _mock_vision_enabled(request: Request) -> bool:
+    settings = getattr(request.app.state, "settings", None)
+    if bool(getattr(settings, "vision_mock", False)):
+        return True
+    return os.environ.get("POTAETO_VISION_MOCK", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _vision_model(request: Request) -> str:
+    settings = getattr(request.app.state, "settings", None)
+    configured = (getattr(settings, "vision_model", "") or "").strip()
+    if not configured:
+        configured = os.environ.get("POTAETO_VISION_MODEL", "").strip()
+    return configured or DEFAULT_VISION_MODEL
+
+
+def _get_provider(request: Request, name: str) -> Any | None:
+    providers = getattr(request.app.state, "providers", None)
+    if providers is None:
+        return None
+    getter = getattr(providers, "get", None)
+    if callable(getter):
+        return getter(name)
+    if isinstance(providers, dict):  # defensive: older app factory shapes
+        return providers.get(name)
+    return None
+
+
+def _provider_header_accessor(provider: Any) -> dict[str, str]:
+    """Return auth/default headers using the provider's real accessors."""
+    headers_fn = getattr(provider, "_headers", None)
+    if callable(headers_fn):
+        return dict(headers_fn())
+    api_key = getattr(provider, "api_key", None) or getattr(provider, "_api_key", "")
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    default_headers = (
+        getattr(provider, "default_headers", None)
+        or getattr(provider, "_default_headers", None)
+        or {}
+    )
+    headers.update(default_headers)
+    return headers
+
+
+def _provider_base_url(provider: Any) -> str:
+    base_url = getattr(provider, "base_url", None) or getattr(provider, "_base_url", "")
+    return str(base_url).rstrip("/")
+
+
+async def _analyze_with_openrouter(
+    provider: Any,
+    *,
+    model: str,
+    prompt: str,
+    proc_bytes: bytes,
+    mime_type: str,
+    proc_b64: str,
+) -> str:
+    """Call an OpenRouter-compatible vision endpoint and return its text."""
+    import httpx
+
+    base_url = _provider_base_url(provider)
+    if not base_url:
+        raise HTTPException(
+            status_code=503,
+            detail="Vision provider is misconfigured: missing base URL",
+        )
+
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime_type};base64,{proc_b64}"},
+                    },
+                ],
+            }
+        ],
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as http_client:
+            resp = await http_client.post(
+                f"{base_url}/chat/completions",
+                headers=_provider_header_accessor(provider),
+                json=payload,
+            )
+    except httpx.HTTPError as exc:
+        logger.warning("Vision provider request failed (%s)", exc)
+        raise HTTPException(
+            status_code=502,
+            detail=f"Vision provider request failed: {exc}",
+        ) from exc
+
+    if resp.status_code != 200:
+        logger.warning(
+            "Vision provider returned HTTP %d: %s", resp.status_code, resp.text
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=f"Vision provider returned HTTP {resp.status_code}",
+        )
+
+    try:
+        body = resp.json()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Vision provider returned an invalid JSON response",
+        ) from exc
+
+    choices = body.get("choices") or []
+    content = ""
+    if choices:
+        content = (choices[0].get("message") or {}).get("content") or ""
+    if not isinstance(content, str) or not content.strip():
+        raise HTTPException(
+            status_code=502,
+            detail="Vision provider returned an empty analysis",
+        )
+    return content
+
+
 @router.post("/analyze", response_model=VisionAnalyzeResponse)
-async def analyze_image(request: Request) -> VisionAnalyzeResponse:
+async def analyze_image(
+    request: Request,
+    _ctx: Annotated[AuthContext, Depends(require_device)],
+) -> VisionAnalyzeResponse:
     """Analyze image with Sensor-Augmented Multimodal Prompting (SAMP).
 
     Accepts:
@@ -172,55 +436,63 @@ async def analyze_image(request: Request) -> VisionAnalyzeResponse:
     include_telemetry: bool = True
     max_dimension: int = DEFAULT_TARGET_DIMENSION
 
+    raw_body = await _read_limited_body(request)
+
     if "multipart/form-data" in content_type:
-        form = await request.form()
+        try:
+            form = await request.form()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid form payload: {exc}") from exc
+
         file_item = form.get("file") or form.get("image")
         if file_item and hasattr(file_item, "read"):
             raw_bytes = await file_item.read()
         elif "image_base64" in form:
-            b64_str = str(form["image_base64"])
-            if "," in b64_str:
-                b64_str = b64_str.split(",", 1)[1]
-            try:
-                raw_bytes = base64.b64decode(b64_str)
-            except Exception as exc:
-                raise HTTPException(status_code=400, detail="Invalid base64 encoding in form") from exc
+            raw_bytes = _decode_base64_image(
+                str(form["image_base64"]),
+                detail="Invalid base64 encoding in form",
+            )
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing 'file', 'image', or 'image_base64' in form body",
+            )
 
         if "prompt" in form and form["prompt"]:
-            prompt = str(form["prompt"])
+            prompt_value = form["prompt"]
+            if not isinstance(prompt_value, str):
+                raise HTTPException(status_code=400, detail="prompt must be a string")
+            prompt = prompt_value
         if "include_telemetry" in form:
-            val = form["include_telemetry"]
-            if isinstance(val, str):
-                include_telemetry = val.lower() in ("true", "1", "yes")
-            else:
-                include_telemetry = bool(val)
+            include_telemetry = parse_include_telemetry(
+                form["include_telemetry"], form_value=True
+            )
         if "max_dimension" in form:
-            try:
-                max_dimension = int(form["max_dimension"])  # type: ignore[arg-type]
-            except (ValueError, TypeError):
-                max_dimension = DEFAULT_TARGET_DIMENSION
+            max_dimension = parse_max_dimension(form["max_dimension"], form_value=True)
     else:
-        # Assume JSON
         try:
-            body = await request.json()
+            body = json.loads(raw_body) if raw_body else None
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid JSON request body: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON body must be an object")
 
         b64_str = body.get("image_base64", "")
-        if not b64_str:
+        if not b64_str or not isinstance(b64_str, str):
             raise HTTPException(status_code=400, detail="Missing 'image_base64' in JSON body")
+        raw_bytes = _decode_base64_image(
+            b64_str,
+            detail="Invalid base64 payload",
+        )
 
-        if "," in b64_str:
-            b64_str = b64_str.split(",", 1)[1]
-
-        try:
-            raw_bytes = base64.b64decode(b64_str)
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=f"Invalid base64 payload: {exc}") from exc
-
-        prompt = body.get("prompt", prompt)
-        include_telemetry = body.get("include_telemetry", include_telemetry)
-        max_dimension = body.get("max_dimension", max_dimension)
+        if "prompt" in body:
+            if not isinstance(body["prompt"], str):
+                raise HTTPException(status_code=400, detail="prompt must be a string")
+            prompt = body["prompt"]
+        if "include_telemetry" in body:
+            include_telemetry = parse_include_telemetry(body["include_telemetry"])
+        if "max_dimension" in body:
+            max_dimension = parse_max_dimension(body["max_dimension"])
 
     # Process and downsample image
     proc_bytes, mime_type, orig_w, orig_h, proc_w, proc_h = process_and_downsample_image(
@@ -228,104 +500,93 @@ async def analyze_image(request: Request) -> VisionAnalyzeResponse:
     )
     proc_b64 = base64.b64encode(proc_bytes).decode("ascii")
 
-    # Fetch hardware telemetry for SAMP
+    # Fetch hardware telemetry only when SAMP is requested.
     telemetry_data: dict[str, Any] = {}
-    bridge = get_unified_bridge()
-    if not bridge or not bridge.latest_telemetry:
-        bridge = getattr(request.app.state, "arduino_bridge", None) or bridge
-    if bridge:
-        telemetry_data = bridge.latest_telemetry
+    if include_telemetry:
+        bridge = get_unified_bridge()
+        if not bridge or not bridge.latest_telemetry:
+            bridge = getattr(request.app.state, "arduino_bridge", None) or bridge
+        if bridge:
+            telemetry_data = dict(bridge.latest_telemetry or {})
 
     samp_block = build_samp_context(telemetry_data) if (include_telemetry and telemetry_data) else ""
     augmented_prompt = f"{prompt}\n\nContext:\n{samp_block}" if samp_block else prompt
 
-    # Provider routing
     state = request.app.state
-    providers = getattr(state, "providers", None)
-    active_model = getattr(state, "model", "") or "gemini-2.5-flash"
-    chosen_provider_name = "mock"
-    description: str = ""
+    vision_model = _vision_model(request)
+    description = ""
+    chosen_provider_name = ""
+    failure: HTTPException | None = None
 
-    # Check for Gemini provider
-    gemini_provider = providers.get("gemini") if providers else None
-    openrouter_provider = providers.get("openrouter") if providers else None
-
-    if gemini_provider and getattr(gemini_provider, "_client", None):
+    # OpenRouter is the registered vision-capable provider in production.
+    openrouter_provider = _get_provider(request, "openrouter")
+    if openrouter_provider is not None:
         try:
-            from google.genai import types as genai_types
-
-            client = gemini_provider._client
-            part = genai_types.Part.from_bytes(data=proc_bytes, mime_type=mime_type)
-            res = client.models.generate_content(
-                model=active_model if "gemini" in active_model else "gemini-2.5-flash",
-                contents=[part, augmented_prompt],
+            description = await _analyze_with_openrouter(
+                openrouter_provider,
+                model=vision_model,
+                prompt=augmented_prompt,
+                proc_bytes=proc_bytes,
+                mime_type=mime_type,
+                proc_b64=proc_b64,
             )
-            description = getattr(res, "text", "") or ""
-            chosen_provider_name = "gemini"
-        except Exception as exc:
-            logger.warning("Gemini multimodal analysis failed (%s); trying fallback", exc)
+            chosen_provider_name = "openrouter"
+        except HTTPException as exc:
+            failure = exc
 
-    # Check OpenRouter provider if Gemini didn't answer
-    if not description and openrouter_provider and getattr(openrouter_provider, "api_key", None):
-        try:
-            import httpx
-
-            url = f"{openrouter_provider.base_url.rstrip('/')}/chat/completions"
-            headers = {
-                "Authorization": f"Bearer {openrouter_provider.api_key}",
-                "Content-Type": "application/json",
-                **openrouter_provider.default_headers,
-            }
-            payload = {
-                "model": active_model,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": augmented_prompt},
-                            {
-                                "type": "image_url",
-                                "image_url": {
-                                    "url": f"data:{mime_type};base64,{proc_b64}"
-                                },
-                            },
-                        ],
-                    }
-                ],
-            }
-            async with httpx.AsyncClient(timeout=30.0) as http_client:
-                resp = await http_client.post(url, headers=headers, json=payload)
-                if resp.status_code == 200:
-                    data = resp.json()
-                    choices = data.get("choices", [])
-                    if choices:
-                        msg = choices[0].get("message", {})
-                        description = msg.get("content", "")
-                        chosen_provider_name = "openrouter"
-                else:
-                    logger.warning("OpenRouter vision request returned HTTP %d: %s", resp.status_code, resp.text)
-        except Exception as exc:
-            logger.warning("OpenRouter vision analysis failed (%s); falling back to mock", exc)
-
-    # Local mock / testing fallback if no live external provider responded
+    # Optional Gemini provider if one is registered on a custom app state.
     if not description:
+        gemini_provider = _get_provider(request, "gemini")
+        if gemini_provider is not None and getattr(gemini_provider, "_client", None):
+            try:
+                from google.genai import types as genai_types
+
+                client = gemini_provider._client
+                part = genai_types.Part.from_bytes(data=proc_bytes, mime_type=mime_type)
+                gemini_model = vision_model if "gemini" in vision_model else "gemini-2.5-flash"
+                res = client.models.generate_content(
+                    model=gemini_model,
+                    contents=[part, augmented_prompt],
+                )
+                description = getattr(res, "text", "") or ""
+                if description:
+                    chosen_provider_name = "gemini"
+                    vision_model = gemini_model
+            except Exception as exc:  # noqa: BLE001 - provider failure is non-fatal
+                logger.warning("Gemini multimodal analysis failed (%s)", exc)
+
+    # Explicit test-only mock. Production never invents an analysis.
+    if not description and _mock_vision_enabled(request):
         chosen_provider_name = "mock-vision"
-        telemetry_summary = (
-            f"Sensors: {telemetry_data.get('temp', 22.5)}°C, {telemetry_data.get('light', 300)} lux"
-            if telemetry_data
-            else "No sensor telemetry"
-        )
+        samp_line = ""
+        if include_telemetry and telemetry_data:
+            samp_line = (
+                " SAMP: Sensors: "
+                f"{telemetry_data.get('temp', 22.5)}°C, "
+                f"{telemetry_data.get('light', 300)} lux."
+            )
         description = (
             f"[Vision Analysis] Identified image ({proc_w}x{proc_h}, {mime_type}). "
-            f"Prompt: {prompt}. SAMP: {telemetry_summary}."
+            f"Prompt: {prompt}.{samp_line}"
+        )
+
+    if not description:
+        if failure is not None:
+            raise failure
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Vision analysis is not configured: no vision-capable provider. "
+                "Configure OPENROUTER_API_KEY and POTAETO_VISION_MODEL."
+            ),
         )
 
     return VisionAnalyzeResponse(
         ok=True,
         description=description,
-        telemetry=telemetry_data if include_telemetry else None,
+        telemetry=telemetry_data if include_telemetry and telemetry_data else None,
         provider=chosen_provider_name,
-        model=active_model,
+        model=vision_model,
         dimensions=VisionDimensions(
             original_width=orig_w,
             original_height=orig_h,

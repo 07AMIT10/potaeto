@@ -130,7 +130,7 @@ def create_sample_png_bytes(width: int = 120, height: int = 90, color: tuple[int
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-async def test_release5_e2e_full_chain_telemetry_vision_tool_dag_memory(api_db, client, paired_device):
+async def test_release5_e2e_full_chain_telemetry_vision_tool_dag_memory(api_db, client, paired_device, monkeypatch):
     """Verify complete end-to-end flow:
     1. UnifiedRobotBridge ingests physical sensor telemetry.
     2. SAMP enriches prompt with environmental sensors & mascot cognitive state.
@@ -139,6 +139,8 @@ async def test_release5_e2e_full_chain_telemetry_vision_tool_dag_memory(api_db, 
     5. TaskEngine runs a 3-step DAG workflow.
     6. Results persist into MemoryService and render into the 3D Knowledge Graph.
     """
+    # The canned vision analysis is test-only; production requires a provider.
+    monkeypatch.setenv("POTAETO_VISION_MOCK", "1")
     token = paired_device.token
     headers = {"Authorization": f"Bearer {token}"}
 

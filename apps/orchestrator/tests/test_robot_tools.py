@@ -304,12 +304,23 @@ async def test_status_reports_protocol_error_for_telemetry_only_firmware():
 @pytest.mark.asyncio
 async def test_telemetry_includes_last_seen_and_protocol_fields():
     """Telemetry response carries last_telemetry_at, last_error, and protocol_version."""
+    import uuid
+
+    from app.auth.pairing import PairingService
+    from app.db.repositories.users import UserRepo
+
     mock = MockUnifiedBridge(connected=True)
     set_unified_bridge(mock)  # type: ignore[arg-type]
 
+    user_id = f"telemetry-{uuid.uuid4().hex}"
+    UserRepo(app.state.db).create(user_id, user_id=user_id)
+    pairing = PairingService(app.state.db)
+    token = pairing.exchange(pairing.create_code(user_id), "telemetry-test").token
+    headers = {"Authorization": f"Bearer {token}"}
+
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        body = (await client.get("/v1/hardware/telemetry")).json()
+        body = (await client.get("/v1/hardware/telemetry", headers=headers)).json()
 
     assert body["last_telemetry_at"] == 1760000000.0
     assert body["protocol_version"] == 1

@@ -19,13 +19,19 @@ def clean_bridge():
     set_default_bridge(None)
 
 
-def test_get_telemetry_disconnected(client):
+def test_get_telemetry_requires_auth(client):
+    """GET /v1/hardware/telemetry rejects anonymous callers."""
+    res = client.get("/v1/hardware/telemetry")
+    assert res.status_code == 401
+
+
+def test_get_telemetry_disconnected(client, auth_headers):
     """GET /v1/hardware/telemetry reports connected=False when no hardware is attached."""
     bridge = ArduinoBridge(port="/dev/null")
     bridge.connected = False
     set_default_bridge(bridge)
 
-    res = client.get("/v1/hardware/telemetry")
+    res = client.get("/v1/hardware/telemetry", headers=auth_headers)
     assert res.status_code == 200
     data = res.json()
     assert data["connected"] is False
@@ -37,7 +43,7 @@ def test_get_telemetry_disconnected(client):
     assert data["ok"] is True
 
 
-def test_get_telemetry_with_sensor_readings(client):
+def test_get_telemetry_with_sensor_readings(client, auth_headers):
     """GET /v1/hardware/telemetry returns parsed sensor values when bridge has readings."""
     bridge = ArduinoBridge(port="/dev/null")
     bridge.connected = True
@@ -51,7 +57,7 @@ def test_get_telemetry_with_sensor_readings(client):
     }))
     set_default_bridge(bridge)
 
-    res = client.get("/v1/hardware/telemetry")
+    res = client.get("/v1/hardware/telemetry", headers=auth_headers)
     assert res.status_code == 200
     data = res.json()
     assert data["connected"] is True
