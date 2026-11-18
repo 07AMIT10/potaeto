@@ -56,6 +56,53 @@ function checkWebGLSupport(): boolean {
   }
 }
 
+type GraphObject = THREE.Object3D & {
+  geometry?: THREE.BufferGeometry;
+  material?: THREE.Material | THREE.Material[];
+};
+
+function disposeMaterial(material: THREE.Material): void {
+  // Textures hang off materials (map, emissiveMap, ...), not the scene graph.
+  for (const value of Object.values(material as unknown as Record<string, unknown>)) {
+    const texture = value as THREE.Texture | null;
+    if (
+      texture &&
+      typeof texture === 'object' &&
+      (texture as THREE.Texture).isTexture &&
+      typeof texture.dispose === 'function'
+    ) {
+      texture.dispose();
+    }
+  }
+  material.dispose();
+}
+
+/**
+ * Release every GPU resource the 3D graph owns. `WebGLRenderer.dispose()` alone
+ * leaves geometries, materials, and textures allocated, so repeated graph
+ * rebuilds leak memory until the Android WebView renderer is killed.
+ */
+export function disposeSceneGraph(scene: THREE.Scene | null): void {
+  if (!scene) return;
+  scene.traverse((object) => {
+    const node = object as GraphObject;
+    node.geometry?.dispose();
+    const material = node.material;
+    if (Array.isArray(material)) material.forEach(disposeMaterial);
+    else if (material) disposeMaterial(material);
+  });
+  scene.clear();
+}
+
+/** Drop the WebGL context and canvas; a renderer that never existed is a no-op. */
+export function disposeGraphRenderer(renderer: THREE.WebGLRenderer | null): void {
+  if (!renderer) return;
+  renderer.forceContextLoss?.();
+  renderer.dispose();
+  const canvas = renderer.domElement;
+  if (canvas?.parentNode) canvas.parentNode.removeChild(canvas);
+}
+
 export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {}) {
   const { client, online } = useCore();
   const providedDataRef = useRef(providedData);
@@ -256,11 +303,17 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
       renderer.setSize(width, height);
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-      container.innerHTML = '';
+      // Phones pay for every extra device pixel; 1.5 keeps the graph sharp
+      // without tripling the fragment work on a 1.875 dpr WebView.
+      const maxPixelRatio = width < 640 ? 1.5 : 2;
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPixelRatio));
+      container.replaceChildren();
       container.appendChild(renderer.domElement);
       rendererRef.current = renderer;
     } catch {
+      disposeSceneGraph(scene);
+      sceneRef.current = null;
+      cameraRef.current = null;
       setMode('2d');
       return;
     }
@@ -414,14 +467,24 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
 
     return () => {
       isRunning = false;
-      if (animFrameIdRef.current) cancelAnimationFrame(animFrameIdRef.current);
+      if (animFrameIdRef.current !== null) {
+        cancelAnimationFrame(animFrameIdRef.current);
+        animFrameIdRef.current = null;
+      }
       window.removeEventListener('resize', handleResize);
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
       renderer.domElement.removeEventListener('pointercancel', handlePointerCancel);
       controls.dispose();
-      renderer.dispose();
-      container.innerHTML = '';
+      controlsRef.current = null;
+      isFlyingRef.current = false;
+      nodeMeshesRef.current.clear();
+      disposeSceneGraph(scene);
+      sceneRef.current = null;
+      cameraRef.current = null;
+      rendererRef.current = null;
+      disposeGraphRenderer(renderer);
+      container.replaceChildren();
     };
   }, [mode, data.links]);
 
