@@ -14,6 +14,7 @@ import { ModelPicker } from '@/components/ModelPicker';
 import { ApprovalModal } from '@/components/chat/ApprovalModal';
 import { playMessageSend, playMessageReceive, playReaction, isSoundEnabled, setSoundEnabled } from '@/lib/chat/sounds';
 import { speechPlayer } from '@/lib/voice/speech';
+import { StreamingSpeechPlayer } from '@/lib/voice/streaming-speech';
 import { sendNotification } from '@/lib/native/notifications';
 import type { AvatarTemplateId } from '@/lib/avatar/template';
 import { Potato3DCanvas, type Potato3DCanvasHandle } from '@/components/avatar/Potato3DCanvas';
@@ -457,9 +458,10 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       setStreaming(true);
 
       const speechStream = isSoundEnabled()
-        ? speechPlayer.startStream({ voice: selectedVoice, rate: speechSpeed })
+        ? new StreamingSpeechPlayer({ voice: selectedVoice, rate: speechSpeed })
         : null;
       if (speechStream) {
+        speechStream.startStream();
         handsFreeControllerRef.current?.notifyAssistantSpeaking();
       }
 
@@ -523,7 +525,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         playMessageReceive();
         if (speechStream) {
           try {
-            await speechStream.end();
+            await speechStream.flush();
           } finally {
             handsFreeControllerRef.current?.notifyAssistantSpeechEnded();
           }
