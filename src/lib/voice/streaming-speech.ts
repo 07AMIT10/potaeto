@@ -56,6 +56,7 @@ export class StreamingSpeechPlayer {
   private options: StreamingSpeechOptions = {};
   private splitter = new ClientSentenceSplitter();
   private player: GaplessAudioPlayer | null = null;
+  private ownedPlayer: GaplessAudioPlayer | null = null;
   private fallback: SpeechPlayer;
   private fallbackStream: SpeechStream | null = null;
   private abortController: AbortController | null = null;
@@ -95,6 +96,19 @@ export class StreamingSpeechPlayer {
     return this.detectedEngine;
   }
 
+  /** True while streamed (or WAV-fallback) audio is actually audible. */
+  isSpeaking(): boolean {
+    if (this.usingFallback) {
+      return this.fallbackStream ? this.fallback.isSpeaking() : false;
+    }
+    if (this.playbackDone) return false;
+    try {
+      return this.player?.isPlaying() ?? false;
+    } catch {
+      return false;
+    }
+  }
+
   /** Begin a new stream, discarding any queued or playing audio. */
   startStream(options: StreamingSpeechOptions = {}): void {
     this.stop();
@@ -116,16 +130,43 @@ export class StreamingSpeechPlayer {
     this.playbackDone = true;
     this.playbackResolvers = [];
     this.abortController = new AbortController();
-    this.player =
-      this.options.player ??
-      new GaplessAudioPlayer({
-        sampleRate: DEFAULT_SAMPLE_RATE,
-        onEnded: () => this.markPlaybackDone(),
-      });
+    this.player = this.options.player ?? this.ensureOwnedPlayer();
+    try {
+      // A reused player is still in the interrupted state from the previous
+      // turn; reset clears it without discarding the AudioContext.
+      this.player.reset();
+    } catch {
+      // A custom player may not support reset; enqueue will surface issues.
+    }
 
     if (!this.isSupported()) {
       this.activateFallback('unsupported');
     }
+  }
+
+  /**
+   * Release the owned AudioContext. Call on unmount: mobile browsers cap the
+   * number of live AudioContexts, so a per-turn player eventually goes silent.
+   */
+  dispose(): void {
+    this.stop();
+    try {
+      this.ownedPlayer?.close();
+    } catch {
+      // Ignore audio teardown errors.
+    }
+    this.ownedPlayer = null;
+    this.player = null;
+  }
+
+  private ensureOwnedPlayer(): GaplessAudioPlayer {
+    if (!this.ownedPlayer) {
+      this.ownedPlayer = new GaplessAudioPlayer({
+        sampleRate: DEFAULT_SAMPLE_RATE,
+        onEnded: () => this.markPlaybackDone(),
+      });
+    }
+    return this.ownedPlayer;
   }
 
   /** Push an LLM token (or any text chunk). Completed sentences start streaming. */
@@ -311,6 +352,7 @@ export class StreamingSpeechPlayer {
 
         this.noteEngine(response.headers.get('x-tts-engine'));
         await this.pipeResponse(response, streamId);
+        if (this.usingFallback) return;
         this.fillPrefetch();
       }
     } finally {
@@ -352,6 +394,7 @@ export class StreamingSpeechPlayer {
         this.enqueuePcm(
           new Int16Array(aligned.buffer, aligned.byteOffset, aligned.byteLength / 2)
         );
+        if (this.usingFallback) return;
       }
     } catch {
       if (this.streamId === streamId) this.activateFallback('stream');
@@ -366,7 +409,7 @@ export class StreamingSpeechPlayer {
   }
 
   private enqueuePcm(samples: Int16Array): void {
-    if (!this.player || samples.length === 0) return;
+    if (this.usingFallback || !this.player || samples.length === 0) return;
     try {
       this.playbackDone = false;
       this.player.enqueueChunk(samples);
@@ -398,6 +441,15 @@ export class StreamingSpeechPlayer {
     this.resolveDrain();
     this.noteEngine('wav-fallback');
 
+    // Halt already-scheduled PCM so the WAV fallback never overlaps it, and
+    // release any flush() waiter that was waiting for gapless playback.
+    try {
+      this.player?.interrupt();
+    } catch {
+      // Ignore audio teardown errors.
+    }
+    this.markPlaybackDone();
+
     if (typeof console !== 'undefined') {
       console.info(`[speech] streaming unavailable (${reason}); using WAV fallback`);
     }
@@ -413,7 +465,10 @@ export class StreamingSpeechPlayer {
     if (!this.playedAny) {
       if (this.collectedText) this.fallbackStream.push(this.collectedText);
     } else {
-      const remaining = this.sentences.slice(this.nextToConsume).join(' ');
+      // nextToConsume has already advanced past the in-flight sentence, so
+      // replay from that sentence (not after it) to avoid skipping audio.
+      const resumeIndex = Math.max(0, this.nextToConsume - 1);
+      const remaining = this.sentences.slice(resumeIndex).join(' ');
       if (remaining) this.fallbackStream.push(remaining);
     }
   }

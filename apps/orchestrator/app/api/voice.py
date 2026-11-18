@@ -174,14 +174,28 @@ def resolve_engine(request: SynthesizeRequest, fallback_manager: Any = None) -> 
     return engine_name, resolved_voice, sample_rate
 
 
+def _manager_engine(manager: Any) -> Any:
+    """Return the concrete synthesis engine behind a streaming manager, if any."""
+    if manager is None:
+        return None
+    return getattr(manager, "engine", None) or getattr(manager, "tts", None)
+
+
 def _engine_label(engine_name: str, engine_obj: Any) -> str:
-    """Human-readable engine identity for the ``X-TTS-Engine`` header/logs."""
-    if engine_name == "supertonic":
-        return "supertonic"
-    if engine_name == "piper":
-        return "piper"
-    label = getattr(engine_obj, "engine_name", "kokoro")
-    return label if label in {"kokoro", "piper", "fallback"} else "fallback"
+    """Human-readable identity of the engine that actually synthesizes.
+
+    Kokoro reports ``fallback`` when neither the ONNX model nor Piper is
+    available, so the ``X-TTS-Engine`` header never claims a real model when
+    the caller is about to hear the synthetic tone.
+    """
+    identity = getattr(engine_obj, "engine_name", None)
+    if isinstance(identity, str) and identity in {"kokoro", "piper", "supertonic", "fallback"}:
+        return identity
+    if engine_obj is None:
+        return "fallback"
+    if engine_name in {"kokoro", "piper", "supertonic"}:
+        return engine_name
+    return "fallback"
 
 
 def _engine_cache_path(
@@ -273,6 +287,7 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
     steps = request.steps if request.steps is not None else 2
     use_parallel = request.parallel is not False
     cache_key: str | None = None
+    pcm: bytes | None = None
 
     if use_parallel:
         parallel_mgr = get_parallel_tts_manager(engine=engine_name)
@@ -286,14 +301,23 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
             )
         else:
             pcm = parallel_mgr.synthesize_parallel_pcm(request.text, voice=voice, speed=speed)
-        content = wav_bytes(pcm, sample_rate=int(sample_rate))
-    elif engine_name == "piper":
+        if pcm:
+            content = wav_bytes(pcm, sample_rate=int(sample_rate))
+        else:
+            # The engine produced nothing; degrade to the direct path instead
+            # of returning (or caching) an empty/silent result.
+            logger.warning(
+                "Parallel TTS produced no audio for engine %s; using direct synthesis", engine_name
+            )
+            use_parallel = False
+
+    if not use_parallel and engine_name == "piper":
         engine_obj = get_tts()
         cache_hit = _engine_cache_hit(engine_obj, request.text, voice, speed, steps)
         wav_path = engine_obj.synthesize(request.text, voice=voice)
         cache_key = Path(wav_path).stem
         content = _wav_bytes_from_path(wav_path)
-    elif engine_name == "supertonic":
+    elif not use_parallel and engine_name == "supertonic":
         engine_obj = get_supertonic_tts()
         cache_path = _engine_cache_path(engine_obj, request.text, voice, speed, steps)
         cache_hit = bool(cache_path and cache_path.exists())
@@ -305,7 +329,7 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
         if cache_path is not None and not cache_hit and pcm:
             write_wav_file(cache_path, pcm, sample_rate=engine_obj.sample_rate)
         content = wav_bytes(pcm, sample_rate=int(sample_rate))
-    else:
+    elif not use_parallel:
         engine_obj = get_kokoro_tts()
         cache_path = _engine_cache_path(engine_obj, request.text, voice, speed, steps)
         cache_hit = bool(cache_path and cache_path.exists())
@@ -543,8 +567,14 @@ async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> 
     engine_name, voice, sample_rate = resolve_engine(request, fallback_manager=_tts_manager)
     request_id = http_request.headers.get("X-Request-Id")
 
-    if _tts_manager is not None and engine_name == "piper":
-        manager: Any = _tts_manager
+    if engine_name == "piper":
+        # Piper streams through its own manager; never reuse a Kokoro manager
+        # and mislabel the audio. Tests may inject a legacy Piper manager.
+        manager: Any = (
+            _tts_manager
+            if isinstance(_tts_manager, StreamingTtsManager)
+            else get_parallel_tts_manager(engine="piper")
+        )
     elif engine_name == "kokoro":
         manager = get_parallel_tts_manager(engine="kokoro")
     elif engine_name == "supertonic":
@@ -552,10 +582,13 @@ async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> 
     else:
         manager = get_streaming_tts_manager()
 
+    speed = request.speed if request.speed is not None else 1.0
+
     async def pcm_generator():
         stream_kwargs: dict[str, Any] = {"voice": voice}
         if isinstance(manager, ParallelStreamingTtsManager):
             stream_kwargs["is_disconnected"] = http_request.is_disconnected
+            stream_kwargs["speed"] = speed
         try:
             async for _sentence, chunk in manager.stream_text_chunks(request.text, **stream_kwargs):
                 yield chunk
@@ -567,7 +600,7 @@ async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> 
         "X-Audio-Rate": str(sample_rate),
         "X-Audio-Channels": "1",
         "X-Audio-Format": "s16le",
-        "X-TTS-Engine": _engine_label(engine_name, getattr(manager, "engine", None)),
+        "X-TTS-Engine": _engine_label(engine_name, _manager_engine(manager)),
     }
     if request_id:
         headers["X-Request-Id"] = request_id
