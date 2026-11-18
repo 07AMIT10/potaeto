@@ -41,6 +41,8 @@ import type {
   TelemetryData,
   TelemetryHistory,
   UpdateJobPatch,
+  VisionAnalyzeInput,
+  VisionAnalyzeResult,
   WorkflowExecutionResponse,
   WorkflowInfo,
 } from './types';
@@ -452,6 +454,21 @@ export class CoreClient {
         : {}),
       ok: res.ok ?? true,
     };
+  }
+
+  /** Analyze an image (base64, no data-URL prefix required). Requires a device. */
+  async analyzeVision(input: VisionAnalyzeInput): Promise<VisionAnalyzeResult> {
+    return this.requestJson<VisionAnalyzeResult>('/v1/vision/analyze', {
+      method: 'POST',
+      body: JSON.stringify({
+        image_base64: input.imageBase64,
+        prompt: input.prompt,
+        include_telemetry: input.includeTelemetry ?? true,
+        ...(input.maxDimension !== undefined
+          ? { max_dimension: input.maxDimension }
+          : {}),
+      }),
+    });
   }
 
   /** Fetch connection, transport, and firmware handshake status. */

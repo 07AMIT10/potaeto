@@ -63,6 +63,12 @@ class Settings:
     #: OpenRouter treats a missing ``max_tokens`` as the model maximum and
     #: rejects the request when the account cannot cover it.
     max_output_tokens: int = 4096
+    #: Vision-capable model used by ``POST /v1/vision/analyze``. Defaults to a
+    #: free OpenRouter multimodal model; empty falls back to that default.
+    vision_model: str = ""
+    #: Test-only: return the canned mock when no vision provider answers.
+    #: Never enable in production.
+    vision_mock: bool = False
     #: Memory scope used for retrieval. A project scope (``project:Anveshak``)
     #: widens retrieval to that project plus global; ``global`` means global only.
     memory_scope: str = "project:Anveshak"
@@ -112,6 +118,8 @@ def get_settings() -> Settings:
         model=_env_str("POTAETO_MODEL"),
         provider=_env_str("POTAETO_PROVIDER"),
         max_output_tokens=_env_positive_int("POTAETO_MAX_OUTPUT_TOKENS", 4096),
+        vision_model=_env_str("POTAETO_VISION_MODEL"),
+        vision_mock=_env_bool("POTAETO_VISION_MOCK"),
         memory_scope=_env_str("POTAETO_MEMORY_SCOPE", default="project:Anveshak"),
         context_ceiling_tokens=_env_positive_int("POTAETO_CONTEXT_CEILING", 32000),
         context_floor_tokens=_env_positive_int("POTAETO_CONTEXT_FLOOR", 4000),

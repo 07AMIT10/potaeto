@@ -195,7 +195,9 @@ def get_bridge() -> Any:
 
 
 @router.get("/telemetry", response_model=TelemetryResponse)
-def get_telemetry() -> TelemetryResponse:
+def get_telemetry(
+    _ctx: Annotated[AuthContext, Depends(require_device)],
+) -> TelemetryResponse:
     """Return latest sensor data (temperature, humidity, pressure, light, accelerometer, connected)."""
     bridge = get_bridge()
     connected = bridge.is_connected

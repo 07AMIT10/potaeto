@@ -5,9 +5,11 @@ from __future__ import annotations
 import base64
 from io import BytesIO
 import json
+import httpx
 import pytest
 from PIL import Image
 
+from app.api import vision as vision_module
 from app.api.vision import build_samp_context, process_and_downsample_image
 from app.hardware.arduino import ArduinoBridge
 from app.tools.arduino import set_default_bridge
@@ -22,9 +24,12 @@ def create_test_image_bytes(width: int = 100, height: int = 100, color: tuple[in
 
 
 @pytest.fixture(autouse=True)
-def clean_bridge():
-    """Ensure clean bridge state around every test."""
+def clean_bridge(monkeypatch):
+    """Ensure clean bridge state and explicit test-only mock around every test."""
     set_default_bridge(None)
+    # The canned analysis is a test convenience only; production requires a
+    # live provider. Individual tests delete this flag to exercise 503.
+    monkeypatch.setenv("POTAETO_VISION_MOCK", "1")
     yield
     set_default_bridge(None)
 
@@ -87,13 +92,47 @@ def test_process_and_downsample_image_large():
     assert proc_h == 576
 
 
+def test_process_and_downsample_clamps_dimensions():
+    """The 64–1024 downsample clamp is preserved."""
+    raw = create_test_image_bytes(900, 200)
+    _, _, _, _, proc_w, _ = process_and_downsample_image(raw, target_dimension=10)
+    assert proc_w == 64
+
+    raw = create_test_image_bytes(2000, 1000)
+    _, _, _, _, proc_w, proc_h = process_and_downsample_image(raw, target_dimension=4000)
+    assert proc_w == 1024
+    assert proc_h == 512
+
+
+def test_process_and_downsample_rejects_oversized_pixels(monkeypatch):
+    """Images above the configured pixel cap are rejected before decode."""
+    monkeypatch.setattr(vision_module, "MAX_IMAGE_PIXELS", 100)
+    raw = create_test_image_bytes(20, 20)  # 400 pixels > 100
+    with pytest.raises(Exception) as exc_info:
+        process_and_downsample_image(raw, target_dimension=768)
+    assert getattr(exc_info.value, "status_code", None) == 400
+    assert "pixel limit" in getattr(exc_info.value, "detail", "")
+
+
 def test_process_and_downsample_invalid_image():
     """Invalid image data raises 400 Bad Request."""
     with pytest.raises(Exception):
         process_and_downsample_image(b"not an image", target_dimension=768)
 
 
-def test_vision_analyze_json_success(client):
+def test_vision_analyze_requires_auth(client):
+    """POST /v1/vision/analyze rejects anonymous callers."""
+    raw_bytes = create_test_image_bytes(80, 80)
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+
+    res = client.post(
+        "/v1/vision/analyze",
+        json={"image_base64": b64_str},
+    )
+    assert res.status_code == 401
+
+
+def test_vision_analyze_json_success(client, auth_headers):
     """POST /v1/vision/analyze with JSON base64 image and SAMP telemetry."""
     bridge = ArduinoBridge(port="/dev/null")
     bridge.connected = True
@@ -111,6 +150,7 @@ def test_vision_analyze_json_success(client):
 
     res = client.post(
         "/v1/vision/analyze",
+        headers=auth_headers,
         json={
             "image_base64": f"data:image/png;base64,{b64_str}",
             "prompt": "Identify objects on the desk.",
@@ -128,12 +168,13 @@ def test_vision_analyze_json_success(client):
     assert data["telemetry"]["temp"] == 22.8
 
 
-def test_vision_analyze_multipart_success(client):
+def test_vision_analyze_multipart_success(client, auth_headers):
     """POST /v1/vision/analyze with multipart/form-data upload."""
     raw_bytes = create_test_image_bytes(150, 150)
 
     res = client.post(
         "/v1/vision/analyze",
+        headers=auth_headers,
         data={"prompt": "Check environmental status", "include_telemetry": "true"},
         files={"file": ("test.png", raw_bytes, "image/png")},
     )
@@ -145,22 +186,76 @@ def test_vision_analyze_multipart_success(client):
     assert data["dimensions"]["original_height"] == 150
 
 
-def test_vision_analyze_invalid_payload(client):
+def test_vision_analyze_invalid_payload(client, auth_headers):
     """POST /v1/vision/analyze with invalid image base64 returns 400."""
     res = client.post(
         "/v1/vision/analyze",
+        headers=auth_headers,
         json={"image_base64": "invalid_base64_not_image!!!"},
     )
     assert res.status_code == 400
 
 
-def test_vision_analyze_exclude_telemetry(client):
-    """POST /v1/vision/analyze with include_telemetry=False excludes telemetry."""
+def test_vision_analyze_rejects_non_boolean_include_telemetry(client, auth_headers):
+    """JSON include_telemetry must be a real boolean, not the string "false"."""
     raw_bytes = create_test_image_bytes(80, 80)
     b64_str = base64.b64encode(raw_bytes).decode("ascii")
 
     res = client.post(
         "/v1/vision/analyze",
+        headers=auth_headers,
+        json={"image_base64": b64_str, "include_telemetry": "false"},
+    )
+    assert res.status_code == 400
+    assert "include_telemetry" in res.json()["detail"]
+
+
+@pytest.mark.parametrize("value", ["abc", None, 12.5, True])
+def test_vision_analyze_rejects_invalid_max_dimension_json(client, auth_headers, value):
+    """max_dimension accepts integers only; wrong types are 400 not 500."""
+    raw_bytes = create_test_image_bytes(80, 80)
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        json={"image_base64": b64_str, "max_dimension": value},
+    )
+    assert res.status_code == 400
+    assert "max_dimension" in res.json()["detail"]
+
+
+def test_vision_analyze_rejects_invalid_max_dimension_multipart(client, auth_headers):
+    """Multipart max_dimension must parse as an integer."""
+    raw_bytes = create_test_image_bytes(80, 80)
+
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        data={"max_dimension": "large"},
+        files={"file": ("test.png", raw_bytes, "image/png")},
+    )
+    assert res.status_code == 400
+    assert "max_dimension" in res.json()["detail"]
+
+
+def test_vision_analyze_exclude_telemetry(client, auth_headers):
+    """include_telemetry=False excludes telemetry and SAMP from the response/prompt."""
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.connected = True
+    bridge.handle_line(json.dumps({
+        "evt": "telemetry",
+        "temp": 41.5,
+        "light": 999,
+    }))
+    set_default_bridge(bridge)
+
+    raw_bytes = create_test_image_bytes(80, 80)
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
         json={
             "image_base64": b64_str,
             "prompt": "Color check",
@@ -172,3 +267,133 @@ def test_vision_analyze_exclude_telemetry(client):
     data = res.json()
     assert data["ok"] is True
     assert data["telemetry"] is None
+    assert "SAMP" not in data["description"]
+    assert "41.5" not in data["description"]
+
+
+def test_vision_analyze_multipart_exclude_telemetry(client, auth_headers):
+    """Multipart include_telemetry=false disables the telemetry response."""
+    raw_bytes = create_test_image_bytes(80, 80)
+
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        data={"include_telemetry": "false"},
+        files={"file": ("test.png", raw_bytes, "image/png")},
+    )
+    assert res.status_code == 200
+    assert res.json()["telemetry"] is None
+
+
+def test_vision_analyze_rejects_oversized_request(client, auth_headers, monkeypatch):
+    """Request bodies above the configured byte cap return 413."""
+    monkeypatch.setattr(vision_module, "MAX_REQUEST_BYTES", 100)
+    raw_bytes = create_test_image_bytes(200, 200)
+    b64_str = base64.b64encode(raw_bytes).decode("ascii")
+
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        json={"image_base64": b64_str},
+    )
+    assert res.status_code == 413
+
+
+def test_vision_analyze_rejects_oversized_pixels(client, auth_headers, monkeypatch):
+    """Images above the pixel cap return 400 before decode."""
+    monkeypatch.setattr(vision_module, "MAX_IMAGE_PIXELS", 100)
+    raw_bytes = create_test_image_bytes(20, 20)
+
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        json={"image_base64": base64.b64encode(raw_bytes).decode("ascii")},
+    )
+    assert res.status_code == 400
+    assert "pixel limit" in res.json()["detail"]
+
+
+def test_vision_analyze_returns_503_without_provider(client, auth_headers, monkeypatch):
+    """No provider and no explicit mock flag is a clear 503, never fake output."""
+    monkeypatch.delenv("POTAETO_VISION_MOCK", raising=False)
+    raw_bytes = create_test_image_bytes(80, 80)
+
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        json={"image_base64": base64.b64encode(raw_bytes).decode("ascii")},
+    )
+    assert res.status_code == 503
+    assert "Vision analysis is not configured" in res.json()["detail"]
+
+
+class FakeOpenRouterProvider:
+    """Minimal OpenRouter-shaped provider for routing tests."""
+
+    name = "openrouter"
+    api_key = "test-key"
+    base_url = "https://openrouter.example/api/v1"
+    default_headers: dict[str, str] = {}
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json",
+            **self.default_headers,
+        }
+
+
+class FakeAsyncClient:
+    captured: dict[str, object] = {}
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        return False
+
+    async def post(self, url, headers=None, json=None):
+        FakeAsyncClient.captured = {"url": url, "headers": headers, "json": json}
+        request = httpx.Request("POST", url)
+        return httpx.Response(
+            200,
+            request=request,
+            json={
+                "choices": [
+                    {"message": {"content": "A red square on a desk."}}
+                ]
+            },
+        )
+
+
+def test_vision_analyze_uses_configured_openrouter_model(
+    client, auth_headers, monkeypatch
+):
+    """The live path resolves the provider accessors and POTAETO_VISION_MODEL."""
+    monkeypatch.setenv("POTAETO_VISION_MODEL", "test/vision-model")
+    monkeypatch.setattr(httpx, "AsyncClient", FakeAsyncClient)
+    client.app.state.providers.register(FakeOpenRouterProvider())
+
+    raw_bytes = create_test_image_bytes(80, 80)
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        json={"image_base64": base64.b64encode(raw_bytes).decode("ascii")},
+    )
+
+    assert res.status_code == 200
+    data = res.json()
+    assert data["provider"] == "openrouter"
+    assert data["model"] == "test/vision-model"
+    assert data["description"] == "A red square on a desk."
+
+    captured = FakeAsyncClient.captured
+    assert captured["url"] == "https://openrouter.example/api/v1/chat/completions"
+    assert captured["headers"]["Authorization"] == "Bearer test-key"
+    assert captured["json"]["model"] == "test/vision-model"
+    content = captured["json"]["messages"][0]["content"]
+    assert content[1]["type"] == "image_url"
+    assert content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,")

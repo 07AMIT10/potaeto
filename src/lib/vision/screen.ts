@@ -3,9 +3,19 @@
  *
  * Invokes native Rust Tauri command `capture_screen` on desktop,
  * and falls back to WebRTC `getDisplayMedia` in standard browser environments.
+ *
+ * Capture failures are explicit: callers get a rejection they can surface to
+ * the user, never a blank placeholder frame that looks like a real capture.
  */
 
 import { isTauri } from '@/lib/native/platform';
+
+export class ScreenCaptureUnavailableError extends Error {
+  constructor(message = 'Screen capture unavailable') {
+    super(message);
+    this.name = 'ScreenCaptureUnavailableError';
+  }
+}
 
 export async function captureScreen(): Promise<string> {
   // Desktop Tauri environment
@@ -16,7 +26,11 @@ export async function captureScreen(): Promise<string> {
       if (base64Data) {
         return base64Data;
       }
+      throw new ScreenCaptureUnavailableError();
     } catch (err) {
+      if (err instanceof ScreenCaptureUnavailableError) {
+        throw err;
+      }
       console.warn('Tauri native screen capture failed, falling back to WebRTC:', err);
     }
   }
@@ -32,22 +46,30 @@ export async function captureScreen(): Promise<string> {
 
       const video = document.createElement('video');
       video.srcObject = stream;
-      await new Promise<void>((resolve) => {
+      await new Promise<void>((resolve, reject) => {
         video.onloadedmetadata = () => {
-          video.play().then(() => resolve()).catch(() => resolve());
+          video.play().then(() => resolve()).catch(() => reject(
+            new ScreenCaptureUnavailableError(),
+          ));
         };
+        video.onerror = () => reject(new ScreenCaptureUnavailableError());
       });
 
       const canvas = document.createElement('canvas');
       canvas.width = video.videoWidth || 1280;
       canvas.height = video.videoHeight || 720;
       const ctx = canvas.getContext('2d');
-      if (ctx) {
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        return canvas.toDataURL('image/png');
+      if (!ctx) {
+        throw new ScreenCaptureUnavailableError();
       }
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL('image/png');
     } catch (err) {
+      if (err instanceof ScreenCaptureUnavailableError) {
+        throw err;
+      }
       console.warn('Web getDisplayMedia screen capture failed:', err);
+      throw new ScreenCaptureUnavailableError();
     } finally {
       if (stream) {
         for (const track of stream.getTracks()) {
@@ -57,6 +79,5 @@ export async function captureScreen(): Promise<string> {
     }
   }
 
-  // Final fallback: blank 1x1 test image
-  return 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+  throw new ScreenCaptureUnavailableError();
 }

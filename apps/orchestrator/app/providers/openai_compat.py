@@ -52,6 +52,18 @@ class OpenAICompatibleProvider(Provider):
         self._default_headers = default_headers or {}
         self._timeout_sec = timeout_sec
 
+    @property
+    def api_key(self) -> str:
+        return self._api_key
+
+    @property
+    def base_url(self) -> str:
+        return self._base_url
+
+    @property
+    def default_headers(self) -> dict[str, str]:
+        return dict(self._default_headers)
+
     def _request_payload(self, request: TextRequest, stream: bool) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": request.model_key,

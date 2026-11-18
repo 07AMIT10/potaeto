@@ -258,6 +258,30 @@ export interface TelemetryData {
   ok?: boolean;
 }
 
+export interface VisionAnalyzeInput {
+  imageBase64: string;
+  prompt?: string;
+  includeTelemetry?: boolean;
+  /** Downsample target; the core clamps it to 64–1024. */
+  maxDimension?: number;
+}
+
+export interface VisionDimensions {
+  original_width: number;
+  original_height: number;
+  processed_width: number;
+  processed_height: number;
+}
+
+export interface VisionAnalyzeResult {
+  ok: boolean;
+  description: string;
+  telemetry: Record<string, unknown> | null;
+  provider: string;
+  model: string;
+  dimensions: VisionDimensions;
+}
+
 export interface HardwareStatus {
   connected: boolean;
   transport: 'usb' | 'ble' | 'none' | string;
