@@ -156,6 +156,29 @@ def retract_memory(
     return {"status": "retracted", "id": memory_id}
 
 
+@router.post("/{memory_id}/restore")
+def restore_memory(
+    memory_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> dict[str, Any]:
+    """Put a retracted memory back; only a retracted memory can be restored."""
+    service = MemoryService(db)
+    try:
+        restored = service.restore(memory_id)
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"memory {memory_id} not found",
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+    return {"status": restored.status, "id": restored.id}
+
+
 @router.post("/{memory_id}/supersede")
 def supersede_memory(
     memory_id: str,
