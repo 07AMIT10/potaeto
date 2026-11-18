@@ -110,17 +110,18 @@ function installCanvasMock(dataUrl = 'data:image/jpeg;base64,VVBMT0FERUQ=') {
   return { drawImage, toDataURL };
 }
 
-function installCameraMock() {
+function installCameraMock(devices: MediaDeviceInfo[] = []) {
   const track = { stop: vi.fn() };
   const stream = {
     active: true,
     getTracks: () => [track],
   } as unknown as MediaStream;
   const getUserMedia = vi.fn().mockResolvedValue(stream);
+  const enumerateDevices = vi.fn().mockResolvedValue(devices);
   Object.defineProperty(navigator, 'mediaDevices', {
     configurable: true,
     value: {
-      enumerateDevices: vi.fn().mockResolvedValue([]),
+      enumerateDevices,
       getUserMedia,
     },
   });
@@ -132,7 +133,7 @@ function installCameraMock() {
     });
   }
   vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue(undefined);
-  return { track, stream, getUserMedia };
+  return { track, stream, getUserMedia, enumerateDevices };
 }
 
 let createImageBitmapMock: ReturnType<typeof vi.fn>;
@@ -208,6 +209,46 @@ describe('VisionCompanionHUD', () => {
     expect(screen.getByTestId('vision-hud-title')).toHaveTextContent(/^Vision HUD$/i);
     expect(screen.queryByText(/Po Vision HUD/i)).toBeNull();
     expect(screen.getByText(/^live$/i)).toBeDefined();
+  });
+
+  it('moves the camera selector below the header when multiple cameras exist', async () => {
+    installCameraMock([
+      { kind: 'videoinput', deviceId: 'cam-front', label: 'Front camera' } as MediaDeviceInfo,
+      { kind: 'videoinput', deviceId: 'cam-rear', label: 'Rear camera' } as MediaDeviceInfo,
+    ]);
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    const select = await screen.findByTestId('hud-camera-select');
+    const header = screen.getByTestId('hud-header');
+    expect(header.contains(select)).toBe(false);
+    expect(header).toHaveTextContent(/Vision HUD/i);
+    expect(screen.getByTestId('vision-hud-title')).toHaveTextContent(/^Vision HUD$/i);
+    expect(screen.getByText('Camera')).toBeDefined();
+  });
+
+  it('does not render a camera selector row for a single camera', async () => {
+    const { enumerateDevices } = installCameraMock([
+      { kind: 'videoinput', deviceId: 'cam-only', label: 'Solo camera' } as MediaDeviceInfo,
+    ]);
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => expect(enumerateDevices).toHaveBeenCalled());
+    expect(screen.queryByTestId('hud-camera-select')).toBeNull();
+    expect(screen.queryByText('Camera')).toBeNull();
+  });
+
+  it('does not render a camera selector row when no cameras are found', async () => {
+    const { enumerateDevices } = installCameraMock([]);
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => expect(enumerateDevices).toHaveBeenCalled());
+    expect(screen.queryByTestId('hud-camera-select')).toBeNull();
   });
 
   it('calls onClose when close button is clicked', () => {

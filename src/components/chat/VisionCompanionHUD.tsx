@@ -509,7 +509,10 @@ export function VisionCompanionHUD({
       style={{ minHeight: '340px' }}
     >
       {/* Top HUD Header */}
-      <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10 bg-white/5 backdrop-blur-md">
+      <div
+        data-testid="hud-header"
+        className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10 bg-white/5 backdrop-blur-md"
+      >
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span className="flex h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
           <span
@@ -531,20 +534,6 @@ export function VisionCompanionHUD({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
-          {devices.length > 1 && (
-            <select
-              value={selectedDeviceId}
-              onChange={(e) => setSelectedDeviceId(e.target.value)}
-              className="text-[10px] bg-black/40 border border-white/20 rounded px-1.5 py-0.5 text-white/90 outline-none"
-              aria-label="Select camera device"
-            >
-              {devices.map((d) => (
-                <option key={d.deviceId} value={d.deviceId} className="bg-neutral-900 text-white">
-                  {d.label}
-                </option>
-              ))}
-            </select>
-          )}
           <button
             type="button"
             onClick={handleClose}
@@ -557,6 +546,32 @@ export function VisionCompanionHUD({
           </button>
         </div>
       </div>
+
+      {/* Camera selector: its own row so it cannot squeeze the header title. */}
+      {devices.length > 1 && (
+        <div className="flex items-center gap-2 px-3.5 py-1.5 border-b border-white/10 bg-white/[0.03]">
+          <label
+            htmlFor="hud-camera-select"
+            className="shrink-0 text-[10px] font-medium uppercase tracking-wider text-white/50"
+          >
+            Camera
+          </label>
+          <select
+            id="hud-camera-select"
+            data-testid="hud-camera-select"
+            value={selectedDeviceId}
+            onChange={(e) => setSelectedDeviceId(e.target.value)}
+            className="min-w-0 flex-1 text-[10px] bg-black/40 border border-white/20 rounded px-1.5 py-0.5 text-white/90 outline-none"
+            aria-label="Select camera device"
+          >
+            {devices.map((d) => (
+              <option key={d.deviceId} value={d.deviceId} className="bg-neutral-900 text-white">
+                {d.label}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
 
       {/* Viewfinder Stage */}
       <div className="relative aspect-video w-full bg-neutral-950 flex items-center justify-center overflow-hidden">
