@@ -169,6 +169,14 @@ def robot_status_endpoint() -> dict[str, Any]:
             return value
         return getattr(active_bridge, name, None)
 
+    # A BLE link has no serial device path; reporting the (inactive) USB port
+    # while BLE is active makes the UI claim a path that is not in use.
+    port = (
+        None
+        if transport == "ble"
+        else getattr(bridge, "port", None) or getattr(usb_bridge, "port", None)
+    )
+
     return {
         "ok": True,
         "connected": bridge.is_connected,
@@ -176,7 +184,7 @@ def robot_status_endpoint() -> dict[str, Any]:
         "active_transport": transport,
         "usb_connected": usb_conn,
         "ble_connected": ble_conn,
-        "port": getattr(bridge, "port", None) or getattr(usb_bridge, "port", None),
+        "port": port,
         "last_telemetry_at": health("last_telemetry_at"),
         "last_command_at": health("last_command_at"),
         "last_error": health("last_error"),

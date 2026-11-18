@@ -46,3 +46,15 @@ def paired_device(api_db):
     UserRepo(api_db).create("u1", user_id="u1")
     service = PairingService(api_db)
     return service.exchange(service.create_code("u1"), "test-device")
+
+
+@pytest.fixture()
+def auth_headers(api_db):
+    """Bearer header for the device routes (independent of ``paired_device``)."""
+    from app.auth.pairing import PairingService
+    from app.db.repositories.users import UserRepo
+
+    UserRepo(api_db).create("auth-user", user_id="auth-user")
+    service = PairingService(api_db)
+    token = service.exchange(service.create_code("auth-user"), "auth-device").token
+    return {"Authorization": f"Bearer {token}"}

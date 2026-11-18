@@ -9,7 +9,7 @@ import pytest
 
 from app.hardware.arduino import ArduinoBridge
 from app.hardware.ble_bridge import BleBridge
-from app.hardware.unified_bridge import UnifiedRobotBridge
+from app.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
 
 
 class MockBridge:
@@ -208,3 +208,56 @@ async def test_high_level_actuation_actions():
     r_led = await unified.set_led(r=0, g=255, b=128, pattern="breathe")
     assert r_led["ok"] is True
     assert usb.last_command == ("led", {"r": 0, "g": 255, "b": 128, "pattern": "breathe"})
+
+
+def test_ble_telemetry_populates_unified_health_fields():
+    """BLE frames make the active link's health fields observable."""
+    usb = ArduinoBridge(port="/dev/ttyACM0")
+    usb.connected = False
+    ble = BleBridge()
+    ble.connected = True
+    unified = UnifiedRobotBridge(usb_bridge=usb, ble_bridge=ble)
+
+    assert unified.active_transport == "ble"
+    assert unified.last_telemetry_at is None
+    assert unified.protocol_version is None
+
+    ble.feed_bytes(b'{"evt":"telemetry","v":1,"temp":22.5,"hum":40}\n')
+
+    assert unified.is_connected is True
+    assert unified.last_telemetry_at is not None
+    assert unified.protocol_version == 1
+    assert unified.last_error is None
+
+
+def test_status_endpoint_reports_ble_health_and_no_serial_port():
+    """BLE status carries BLE health and does not advertise an idle USB path."""
+    from app.api.robot import robot_status_endpoint
+
+    usb = MockBridge("usb", connected=False)
+    usb.port = "/dev/ttyACM0"
+    usb.last_telemetry_at = 100.0
+    usb.last_command_at = 101.0
+    usb.protocol_version = 1
+    ble = MockBridge("ble", connected=True)
+    ble.last_telemetry_at = 1760000000.0
+    ble.last_command_at = 1760000001.0
+    ble.protocol_version = 2
+    ble.last_error = None
+
+    unified = UnifiedRobotBridge(usb_bridge=usb, ble_bridge=ble)  # type: ignore[arg-type]
+    set_unified_bridge(unified)
+    try:
+        body = robot_status_endpoint()
+    finally:
+        set_unified_bridge(None)
+
+    assert body["connected"] is True
+    assert body["transport"] == "ble"
+    assert body["usb_connected"] is False
+    assert body["ble_connected"] is True
+    assert body["port"] is None
+    assert body["last_telemetry_at"] == 1760000000.0
+    assert body["last_command_at"] == 1760000001.0
+    assert body["protocol_version"] == 2
+    assert body["last_error"] is None

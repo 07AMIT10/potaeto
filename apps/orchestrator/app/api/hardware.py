@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
+from app.auth.dependencies import AuthContext, require_device
+from app.db.repositories.base import fetch_all
 from app.hardware.alerts import EnvironmentalAlert, get_alert_manager
 from app.hardware.unified_bridge import get_unified_bridge
 from app.tools.monitor import _cpu_temp_c
@@ -117,6 +119,13 @@ DEFAULT_HISTORY_FIELDS = ("temp", "hum", "press", "light", "sound", "prox")
 MAX_HISTORY_POINTS = 2000
 DEFAULT_HISTORY_BUCKET = 10
 MAX_HISTORY_BUCKET = 86400
+#: Serial events are pruned after 7 days, and the UI's widest chart window is
+#: 7 days, so an unbounded `since` can never add data. Clamping keeps the
+#: bucket count (and the SQLite scan) bounded.
+MAX_HISTORY_WINDOW_SEC = 7 * 24 * 60 * 60.0
+#: Sub-five-second buckets add no visible detail at 2 Hz telemetry and make a
+#: long window (hundreds of thousands of buckets) expensive to group in SQL.
+MIN_HISTORY_BUCKET = 5
 
 
 def _history_aggregate_sql(name: str) -> str | None:
@@ -290,6 +299,7 @@ async def set_led(request: LedControlRequest) -> LedControlResponse:
 @router.get("/telemetry/history", response_model=TelemetryHistoryResponse)
 def get_telemetry_history(
     request: Request,
+    _ctx: Annotated[AuthContext, Depends(require_device)],
     since: float | None = None,
     until: float | None = None,
     fields: str | None = None,
@@ -301,13 +311,22 @@ def get_telemetry_history(
     (``json_extract`` + ``AVG``), aliases (``tempC``/``pressHpa``/``a``) are
     folded in by the fixed field map, and the query returns at most 2,000
     buckets so a long window never loads raw 2 Hz rows into Python.
+
+    The window is clamped to :data:`MAX_HISTORY_WINDOW_SEC` and the bucket to
+    :data:`MIN_HISTORY_BUCKET`; otherwise ``since=0&bucket=1`` would ask SQLite
+    to group millions of buckets.
     """
     resolved_until = float(until) if until is not None else time.time()
     resolved_since = float(since) if since is not None else resolved_until - 3600.0
     if resolved_since > resolved_until:
         resolved_since, resolved_until = resolved_until, resolved_since
+    resolved_since = max(resolved_since, resolved_until - MAX_HISTORY_WINDOW_SEC)
 
-    resolved_bucket = DEFAULT_HISTORY_BUCKET if bucket <= 0 else min(bucket, MAX_HISTORY_BUCKET)
+    resolved_bucket = (
+        DEFAULT_HISTORY_BUCKET
+        if bucket <= 0
+        else max(MIN_HISTORY_BUCKET, min(bucket, MAX_HISTORY_BUCKET))
+    )
     resolved_fields = _parse_history_fields(fields)
 
     db = getattr(request.app.state, "db", None)
@@ -322,34 +341,31 @@ def get_telemetry_history(
         grouped = ", ".join(
             expression + ' AS "' + name + '"' for name, expression in aggregations
         )
-        event_params = {
-            f"event_{index}": event_type
-            for index, event_type in enumerate(TELEMETRY_EVENT_TYPES)
-        }
-        placeholders = ", ".join(f":{key}" for key in event_params)
+        placeholders = ", ".join("?" for _ in TELEMETRY_EVENT_TYPES)
         # Group in SQLite and keep only the newest MAX_HISTORY_POINTS buckets;
         # the outer ORDER BY restores chronological order for the chart.
         sql = (
             f"SELECT bucket_start, {selected} FROM ("
-            "SELECT CAST(created_at / :bucket AS INTEGER) * :bucket AS bucket_start, "
+            "SELECT CAST(created_at / ? AS INTEGER) * ? AS bucket_start, "
             f"{grouped} FROM serial_events "
             f"WHERE event_type IN ({placeholders}) "
             "AND json_valid(payload_json) "
             "AND json_type(payload_json) = 'object' "
-            "AND created_at >= :since AND created_at <= :until "
-            "GROUP BY bucket_start ORDER BY bucket_start DESC LIMIT :limit"
+            "AND created_at >= ? AND created_at <= ? "
+            "GROUP BY bucket_start ORDER BY bucket_start DESC LIMIT ?"
             ") ORDER BY bucket_start ASC"
         )
-        rows = db.execute(
-            sql,
-            {
-                **event_params,
-                "bucket": resolved_bucket,
-                "since": resolved_since,
-                "until": resolved_until,
-                "limit": MAX_HISTORY_POINTS,
-            },
-        ).fetchall()
+        params: list[Any] = [
+            resolved_bucket,
+            resolved_bucket,
+            *TELEMETRY_EVENT_TYPES,
+            resolved_since,
+            resolved_until,
+            MAX_HISTORY_POINTS,
+        ]
+        # fetch_all executes and consumes under WRITE_LOCK: telemetry writes on
+        # every frame must not reset a cursor that outlives the lock.
+        rows = fetch_all(db, sql, params)
         for row in rows:
             values = {
                 name: round(float(row[name]), 3)
@@ -390,7 +406,10 @@ def get_sensor_alerts() -> AlertsResponse:
 
 
 @router.get("/sensors/alerts/history", response_model=AlertsHistoryResponse)
-def get_sensor_alert_history(limit: int = 50) -> AlertsHistoryResponse:
+def get_sensor_alert_history(
+    _ctx: Annotated[AuthContext, Depends(require_device)],
+    limit: int = 50,
+) -> AlertsHistoryResponse:
     """Return recent environmental alerts recorded from ingested telemetry."""
     manager = get_alert_manager()
     history = manager.get_history(limit=max(1, min(limit, 200)))

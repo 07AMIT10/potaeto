@@ -507,7 +507,9 @@ def _insert_telemetry(conn: sqlite3.Connection, payload: dict, created_at: float
     )
 
 
-def test_history_buckets_aliases_and_filters(client, api_db: sqlite3.Connection):
+def test_history_buckets_aliases_and_filters(
+    client, auth_headers, api_db: sqlite3.Connection
+):
     """History normalizes aliases, averages into buckets, and honours fields."""
     now = int(time.time())
     for i in range(100):
@@ -532,6 +534,7 @@ def test_history_buckets_aliases_and_filters(client, api_db: sqlite3.Connection)
             "fields": "temp,hum,press,light",
             "bucket": 10,
         },
+        headers=auth_headers,
     ).json()
 
     assert body["fields"] == ["temp", "hum", "press", "light"]
@@ -547,24 +550,30 @@ def test_history_buckets_aliases_and_filters(client, api_db: sqlite3.Connection)
         assert point["values"]["press"] == 1013.0
 
 
-def test_history_caps_points_at_2000(client, api_db: sqlite3.Connection):
+def test_history_caps_points_at_2000(client, auth_headers, api_db: sqlite3.Connection):
     """A dense window is capped at 2,000 points instead of returning raw rows."""
     now = int(time.time())
-    for i in range(2500):
-        _insert_telemetry(api_db, {"evt": "telemetry", "temp": 20.0 + (i % 5)}, now - 2500 + i)
+    # bucket=1 is clamped to 5 s, so a >10,000 s window is needed for >2,000
+    # buckets. One row per second keeps the raw sample count realistic.
+    for i in range(12_000):
+        _insert_telemetry(api_db, {"evt": "telemetry", "temp": 20.0 + (i % 5)}, now - 12000 + i)
     api_db.commit()
 
     body = client.get(
         "/v1/hardware/telemetry/history",
-        params={"since": now - 3000, "until": now + 10, "fields": "temp", "bucket": 1},
+        params={"since": now - 12100, "until": now + 10, "fields": "temp", "bucket": 1},
+        headers=auth_headers,
     ).json()
 
+    assert body["bucket"] == 5
     assert len(body["points"]) == 2000
 
 
-def test_history_is_empty_without_rows(client):
+def test_history_is_empty_without_rows(client, auth_headers):
     """No history returns an empty points list, not a fake flat line."""
-    body = client.get("/v1/hardware/telemetry/history").json()
+    body = client.get(
+        "/v1/hardware/telemetry/history", headers=auth_headers
+    ).json()
     assert body["points"] == []
     assert body["ok"] is True
 
@@ -584,7 +593,7 @@ def test_alert_manager_updates_on_ingest(db: sqlite3.Connection):
     manager.reset()
 
 
-def test_alerts_history_endpoint(client):
+def test_alerts_history_endpoint(client, auth_headers):
     """The alerts history endpoint returns recent alert entries."""
     from app.hardware.alerts import get_alert_manager
 
@@ -592,7 +601,9 @@ def test_alerts_history_endpoint(client):
     manager.reset()
     manager.update({"temperature": 40.0, "sound": 90.0})
 
-    body = client.get("/v1/hardware/sensors/alerts/history").json()
+    body = client.get(
+        "/v1/hardware/sensors/alerts/history", headers=auth_headers
+    ).json()
 
     assert body["ok"] is True
     assert body["count"] >= 1
