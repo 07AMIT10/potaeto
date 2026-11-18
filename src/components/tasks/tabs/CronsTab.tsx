@@ -470,17 +470,25 @@ export function CronsTab({
                   type="button"
                   role="switch"
                   aria-checked={job.enabled}
-                  aria-label={`${job.name} enabled`}
+                  aria-label={`${job.name}: ${job.enabled ? 'enabled' : 'disabled'}`}
+                  data-testid={`job-toggle-${job.id}`}
                   onClick={() => void handleToggle(job)}
-                  className={`relative shrink-0 w-10 h-5 rounded-full transition-colors ${
-                    job.enabled ? 'bg-potato-500' : 'bg-black/20 dark:bg-white/20'
-                  }`}
+                  disabled={isPending}
+                  className="inline-flex h-11 w-11 shrink-0 touch-manipulation items-center justify-center rounded-full focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-potato-500 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <span
-                    className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${
-                      job.enabled ? 'left-5' : 'left-0.5'
+                    aria-hidden="true"
+                    data-testid={`job-toggle-track-${job.id}`}
+                    className={`relative block h-5 w-10 rounded-full transition-colors ${
+                      job.enabled ? 'bg-potato-500' : 'bg-black/20 dark:bg-white/20'
                     }`}
-                  />
+                  >
+                    <span
+                      className={`absolute top-0.5 w-4 h-4 rounded-full bg-white shadow transition-all ${
+                        job.enabled ? 'left-5' : 'left-0.5'
+                      }`}
+                    />
+                  </span>
                 </button>
               </div>
 
@@ -512,6 +520,15 @@ export function CronsTab({
                   className="btn-primary text-xs px-3 py-1"
                 >
                   Run now
+                </button>
+                <button
+                  type="button"
+                  data-testid={`job-toggle-action-${job.id}`}
+                  onClick={() => void handleToggle(job)}
+                  disabled={isPending}
+                  className="text-xs px-3 py-1 rounded-lg border border-[var(--card-border)] text-[var(--muted)] hover:text-[var(--foreground)] disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {job.enabled ? 'Disable' : 'Enable'}
                 </button>
                 <button
                   type="button"
