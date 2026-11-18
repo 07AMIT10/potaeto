@@ -355,3 +355,89 @@ def test_history_reads_through_locked_fetch_all(
     assert body["points"][0]["values"]["temp"] == pytest.approx(21.0)
     assert len(calls) == 1
     assert "GROUP BY bucket_start" in calls[0]
+
+
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_hpa"),
+    [
+        # Legacy firmware: raw kPa key.
+        ({"evt": "telemetry", "pressHpa": 91.8}, 918.0),
+        # table_robot_v3: already hPa.
+        ({"evt": "telemetry", "pressHpa": 918}, 918.0),
+        # Already-normalized payloads use the canonical `press` key.
+        ({"evt": "telemetry", "press": 91.8}, 918.0),
+        ({"evt": "telemetry", "press": 918}, 918.0),
+    ],
+)
+def test_history_pressure_matches_telemetry_unit_rule(
+    client, auth_headers, api_db: sqlite3.Connection, payload: dict, expected_hpa: float
+):
+    """History scales kPa (< 200) to hPa and leaves hPa untouched."""
+    start = 1_700_000_000
+    _insert(api_db, payload, start)
+    api_db.commit()
+
+    body = _history(
+        client, auth_headers, since=start, until=start + 10, fields="press", bucket=10
+    )
+
+    assert len(body["points"]) == 1
+    assert body["points"][0]["values"]["press"] == pytest.approx(expected_hpa)
+
+
+def test_history_mixed_pressure_units_average_in_hpa(
+    client, auth_headers, api_db: sqlite3.Connection
+):
+    """A bucket containing both firmware formats averages comparable hPa values."""
+    start = 1_700_000_000
+    _insert(api_db, {"evt": "telemetry", "pressHpa": 91.8}, start)
+    _insert(api_db, {"evt": "telemetry", "pressHpa": 918}, start + 1)
+    api_db.commit()
+
+    body = _history(
+        client, auth_headers, since=start, until=start + 10, fields="press", bucket=10
+    )
+
+    assert body["points"][0]["values"]["press"] == pytest.approx(918.0)
+
+
+def test_history_pressure_scaling_leaves_other_fields_unchanged(
+    client, auth_headers, api_db: sqlite3.Connection
+):
+    """Only pressure is unit-normalized; temperature, humidity, and light stay raw."""
+    start = 1_700_000_000
+    _insert(
+        api_db,
+        {
+            "evt": "telemetry",
+            "temp": 23.4,
+            "hum": 48.7,
+            "pressHpa": 91.8,
+            "a": 250,
+            "snd": 55,
+            "proximity": 12,
+        },
+        start,
+    )
+    api_db.commit()
+
+    body = _history(
+        client,
+        auth_headers,
+        since=start,
+        until=start + 10,
+        fields="temp,hum,press,light,sound,prox",
+        bucket=10,
+    )
+
+    assert body["points"][0]["values"] == {
+        "hum": pytest.approx(48.7),
+        "light": pytest.approx(250.0),
+        "press": pytest.approx(918.0),
+        "prox": pytest.approx(12.0),
+        "sound": pytest.approx(55.0),
+        "temp": pytest.approx(23.4),
+    }
+
