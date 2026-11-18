@@ -6,6 +6,8 @@ import { createPotatoAvatar, type PotatoAvatar3D, type VisemeName } from '@/lib/
 import { PotatoPhysicsController, triggerHapticPoke } from '@/lib/avatar/potato-physics';
 import { AvatarFace } from '@/components/AvatarFace';
 import type { ExpressionState } from '@/lib/expressions/types';
+import { CoreClient } from '@/lib/core/client';
+import { coreBaseUrl, useCore } from '@/components/providers/CoreProvider';
 
 export interface Potato3DCanvasHandle {
   nod: (durationMs?: number) => void;
@@ -31,6 +33,7 @@ export interface Potato3DCanvasProps {
   isRobotWaving?: boolean;
   targetGaze?: { x: number; y: number } | null;
   onAvatarReady?: (avatar: PotatoAvatar3D) => void;
+  client?: CoreClient;
 }
 
 function checkWebGLSupport(): boolean {
@@ -89,9 +92,22 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       isRobotWaving,
       targetGaze,
       onAvatarReady,
+      client: propClient,
     }: Potato3DCanvasProps,
     ref
   ) {
+    let fallbackClient: CoreClient | null = null;
+    try {
+      fallbackClient = useCore().client;
+    } catch {
+      // Rendered outside CoreProvider (e.g. testing or standalone)
+      fallbackClient = null;
+    }
+    const clientRef = useRef<CoreClient | null>(null);
+    if (!clientRef.current) {
+      clientRef.current = propClient || fallbackClient || new CoreClient({ baseUrl: coreBaseUrl() });
+    }
+
     const containerRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
     const avatarRef = useRef<PotatoAvatar3D | null>(null);
@@ -277,15 +293,7 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       physics.poke(-2.5);
       triggerHapticPoke();
       propsRef.current.onPoke?.();
-      try {
-        fetch('/v1/hardware/express', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ state: 'curious' }),
-        }).catch(() => {});
-      } catch {
-        // Fallback in headless / offline environments
-      }
+      void clientRef.current?.robotExpress('curious').catch(() => {});
       try {
         canvas.setPointerCapture(e.pointerId);
       } catch {
@@ -489,15 +497,7 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
           if (!interactive) return;
           triggerHapticPoke();
           onPoke?.();
-          try {
-            fetch('/v1/hardware/express', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ state: 'curious' }),
-            }).catch(() => {});
-          } catch {
-            // Fallback
-          }
+          void clientRef.current?.robotExpress('curious').catch(() => {});
         }}
       >
         <AvatarFace

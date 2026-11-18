@@ -121,7 +121,9 @@ POTAETO_MEMORY_DIR=/home/operator/agent-memory
 OPENCODE_API_KEY=<opencode-go key>        # or OPENROUTER_API_KEY
 ```
 
-Optional: `POTAETO_PROVIDER=opencode_go` (preferred provider; empty uses
+Optional: `POTAETO_ARDUINO_PORT=/dev/ttyACM1` (overrides the
+`/dev/potaeto-arduino` symlink when the board enumerates elsewhere),
+`POTAETO_PROVIDER=opencode_go` (preferred provider; empty uses
 catalog order), `POTAETO_MAX_OUTPUT_TOKENS=4096` (caps provider output; when
 omitted, OpenRouter uses the model maximum and may return a 402),
 `POTAETO_MEMORY_SCOPE=project:Anveshak` (retrieval scope; `global` means global
@@ -179,7 +181,7 @@ Hardening in the unit:
 | `ProtectSystem=strict` | Whole filesystem read-only to the service |
 | `ReadWritePaths=/opt/potaeto/data /home/operator/agent-memory` | Only these paths are writable |
 | `MemoryMax=512M` / `CPUQuota=200%` / `Nice=5` | Leaves the rest of the 8 GB box headroom |
-| `SupplementaryGroups=dialout` / `DeviceAllow=/dev/ttyACM0 rw` | Future serial bridge only |
+| `SupplementaryGroups=dialout` / `DeviceAllow=/dev/ttyACM0 rw` | Serial bridge; `DeviceAllow` matches device nodes, not globs, so add an exact line for any other `ttyACM*` node |
 | `Restart=on-failure` | Recovers from crashes |
 
 Logs: `journalctl -u potaeto-core -f`.

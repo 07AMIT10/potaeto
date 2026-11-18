@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
 import time
 import uuid
@@ -22,8 +23,10 @@ from app.db.connection import WRITE_LOCK
 logger = logging.getLogger(__name__)
 
 DEFAULT_PORT = "/dev/potaeto-arduino"
+PORT_ENV_VAR = "POTAETO_ARDUINO_PORT"
 DEFAULT_BAUDRATE = 115200
 DEFAULT_TIMEOUT_SEC = 3.0
+HANDSHAKE_TIMEOUT_SEC = 1.0
 RETENTION_SECONDS_7_DAYS = 7 * 86400.0
 
 
@@ -32,13 +35,15 @@ class ArduinoBridge:
 
     def __init__(
         self,
-        port: str = DEFAULT_PORT,
+        port: str | None = None,
         baudrate: int = DEFAULT_BAUDRATE,
         timeout: float = DEFAULT_TIMEOUT_SEC,
         db: sqlite3.Connection | None = None,
         retention_seconds: float = RETENTION_SECONDS_7_DAYS,
     ) -> None:
-        self.port = port
+        # An explicit port wins; otherwise honour POTAETO_ARDUINO_PORT before
+        # falling back to the canonical udev symlink.
+        self.port = port or os.environ.get(PORT_ENV_VAR) or DEFAULT_PORT
         self.baudrate = baudrate
         self.timeout = timeout
         self.db = db
@@ -52,6 +57,12 @@ class ArduinoBridge:
         self._latest_telemetry: dict[str, Any] = {}
         self._mock_responses: dict[str, dict[str, Any]] = {}
         self._last_prune_time: float = 0.0
+
+        # Observability: distinguish "port open" from "firmware responding".
+        self.last_telemetry_at: float | None = None
+        self.last_command_at: float | None = None
+        self.last_error: str | None = None
+        self.protocol_version: int | None = None
 
         # Debug/inspection hooks for tests and observability
         self.last_sent_payload: dict[str, Any] | None = None
@@ -173,15 +184,16 @@ class ArduinoBridge:
     # -- Serial Lifecycle ------------------------------------------------
 
     async def connect(self) -> bool:
-        """Attempt to open the serial port non-blockingly.
+        """Attempt to open the serial port non-blockingly, then probe the firmware.
 
-        Returns True on success, or False if the device is unavailable.
+        Returns True when the port opens. A handshake timeout records
+        ``last_error`` but keeps the port open, because telemetry-only firmware
+        still streams sensor data even when it cannot ACK Protocol v1 commands.
         Never raises exceptions to ensure graceful degradation.
         """
         if self._connected:
             return True
 
-        import os
         target_port = self.port
         if not os.path.exists(target_port):
             candidate = self.find_available_port(self.port)
@@ -202,7 +214,6 @@ class ArduinoBridge:
                 self._reader_loop(), name=f"arduino-reader-{target_port}"
             )
             logger.info("Connected to Arduino on %s (%d baud)", target_port, self.baudrate)
-            return True
         except Exception as exc:  # noqa: BLE001 - graceful degradation on missing hardware
             logger.warning(
                 "Could not connect to Arduino serial on %s: %s (will degrade gracefully)",
@@ -210,7 +221,42 @@ class ArduinoBridge:
                 exc,
             )
             self._connected = False
+            self.last_error = f"Serial open failed: {exc}"
             return False
+
+        await self._handshake()
+        return True
+
+    async def _handshake(self) -> None:
+        """Send a short-timeout ping and record firmware responsiveness.
+
+        A port that opens but never ACKs the ping is reported as an error so the
+        status/UI can distinguish it from a healthy connection.
+        """
+        res = await self.send_command(
+            "ping",
+            timeout=min(self.timeout, HANDSHAKE_TIMEOUT_SEC),
+        )
+        if res.get("ok"):
+            self.last_error = None
+            if self.protocol_version is None:
+                version = res.get("v")
+                if isinstance(version, int):
+                    self.protocol_version = version
+            logger.info(
+                "Arduino handshake OK on %s (protocol v%s)",
+                self.port,
+                self.protocol_version,
+            )
+            return
+
+        error = str(res.get("error") or "no response")
+        self.last_error = f"Handshake failed: {error}"
+        logger.warning(
+            "Arduino port %s is open but firmware did not answer the ping: %s",
+            self.port,
+            error,
+        )
 
     async def run_reconnect_loop(self, poll_interval: float = 3.0) -> None:
         """Continuously monitor serial connection, attempting reconnection when down."""
@@ -288,6 +334,13 @@ class ArduinoBridge:
             fut = self._pending_commands[cid]
             if not fut.done():
                 fut.set_result(msg)
+        if cid:
+            # Any well-formed ACK means the firmware is answering.
+            self.last_command_at = time.time()
+            self.last_error = None
+            version = msg.get("v")
+            if isinstance(version, int):
+                self.protocol_version = version
 
         # 2. Telemetry ingestion
         is_telemetry = (
@@ -312,6 +365,12 @@ class ArduinoBridge:
 
             self._latest_telemetry = msg
             evt_type = msg.get("evt", "telemetry")
+            self.last_telemetry_at = time.time()
+            # Telemetry proves the sensor stream works, not that commands are
+            # understood: keep any handshake/command error until an ACK clears it.
+            version = msg.get("v")
+            if isinstance(version, int):
+                self.protocol_version = version
             self.record_event(evt_type, msg)
             self.prune_events_if_needed()
 
@@ -350,7 +409,9 @@ class ArduinoBridge:
 
         # If a mock response is pre-configured (testing aid)
         if cid in self._mock_responses:
-            return self._mock_responses[cid]
+            res = self._mock_responses[cid]
+            self._note_command_result(res)
+            return res
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -363,16 +424,33 @@ class ArduinoBridge:
             except Exception as exc:  # noqa: BLE001 - serial write error
                 self._pending_commands.pop(cid, None)
                 self._connected = False
+                self.last_error = f"Serial write failed: {exc}"
                 logger.warning("Failed to write to Arduino serial: %s", exc)
                 return {"ok": False, "error": f"Failed to write to serial: {exc}"}
 
         eff_timeout = timeout if timeout is not None else self.timeout
         try:
-            return await asyncio.wait_for(fut, timeout=eff_timeout)
+            res = await asyncio.wait_for(fut, timeout=eff_timeout)
+            self._note_command_result(res)
+            return res
         except TimeoutError:
-            return {"ok": False, "error": f"Command {cid} timed out after {eff_timeout}s"}
+            error = f"Command {cid} timed out after {eff_timeout}s"
+            self.last_error = error
+            logger.warning("Arduino command timeout: %s", error)
+            return {"ok": False, "error": error}
         finally:
             self._pending_commands.pop(cid, None)
+
+    def _note_command_result(self, res: dict[str, Any]) -> None:
+        """Record command responsiveness for status/telemetry consumers."""
+        if not isinstance(res, dict):
+            return
+        self.last_command_at = time.time()
+        version = res.get("v")
+        if isinstance(version, int):
+            self.protocol_version = version
+        if res.get("ok"):
+            self.last_error = None
 
     async def set_led(
         self,
@@ -393,7 +471,19 @@ class ArduinoBridge:
     # -- Telemetry Storage & Retention -----------------------------------
 
     def record_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        """Persist a serial event or telemetry reading to the database."""
+        """Persist a serial event or telemetry reading to the database.
+
+        Telemetry also feeds the environmental alert manager immediately, so
+        alerts accumulate even when nobody polls ``/sensors/alerts``.
+        """
+        if event_type in ("telemetry", "ble_telemetry"):
+            try:
+                from app.hardware.alerts import get_alert_manager
+
+                get_alert_manager().check_telemetry(telemetry=payload)
+            except Exception as exc:  # noqa: BLE001 - alerting must not drop frames
+                logger.debug("Alert update failed for telemetry frame: %s", exc)
+
         if self.db is None:
             return
 

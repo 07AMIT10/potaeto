@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ArduinoPanel } from './ArduinoPanel';
 import { ColorPicker } from './ColorPicker';
-import type { TelemetryData } from '@/lib/core/types';
+import type { HardwareStatus, TelemetryData } from '@/lib/core/types';
 
 const mockTelemetryConnected: TelemetryData = {
   connected: true,
@@ -24,8 +24,44 @@ const mockTelemetryDisconnected: TelemetryData = {
   ok: true,
 };
 
+const mockStatusConnected: HardwareStatus = {
+  connected: true,
+  transport: 'usb',
+  usb_connected: true,
+  ble_connected: false,
+  port: '/dev/ttyACM1',
+  last_telemetry_at: 1760000000,
+  last_command_at: 1760000001,
+  last_error: null,
+  protocol_version: 1,
+  ok: true,
+};
+
+const mockStatusDisconnected: HardwareStatus = {
+  connected: false,
+  transport: 'none',
+  usb_connected: false,
+  ble_connected: false,
+  port: '/dev/ttyACM1',
+  last_telemetry_at: null,
+  last_command_at: null,
+  last_error: null,
+  protocol_version: null,
+  ok: true,
+};
+
+const mockStatusFirmwareError: HardwareStatus = {
+  ...mockStatusConnected,
+  last_command_at: null,
+  protocol_version: null,
+  last_error: 'Handshake failed: command timed out after 1.0s',
+};
+
 const mocks = vi.hoisted(() => ({
   getTelemetry: vi.fn(),
+  getHardwareStatus: vi.fn(),
+  getTelemetryHistory: vi.fn(),
+  getAlertHistory: vi.fn(),
   setLedColor: vi.fn(),
 }));
 
@@ -33,6 +69,9 @@ vi.mock('@/components/providers/CoreProvider', () => ({
   useCore: () => ({
     client: {
       getTelemetry: mocks.getTelemetry,
+      getHardwareStatus: mocks.getHardwareStatus,
+      getTelemetryHistory: mocks.getTelemetryHistory,
+      getAlertHistory: mocks.getAlertHistory,
       setLedColor: mocks.setLedColor,
     },
     online: true,
@@ -42,10 +81,23 @@ vi.mock('@/components/providers/CoreProvider', () => ({
 
 beforeEach(() => {
   mocks.getTelemetry.mockReset();
+  mocks.getHardwareStatus.mockReset();
+  mocks.getTelemetryHistory.mockReset();
+  mocks.getAlertHistory.mockReset();
   mocks.setLedColor.mockReset();
 
   mocks.getTelemetry.mockResolvedValue(mockTelemetryConnected);
-  mocks.setLedColor.mockResolvedValue({ ok: true });
+  mocks.getHardwareStatus.mockResolvedValue(mockStatusConnected);
+  mocks.getTelemetryHistory.mockResolvedValue({
+    points: [],
+    fields: ['temp'],
+    bucket: 10,
+    since: 0,
+    until: 0,
+    ok: true,
+  });
+  mocks.getAlertHistory.mockResolvedValue([]);
+  mocks.setLedColor.mockResolvedValue({ ok: true, acked: true });
 });
 
 afterEach(() => {
@@ -72,15 +124,74 @@ describe('ArduinoPanel', () => {
 
   it('renders disconnected / mock badge when hardware is not connected', async () => {
     mocks.getTelemetry.mockResolvedValue(mockTelemetryDisconnected);
+    mocks.getHardwareStatus.mockResolvedValue(mockStatusDisconnected);
     render(<ArduinoPanel pollIntervalMs={60000} />);
 
     await waitFor(() => {
-      expect(screen.getByTestId('connection-status-badge')).toHaveTextContent('Disconnected / Mock');
+      expect(screen.getByTestId('connection-status-badge')).toHaveTextContent('Disconnected');
     });
 
     expect(screen.getByTestId('telemetry-card-temperature')).toHaveTextContent('--');
     expect(screen.getByTestId('telemetry-card-humidity')).toHaveTextContent('--');
     expect(screen.getByTestId('telemetry-card-pressure')).toHaveTextContent('--');
+  });
+
+  it('shows transport, port, and last-seen status details', async () => {
+    render(<ArduinoPanel pollIntervalMs={60000} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('connection-status-badge')).toHaveTextContent('Connected');
+    });
+
+    expect(screen.getByTestId('hardware-transport')).toHaveTextContent(/usb/i);
+    expect(screen.getByTestId('hardware-port')).toHaveTextContent('/dev/ttyACM1');
+    expect(screen.getByTestId('hardware-last-seen')).toHaveTextContent(/last seen/i);
+    expect(screen.getByTestId('hardware-protocol')).toHaveTextContent(/protocol v1/i);
+  });
+
+  it('shows a firmware-not-responding state when the handshake fails', async () => {
+    mocks.getHardwareStatus.mockResolvedValue(mockStatusFirmwareError);
+    render(<ArduinoPanel pollIntervalMs={60000} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('connection-status-badge')).toHaveTextContent(
+        /firmware not responding/i,
+      );
+    });
+    expect(screen.getByTestId('hardware-last-error')).toHaveTextContent(/handshake failed/i);
+  });
+
+  it('renders telemetry history from the core', async () => {
+    mocks.getTelemetryHistory.mockResolvedValue({
+      points: [
+        { t: 1760000000, values: { temp: 24.1 } },
+        { t: 1760000010, values: { temp: 24.6 } },
+      ],
+      fields: ['temp'],
+      bucket: 10,
+      since: 1759996400,
+      until: 1760000000,
+      ok: true,
+    });
+    render(<ArduinoPanel pollIntervalMs={60000} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('telemetry-chart-line-temp')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('telemetry-window-1h')).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('disables LED apply when disconnected', async () => {
+    mocks.getTelemetry.mockResolvedValue(mockTelemetryDisconnected);
+    mocks.getHardwareStatus.mockResolvedValue(mockStatusDisconnected);
+    render(<ArduinoPanel pollIntervalMs={60000} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('connection-status-badge')).toHaveTextContent('Disconnected');
+    });
+
+    expect(screen.getByRole('button', { name: /apply/i })).toBeDisabled();
+    expect(screen.getByTestId('led-disabled-notice')).toBeInTheDocument();
   });
 
   it('triggers manual refresh on refresh button click', async () => {
@@ -140,4 +251,43 @@ describe('ColorPicker', () => {
       expect(mocks.setLedColor).toHaveBeenCalledWith(0, 255, 0, 'solid');
     });
   });
+
+  it('disables controls when disabled is set', () => {
+    render(<ColorPicker disabled />);
+
+    expect(screen.getByRole('button', { name: /apply/i })).toBeDisabled();
+    expect(screen.getByTestId('preset-red')).toBeDisabled();
+    expect(screen.getByTestId('pattern-breathe')).toBeDisabled();
+    expect(screen.getByTestId('led-disabled-notice')).toBeInTheDocument();
+  });
+
+  it('reports an acknowledged command without claiming physical verification', async () => {
+    mocks.setLedColor.mockResolvedValue({ ok: true, acked: true });
+    render(<ColorPicker />);
+
+    fireEvent.click(screen.getByTestId('preset-red'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('led-status-message')).toHaveTextContent(/acknowledged/i);
+    });
+    expect(screen.getByTestId('led-status-message')).toHaveTextContent(
+      /physical output not verified/i,
+    );
+  });
+
+  it('shows a timeout error instead of a false success', async () => {
+    mocks.setLedColor.mockResolvedValue({
+      ok: false,
+      error: 'Command cmd_123 timed out after 3.0s',
+    });
+    render(<ColorPicker />);
+
+    fireEvent.click(screen.getByTestId('preset-red'));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('led-status-message')).toHaveTextContent(/timed out/i);
+    });
+    expect(screen.queryByTestId('led-status-message')).not.toHaveTextContent(/success/i);
+  });
 });
+

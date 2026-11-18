@@ -93,6 +93,40 @@ class UnifiedRobotBridge:
         data["connected"] = self.is_connected
         return data
 
+    @property
+    def port(self) -> str | None:
+        """Configured/resolved USB serial port, if the USB bridge exposes one."""
+        return getattr(self.usb_bridge, "port", None)
+
+    @property
+    def _health_bridge(self) -> Any:
+        """Bridge whose health fields should describe the active transport."""
+        if self.active_transport == "ble":
+            return self.ble_bridge
+        if self.active_transport == "usb":
+            return self.usb_bridge
+        return self.usb_bridge or self.ble_bridge
+
+    @property
+    def last_telemetry_at(self) -> float | None:
+        """Unix timestamp of the most recent telemetry frame on the active transport."""
+        return getattr(self._health_bridge, "last_telemetry_at", None)
+
+    @property
+    def last_command_at(self) -> float | None:
+        """Unix timestamp of the most recent acknowledged command."""
+        return getattr(self._health_bridge, "last_command_at", None)
+
+    @property
+    def last_error(self) -> str | None:
+        """Most recent transport/handshake error on the active transport."""
+        return getattr(self._health_bridge, "last_error", None)
+
+    @property
+    def protocol_version(self) -> int | None:
+        """Protocol version reported by the active transport, if known."""
+        return getattr(self._health_bridge, "protocol_version", None)
+
     # -- Lifecycle Management --------------------------------------------
 
     async def connect(self) -> bool:

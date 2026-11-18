@@ -16,6 +16,7 @@ import type {
   CatalogModel,
   ChatStreamInput,
   ConversationInfo,
+  HardwareStatus,
   MemoryGraphData,
   MemoryItem,
   MemoryStatus,
@@ -28,7 +29,9 @@ import type {
   PushStatus,
   ScheduledTimerItem,
   SyncResponse,
+  TelemetryAlert,
   TelemetryData,
+  TelemetryHistory,
   WorkflowExecutionResponse,
   WorkflowInfo,
 } from './types';
@@ -123,12 +126,39 @@ interface WireTelemetryResponse {
   sound?: number | null;
   proximity?: number | null;
   gesture?: number | string | null;
+  gyroscope?: [number, number, number] | number[] | null;
+  magnetometer?: [number, number, number] | number[] | null;
+  color_rgb?: [number, number, number] | null;
+  color_hex?: string | null;
+  color_name?: string | null;
   robot_state?: string | null;
   s_pan?: number | null;
   s_tilt?: number | null;
   s_wave?: number | null;
   is_waving?: boolean | null;
   transport?: string | null;
+  last_telemetry_at?: number | null;
+  last_error?: string | null;
+  protocol_version?: number | null;
+  raw?: Record<string, unknown> | null;
+  ok?: boolean;
+}
+
+interface WireAlert {
+  id?: string;
+  metric?: string;
+  field?: string;
+  level?: string;
+  message: string;
+  value?: number;
+  threshold?: number;
+  triggered_at?: string;
+  active?: boolean;
+}
+
+interface WireAlertsHistory {
+  alerts: WireAlert[];
+  count?: number;
   ok?: boolean;
 }
 
@@ -312,8 +342,60 @@ export class CoreClient {
       ...(res.s_wave !== undefined ? { s_wave: res.s_wave } : {}),
       ...(res.is_waving !== undefined ? { is_waving: res.is_waving } : {}),
       ...(res.transport !== undefined ? { transport: res.transport } : {}),
+      ...(res.gyroscope !== undefined ? { gyroscope: res.gyroscope } : {}),
+      ...(res.magnetometer !== undefined ? { magnetometer: res.magnetometer } : {}),
+      ...(res.color_rgb !== undefined ? { color_rgb: res.color_rgb } : {}),
+      ...(res.color_hex !== undefined ? { color_hex: res.color_hex } : {}),
+      ...(res.color_name !== undefined ? { color_name: res.color_name } : {}),
+      ...(res.raw !== undefined ? { raw: res.raw } : {}),
+      ...(res.last_telemetry_at !== undefined
+        ? { last_telemetry_at: res.last_telemetry_at }
+        : {}),
+      ...(res.last_error !== undefined ? { last_error: res.last_error } : {}),
+      ...(res.protocol_version !== undefined
+        ? { protocol_version: res.protocol_version }
+        : {}),
       ok: res.ok ?? true,
     };
+  }
+
+  /** Fetch connection, transport, and firmware handshake status. */
+  async getHardwareStatus(): Promise<HardwareStatus> {
+    return this.requestJson<HardwareStatus>('/v1/hardware/status');
+  }
+
+  /**
+   * Fetch bucketed telemetry history for a time window.
+   *
+   * The core caps the response at 2,000 points; `bucket` is in seconds.
+   */
+  async getTelemetryHistory(params: {
+    since?: number;
+    until?: number;
+    fields?: string[];
+    bucket?: number;
+  } = {}): Promise<TelemetryHistory> {
+    const query = new URLSearchParams();
+    if (params.since !== undefined) query.set('since', String(params.since));
+    if (params.until !== undefined) query.set('until', String(params.until));
+    if (params.fields?.length) query.set('fields', params.fields.join(','));
+    if (params.bucket !== undefined) query.set('bucket', String(params.bucket));
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    return this.requestJson<TelemetryHistory>(`/v1/hardware/telemetry/history${suffix}`);
+  }
+
+  /** Fetch recent environmental alerts recorded from ingested telemetry. */
+  async getAlertHistory(limit = 50): Promise<TelemetryAlert[]> {
+    const res = await this.requestJson<WireAlertsHistory>(
+      `/v1/hardware/sensors/alerts/history?limit=${encodeURIComponent(String(limit))}`,
+    );
+    return (res.alerts ?? []).map((alert) => ({
+      field: alert.field || alert.metric || 'unknown',
+      t: alert.triggered_at ? Math.round(Date.parse(alert.triggered_at) / 1000) : 0,
+      message: alert.message,
+      ...(alert.level !== undefined ? { level: alert.level } : {}),
+      ...(alert.active !== undefined ? { active: alert.active } : {}),
+    }));
   }
 
   /** Set the onboard RGB LED color and optional pattern (solid, breathe, blink). */
@@ -322,8 +404,13 @@ export class CoreClient {
     g: number,
     b: number,
     pattern: string = 'solid',
-  ): Promise<{ ok: boolean; error?: string }> {
-    return this.requestJson<{ ok: boolean; error?: string }>('/v1/hardware/led', {
+  ): Promise<{ ok: boolean; error?: string; acked?: boolean; transport?: string }> {
+    return this.requestJson<{
+      ok: boolean;
+      error?: string;
+      acked?: boolean;
+      transport?: string;
+    }>('/v1/hardware/led', {
       method: 'POST',
       body: JSON.stringify({ r, g, b, pattern }),
     });

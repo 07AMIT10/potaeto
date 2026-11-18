@@ -235,7 +235,52 @@ export interface TelemetryData {
   is_waving?: boolean | null;
   transport?: 'usb' | 'ble' | 'none' | string | null;
   raw?: Record<string, unknown> | null;
+  /** Unix timestamp (seconds) of the most recent telemetry frame. */
+  last_telemetry_at?: number | null;
+  /** Most recent transport/handshake error, if any. */
+  last_error?: string | null;
+  /** Protocol version reported by firmware (1 = Protocol v1). */
+  protocol_version?: number | null;
   ok?: boolean;
+}
+
+export interface HardwareStatus {
+  connected: boolean;
+  transport: 'usb' | 'ble' | 'none' | string;
+  usb_connected: boolean;
+  ble_connected: boolean;
+  port: string | null;
+  last_telemetry_at: number | null;
+  last_command_at: number | null;
+  last_error: string | null;
+  protocol_version: number | null;
+  ok?: boolean;
+}
+
+export type TelemetryWindow = '5m' | '1h' | '24h' | '7d';
+
+export interface TelemetryHistoryPoint {
+  /** Unix timestamp (seconds) at the start of the bucket. */
+  t: number;
+  values: Record<string, number | null>;
+}
+
+export interface TelemetryHistory {
+  points: TelemetryHistoryPoint[];
+  fields: string[];
+  bucket: number;
+  since: number;
+  until: number;
+  ok?: boolean;
+}
+
+export interface TelemetryAlert {
+  field: string;
+  /** Unix timestamp (seconds) when the alert triggered. */
+  t: number;
+  message: string;
+  level?: string;
+  active?: boolean;
 }
 
 export interface ActiveTaskItem {

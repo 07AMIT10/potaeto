@@ -33,9 +33,15 @@ ProtectSystem=strict
 ReadWritePaths=/opt/potaeto/data /home/operator/agent-memory
 UMask=0077
 
-# Future serial bridge: keep access scoped to the Arduino device.
+# Serial bridge: scope access to the actual Arduino device path.
+# `DeviceAllow` matches device nodes, not globs, and does not reliably follow
+# symlinks: allow the real /dev/ttyACM* node the board enumerates as. If
+# POTAETO_ARDUINO_PORT points at a different node (for example /dev/ttyACM1),
+# add a second DeviceAllow line for that exact path.
 SupplementaryGroups=dialout
 DeviceAllow=/dev/ttyACM0 rw
+# DeviceAllow=/dev/ttyACM1 rw
+
 
 [Install]
 WantedBy=multi-user.target

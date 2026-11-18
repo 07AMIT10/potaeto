@@ -28,7 +28,8 @@ from app.hardware.arduino import ArduinoBridge
 from app.memory.service import MemoryService
 from app.providers.base import ChatMessage, ChatRequest, StreamEvent
 from app.scheduler.runner import JobRunner, Scheduler
-from app.tools.arduino import ArduinoTools, set_default_bridge
+from app.hardware.unified_bridge import set_unified_bridge
+from app.tools.arduino import ArduinoTools
 from app.tools.lens_mcp import (
     LensMcpClient,
     LensResearchTools,
@@ -148,7 +149,7 @@ async def test_acceptance_scenario_1_research_and_led(db):
     and persists audit records in the SQLite `tool_calls` table.
     """
     mock_bridge = MockArduinoBridge()
-    set_default_bridge(mock_bridge)
+    set_unified_bridge(mock_bridge)  # type: ignore[arg-type]
 
     mock_lens = MockLensClient()
     set_default_lens_client(mock_lens)

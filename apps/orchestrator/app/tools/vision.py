@@ -16,8 +16,7 @@ import subprocess
 import time
 from typing import Any
 
-from app.hardware.arduino import ArduinoBridge
-from app.tools.arduino import get_default_bridge
+from app.hardware.unified_bridge import get_unified_bridge
 
 logger = logging.getLogger(__name__)
 
@@ -48,19 +47,19 @@ def get_latest_frame() -> tuple[bytes | None, str, float]:
 async def camera_snapshot(
     focus_hint: str = "general",
     include_sensors: bool = True,
-    bridge: ArduinoBridge | None = None,
+    bridge: Any | None = None,
 ) -> dict[str, Any]:
     """Capture a snapshot from the companion camera with optional sensor context.
 
     Arguments:
         focus_hint: Subject hint (e.g. "general", "macro", "text", "face", "environment").
         include_sensors: Whether to bind real-time Arduino sensor telemetry (SAMP).
-        bridge: Optional explicit ArduinoBridge instance.
+        bridge: Optional explicit unified robot bridge instance.
 
     Returns:
         Dictionary with ok status, focus_hint, sensors telemetry, and image status.
     """
-    active_bridge = bridge if bridge is not None else get_default_bridge()
+    active_bridge = bridge if bridge is not None else get_unified_bridge()
     sensors = active_bridge.latest_telemetry if (include_sensors and active_bridge) else None
 
     frame_bytes, mime_type, frame_time = get_latest_frame()
@@ -146,7 +145,7 @@ screen_capture.requires_approval = True  # type: ignore[attr-defined]
 class VisionTools:
     """Tool wrapper exposing vision operations to the agent loop."""
 
-    def __init__(self, bridge: ArduinoBridge | None = None) -> None:
+    def __init__(self, bridge: Any | None = None) -> None:
         self.bridge = bridge
 
     async def camera_snapshot(

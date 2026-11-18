@@ -2,15 +2,88 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { CoreClient } from '@/lib/core/client';
-import type { TelemetryData } from '@/lib/core/types';
+import type {
+  HardwareStatus,
+  TelemetryAlert,
+  TelemetryData,
+  TelemetryHistory,
+  TelemetryWindow,
+} from '@/lib/core/types';
 import { coreBaseUrl, useCore } from '@/components/providers/CoreProvider';
 import { ColorPicker } from './ColorPicker';
+import { TelemetryChart } from './TelemetryChart';
 
 export interface ArduinoPanelProps {
   client?: CoreClient;
   pollIntervalMs?: number;
   className?: string;
 }
+
+const HISTORY_FIELDS = ['temp', 'hum', 'press', 'light', 'sound', 'prox'];
+
+const WINDOW_SECONDS: Record<TelemetryWindow, number> = {
+  '5m': 5 * 60,
+  '1h': 60 * 60,
+  '24h': 24 * 60 * 60,
+  '7d': 7 * 24 * 60 * 60,
+};
+
+const WINDOW_BUCKETS: Record<TelemetryWindow, number> = {
+  '5m': 5,
+  '1h': 10,
+  '24h': 60,
+  '7d': 600,
+};
+
+type ConnectionPhase = 'connected' | 'handshaking' | 'error' | 'disconnected';
+
+function formatLastSeen(timestamp: number | null | undefined): string {
+  if (!timestamp) return 'never';
+  const seconds = Math.max(0, Math.round(Date.now() / 1000 - timestamp));
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.round(seconds / 3600)}h ago`;
+  return `${Math.round(seconds / 86400)}d ago`;
+}
+
+function connectionPhase(
+  status: HardwareStatus | null,
+  telemetry: TelemetryData | null,
+): ConnectionPhase {
+  const connected = status?.connected ?? telemetry?.connected ?? false;
+  if (!connected) return 'disconnected';
+  // A port that opened but never ACKed a command is not a working link.
+  if (status?.last_error) return 'error';
+  if (status && status.last_command_at == null && status.protocol_version == null) {
+    return 'handshaking';
+  }
+  return 'connected';
+}
+
+const PHASE_LABEL: Record<ConnectionPhase, string> = {
+  connected: 'Connected',
+  handshaking: 'Handshaking',
+  error: 'Firmware not responding',
+  disconnected: 'Disconnected',
+};
+
+const PHASE_CLASS: Record<ConnectionPhase, string> = {
+  connected:
+    'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800',
+  handshaking:
+    'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300 border-sky-300 dark:border-sky-800',
+  error:
+    'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300 border-red-300 dark:border-red-800',
+  disconnected:
+    'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border-amber-300 dark:border-amber-800',
+};
+
+const PHASE_DOT: Record<ConnectionPhase, string> = {
+  connected: 'bg-emerald-500 animate-pulse',
+  handshaking: 'bg-sky-500 animate-pulse',
+  error: 'bg-red-500',
+  disconnected: 'bg-amber-500',
+};
 
 export function ArduinoPanel({
   client: propClient,
@@ -27,6 +100,12 @@ export function ArduinoPanel({
   const client = propClient || fallbackClient || new CoreClient({ baseUrl: coreBaseUrl() });
 
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
+  const [status, setStatus] = useState<HardwareStatus | null>(null);
+  const [history, setHistory] = useState<TelemetryHistory | null>(null);
+  const [alerts, setAlerts] = useState<TelemetryAlert[]>([]);
+  const [window, setWindow] = useState<TelemetryWindow>('1h');
+  const [historyLoading, setHistoryLoading] = useState<boolean>(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
@@ -48,6 +127,14 @@ export function ArduinoPanel({
         light: null,
         accelerometer: null,
       });
+    }
+
+    try {
+      const hardware = await client.getHardwareStatus();
+      setStatus(hardware);
+    } catch {
+      // Older cores without /v1/hardware/status fall back to telemetry.connected.
+      setStatus(null);
     } finally {
       setLoading(false);
     }
@@ -61,7 +148,52 @@ export function ArduinoPanel({
     return () => clearInterval(interval);
   }, [fetchTelemetry, pollIntervalMs]);
 
-  const isConnected = telemetry?.connected ?? false;
+  const fetchHistory = useCallback(async () => {
+    if (typeof client.getTelemetryHistory !== 'function') {
+      setHistoryLoading(false);
+      return;
+    }
+    setHistoryLoading(true);
+    try {
+      const until = Math.floor(Date.now() / 1000);
+      const next = await client.getTelemetryHistory({
+        since: until - WINDOW_SECONDS[window],
+        until,
+        fields: HISTORY_FIELDS,
+        bucket: WINDOW_BUCKETS[window],
+      });
+      setHistory(next);
+      setHistoryError(null);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : 'Failed to fetch telemetry history');
+    } finally {
+      setHistoryLoading(false);
+    }
+
+    if (typeof client.getAlertHistory === 'function') {
+      try {
+        setAlerts(await client.getAlertHistory());
+      } catch {
+        // Alerts are supplementary; never fail the chart because of them.
+      }
+    }
+  }, [client, window]);
+
+  useEffect(() => {
+    void fetchHistory();
+    const interval = setInterval(() => {
+      void fetchHistory();
+    }, 30000);
+    return () => clearInterval(interval);
+  }, [fetchHistory]);
+
+  const isConnected = status?.connected ?? telemetry?.connected ?? false;
+  const phase = connectionPhase(status, telemetry);
+  const transport = status?.transport ?? telemetry?.transport ?? 'none';
+  const port = status?.port ?? '/dev/potaeto-arduino';
+  const lastTelemetryAt = status?.last_telemetry_at ?? telemetry?.last_telemetry_at ?? null;
+  const lastError = status?.last_error ?? telemetry?.last_error ?? null;
+  const protocolVersion = status?.protocol_version ?? telemetry?.protocol_version ?? null;
 
   return (
     <div className={`space-y-6 max-w-4xl mx-auto w-full ${className}`} data-testid="arduino-panel">
@@ -75,28 +207,37 @@ export function ArduinoPanel({
             {/* Connection status badge */}
             <span
               data-testid="connection-status-badge"
-              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${
-                isConnected
-                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-300 dark:border-emerald-800'
-                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border-amber-300 dark:border-amber-800'
-              }`}
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold border ${PHASE_CLASS[phase]}`}
             >
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  isConnected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'
-                }`}
-              />
-              {isConnected ? 'Connected' : 'Disconnected / Mock'}
+              <span className={`w-2 h-2 rounded-full ${PHASE_DOT[phase]}`} />
+              {PHASE_LABEL[phase]}
             </span>
           </div>
           <p className="text-xs text-[var(--muted)]">
-            Serial port: <code className="font-mono text-potato-600 dark:text-potato-400">/dev/potaeto-arduino</code> (115200 baud, Protocol v1)
+            Serial port: <code data-testid="hardware-port" className="font-mono text-potato-600 dark:text-potato-400">{port}</code>
+            <span className="ml-2" data-testid="hardware-transport">
+              • Transport: <strong className="uppercase">{transport}</strong>
+            </span>
+            <span className="ml-2" data-testid="hardware-protocol">
+              • {protocolVersion != null ? `Protocol v${protocolVersion}` : 'Protocol unknown'}
+            </span>
+            <span className="ml-2" data-testid="hardware-last-seen">
+              • Last seen: {formatLastSeen(lastTelemetryAt)}
+            </span>
             {lastRefreshed && (
               <span className="ml-2">
                 • Updated: {lastRefreshed.toLocaleTimeString()}
               </span>
             )}
           </p>
+          {lastError && (
+            <p
+              data-testid="hardware-last-error"
+              className="text-xs text-amber-700 dark:text-amber-300"
+            >
+              ⚠️ {lastError}
+            </p>
+          )}
         </div>
 
         <button
@@ -119,6 +260,16 @@ export function ArduinoPanel({
           ⚠️ {error}
         </div>
       )}
+
+      <TelemetryChart
+        points={history?.points ?? []}
+        fields={history?.fields?.length ? history.fields : HISTORY_FIELDS}
+        window={window}
+        onWindowChange={setWindow}
+        alerts={alerts}
+        loading={historyLoading}
+        error={historyError}
+      />
 
       {/* Telemetry Sensor Cards Grid */}
       <div>
@@ -282,7 +433,7 @@ export function ArduinoPanel({
 
       {/* Embedded LED Control Section */}
       <div>
-        <ColorPicker client={client} />
+        <ColorPicker client={client} disabled={!isConnected} />
       </div>
     </div>
   );

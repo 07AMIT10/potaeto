@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 from pydantic import BaseModel, Field
 
 from app.hardware.alerts import EnvironmentalAlert, get_alert_manager
-from app.hardware.arduino import ArduinoBridge
-from app.tools.arduino import get_default_bridge
+from app.hardware.unified_bridge import get_unified_bridge
 from app.tools.monitor import _cpu_temp_c
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,9 @@ class TelemetryResponse(BaseModel):
     is_waving: bool | None = None
     transport: str | None = None
     raw: dict[str, Any] | None = None
+    last_telemetry_at: float | None = None
+    last_error: str | None = None
+    protocol_version: int | None = None
     ok: bool = True
 
 
@@ -53,6 +57,10 @@ class LedControlRequest(BaseModel):
 class LedControlResponse(BaseModel):
     ok: bool
     error: str | None = None
+    #: True when the firmware acknowledged the command (physical output is
+    #: unverifiable from the core, so the UI must not claim more than this).
+    acked: bool = False
+    transport: str | None = None
 
 
 class AlertsResponse(BaseModel):
@@ -62,13 +70,75 @@ class AlertsResponse(BaseModel):
     ok: bool = True
 
 
+class AlertsHistoryResponse(BaseModel):
+    alerts: list[EnvironmentalAlert]
+    count: int
+    ok: bool = True
+
+
+class TelemetryHistoryPoint(BaseModel):
+    t: int
+    values: dict[str, float]
+
+
+class TelemetryHistoryResponse(BaseModel):
+    points: list[TelemetryHistoryPoint]
+    fields: list[str]
+    bucket: int
+    since: float
+    until: float
+    ok: bool = True
+
+
+#: Event types that carry sensor frames (USB writes "telemetry", BLE "ble_telemetry").
+TELEMETRY_EVENT_TYPES = ("telemetry", "ble_telemetry")
+#: Firmware/legacy aliases normalized to the chart-facing field names.
+HISTORY_FIELD_ALIASES = {
+    "tempC": "temp",
+    "temperature": "temp",
+    "humidity": "hum",
+    "pressHpa": "press",
+    "pressure": "press",
+    "a": "light",
+    "snd": "sound",
+    "proximity": "prox",
+}
+DEFAULT_HISTORY_FIELDS = ("temp", "hum", "press", "light", "sound", "prox")
+MAX_HISTORY_POINTS = 2000
+DEFAULT_HISTORY_BUCKET = 10
+MAX_HISTORY_BUCKET = 86400
+
+
+def _normalize_history_payload(payload: dict[str, Any]) -> dict[str, float]:
+    """Flatten one telemetry payload into numeric canonical fields."""
+    values: dict[str, float] = {}
+    for key, raw in payload.items():
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            continue
+        canonical = HISTORY_FIELD_ALIASES.get(key, key)
+        values.setdefault(canonical, float(raw))
+    return values
+
+
+def _parse_history_fields(raw: str | None) -> list[str]:
+    requested = [
+        part.strip()
+        for part in (raw or "").split(",")
+        if part.strip()
+    ]
+    if not requested:
+        return list(DEFAULT_HISTORY_FIELDS)
+    seen: list[str] = []
+    for name in requested:
+        canonical = HISTORY_FIELD_ALIASES.get(name, name)
+        if canonical not in seen:
+            seen.append(canonical)
+    return seen
+
+
 def get_bridge() -> Any:
-    """Return the active ArduinoBridge or UnifiedRobotBridge instance."""
-    from app.hardware.unified_bridge import get_unified_bridge
-    unified = get_unified_bridge()
-    if unified.is_connected or unified.usb_bridge.is_connected or unified.ble_bridge.is_connected:
-        return unified
-    return get_default_bridge()
+    """Return the active unified robot bridge (USB preferred, BLE fallback)."""
+    return get_unified_bridge()
 
 
 @router.get("/telemetry", response_model=TelemetryResponse)
@@ -177,6 +247,9 @@ def get_telemetry() -> TelemetryResponse:
         is_waving=latest.get("is_waving"),
         transport=latest.get("transport"),
         raw=latest if latest else None,
+        last_telemetry_at=getattr(bridge, "last_telemetry_at", None),
+        last_error=getattr(bridge, "last_error", None),
+        protocol_version=getattr(bridge, "protocol_version", None),
         ok=True,
     )
 
@@ -187,9 +260,82 @@ async def set_led(request: LedControlRequest) -> LedControlResponse:
     bridge = get_bridge()
     pattern = request.pattern or "solid"
     result = await bridge.set_led(r=request.r, g=request.g, b=request.b, pattern=pattern)
+    ok = bool(result.get("ok", False))
     return LedControlResponse(
-        ok=bool(result.get("ok", False)),
+        ok=ok,
         error=result.get("error"),
+        acked=ok,
+        transport=result.get("transport") or getattr(bridge, "active_transport", None),
+    )
+
+
+@router.get("/telemetry/history", response_model=TelemetryHistoryResponse)
+def get_telemetry_history(
+    request: Request,
+    since: float | None = None,
+    until: float | None = None,
+    fields: str | None = None,
+    bucket: int = DEFAULT_HISTORY_BUCKET,
+) -> TelemetryHistoryResponse:
+    """Return time-bucketed telemetry points for the history chart.
+
+    Rows come from ``serial_events``; values are averaged per bucket, aliases
+    (``tempC``/``pressHpa``/``a``) are normalized, and the response is capped at
+    2,000 points so a long window never returns raw 2 Hz rows.
+    """
+    resolved_until = float(until) if until is not None else time.time()
+    resolved_since = float(since) if since is not None else resolved_until - 3600.0
+    if resolved_since > resolved_until:
+        resolved_since, resolved_until = resolved_until, resolved_since
+
+    resolved_bucket = DEFAULT_HISTORY_BUCKET if bucket <= 0 else min(bucket, MAX_HISTORY_BUCKET)
+    resolved_fields = _parse_history_fields(fields)
+
+    db = getattr(request.app.state, "db", None)
+    buckets: dict[int, dict[str, list[float]]] = {}
+    if db is not None:
+        placeholders = ",".join("?" for _ in TELEMETRY_EVENT_TYPES)
+        rows = db.execute(
+            f"SELECT payload_json, created_at FROM serial_events "
+            f"WHERE event_type IN ({placeholders}) "
+            f"AND created_at >= ? AND created_at <= ? ORDER BY created_at ASC",
+            (*TELEMETRY_EVENT_TYPES, resolved_since, resolved_until),
+        ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (json.JSONDecodeError, ValueError, TypeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            normalized = _normalize_history_payload(payload)
+            slot = buckets.setdefault(int(row["created_at"] // resolved_bucket) * resolved_bucket, {})
+            for name in resolved_fields:
+                value = normalized.get(name)
+                if value is not None:
+                    slot.setdefault(name, []).append(value)
+
+    points = [
+        TelemetryHistoryPoint(
+            t=timestamp,
+            values={
+                name: round(sum(samples) / len(samples), 3)
+                for name, samples in sorted(values.items())
+                if samples
+            },
+        )
+        for timestamp, values in sorted(buckets.items())
+    ]
+    if len(points) > MAX_HISTORY_POINTS:
+        points = points[-MAX_HISTORY_POINTS:]
+
+    return TelemetryHistoryResponse(
+        points=points,
+        fields=resolved_fields,
+        bucket=resolved_bucket,
+        since=resolved_since,
+        until=resolved_until,
+        ok=True,
     )
 
 
@@ -205,5 +351,17 @@ def get_sensor_alerts() -> AlertsResponse:
         alerts=alerts,
         active_count=len(alerts),
         smoothed_values=manager.get_smoothed_values(),
+        ok=True,
+    )
+
+
+@router.get("/sensors/alerts/history", response_model=AlertsHistoryResponse)
+def get_sensor_alert_history(limit: int = 50) -> AlertsHistoryResponse:
+    """Return recent environmental alerts recorded from ingested telemetry."""
+    manager = get_alert_manager()
+    history = manager.get_history(limit=max(1, min(limit, 200)))
+    return AlertsHistoryResponse(
+        alerts=history,
+        count=len(history),
         ok=True,
     )

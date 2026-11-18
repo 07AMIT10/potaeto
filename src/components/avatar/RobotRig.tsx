@@ -1,6 +1,8 @@
 'use client';
 
 import type { FaceRigParams } from '@/lib/expressions/rig';
+import { CoreClient } from '@/lib/core/client';
+import { coreBaseUrl, useCore } from '@/components/providers/CoreProvider';
 
 interface RobotRigProps {
   rig: FaceRigParams;
@@ -11,6 +13,7 @@ interface RobotRigProps {
   tilt?: number;
   isWaving?: boolean;
   onPoke?: () => void;
+  client?: CoreClient;
 }
 
 /**
@@ -30,7 +33,17 @@ export function RobotRig({
   tilt,
   isWaving = false,
   onPoke,
+  client: propClient,
 }: RobotRigProps) {
+  let fallbackClient: CoreClient | null = null;
+  try {
+    fallbackClient = useCore().client;
+  } catch {
+    // Rendered outside CoreProvider (e.g. testing or standalone)
+    fallbackClient = null;
+  }
+  const client = propClient || fallbackClient || new CoreClient({ baseUrl: coreBaseUrl() });
+
   const r = rig || {
     eyeOpenness: 0.55,
     mouthSmile: 0.35,
@@ -89,15 +102,7 @@ export function RobotRig({
       aria-hidden
       onClick={() => {
         onPoke?.();
-        try {
-          fetch('/v1/hardware/express', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ state: 'curious' }),
-          }).catch(() => {});
-        } catch {
-          // Fallback
-        }
+        void client.robotExpress('curious').catch(() => {});
       }}
     >
       {/* Glow filter */}

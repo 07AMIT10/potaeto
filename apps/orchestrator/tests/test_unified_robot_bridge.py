@@ -145,6 +145,35 @@ async def test_latest_telemetry_aggregation():
 
 
 @pytest.mark.asyncio
+async def test_health_fields_follow_active_transport():
+    """Status health fields come from the active transport, not a stale USB link."""
+    usb = MockBridge("usb", connected=True)
+    usb.port = "/dev/ttyACM1"
+    usb.last_telemetry_at = 100.0
+    usb.last_command_at = 101.0
+    usb.last_error = None
+    usb.protocol_version = 1
+    ble = MockBridge("ble", connected=False)
+    ble.last_telemetry_at = 50.0
+    ble.last_command_at = 51.0
+    ble.last_error = "old ble error"
+    ble.protocol_version = 1
+
+    unified = UnifiedRobotBridge(usb_bridge=usb, ble_bridge=ble)  # type: ignore[arg-type]
+
+    assert unified.port == "/dev/ttyACM1"
+    assert unified.last_telemetry_at == 100.0
+    assert unified.last_command_at == 101.0
+    assert unified.last_error is None
+    assert unified.protocol_version == 1
+
+    usb.connected = False
+    ble.connected = True
+    assert unified.last_telemetry_at == 50.0
+    assert unified.last_error == "old ble error"
+
+
+@pytest.mark.asyncio
 async def test_high_level_actuation_actions():
     """Test nod, wave, look_at, express, play_chime, and set_led action methods."""
     usb = MockBridge("usb", connected=True, succeed=True)

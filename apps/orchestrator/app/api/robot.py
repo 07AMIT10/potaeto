@@ -140,20 +140,47 @@ async def robot_chime_endpoint(request: ChimeRequest) -> RobotActionResponse:
 
 @router.get("/status")
 def robot_status_endpoint() -> dict[str, Any]:
-    """Return unified robot connection status and latest telemetry."""
+    """Return unified robot connection status, transport, and firmware health.
+
+    ``connected`` means a transport is open. ``last_command_at`` and
+    ``protocol_version`` distinguish a responding firmware from a port that is
+    merely open (for example telemetry-only firmware that never ACKs Protocol v1).
+    """
     bridge = get_bridge()
-    usb_conn = getattr(getattr(bridge, "usb_bridge", None), "is_connected", False)
-    ble_conn = getattr(getattr(bridge, "ble_bridge", None), "is_connected", False)
+    usb_bridge = getattr(bridge, "usb_bridge", None)
+    ble_bridge = getattr(bridge, "ble_bridge", None)
+    usb_conn = getattr(usb_bridge, "is_connected", False)
+    ble_conn = getattr(ble_bridge, "is_connected", False)
     if not usb_conn and not ble_conn and bridge.is_connected:
         if bridge.active_transport == "usb":
             usb_conn = True
         elif bridge.active_transport == "ble":
             ble_conn = True
+
+    transport = bridge.active_transport
+    active_bridge = ble_bridge if transport == "ble" else usb_bridge
+    if active_bridge is None:
+        active_bridge = bridge
+
+    def health(name: str) -> Any:
+        """Prefer the unified bridge's aggregate property, then the active link."""
+        value = getattr(bridge, name, None)
+        if value is not None:
+            return value
+        return getattr(active_bridge, name, None)
+
     return {
         "ok": True,
         "connected": bridge.is_connected,
-        "active_transport": bridge.active_transport,
+        "transport": transport,
+        "active_transport": transport,
         "usb_connected": usb_conn,
         "ble_connected": ble_conn,
+        "port": getattr(bridge, "port", None) or getattr(usb_bridge, "port", None),
+        "last_telemetry_at": health("last_telemetry_at"),
+        "last_command_at": health("last_command_at"),
+        "last_error": health("last_error"),
+        "protocol_version": health("protocol_version"),
         "telemetry": bridge.latest_telemetry,
     }
+

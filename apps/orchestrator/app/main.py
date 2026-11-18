@@ -48,7 +48,6 @@ from app.security.ratelimit import RateLimiter
 from app.telegram.bot import TelegramBot
 from app.telegram.client import TelegramClient
 from app.telegram.notify import send_notification
-from app.tools.arduino import set_default_bridge
 
 logger = logging.getLogger(__name__)
 
@@ -318,7 +317,6 @@ async def _close_telegram_bot(app: FastAPI) -> None:
 def _start_robot_bridge(app: FastAPI) -> tuple[UnifiedRobotBridge, asyncio.Task]:
     """Initialize the Unified Robot bridge (USB + BLE) and run its reconnect loop."""
     usb_bridge = ArduinoBridge(db=app.state.db)
-    set_default_bridge(usb_bridge)
     app.state.arduino_bridge = usb_bridge
     unified_bridge = UnifiedRobotBridge(usb_bridge=usb_bridge, db=app.state.db)
     set_unified_bridge(unified_bridge)

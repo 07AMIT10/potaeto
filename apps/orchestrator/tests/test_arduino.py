@@ -315,6 +315,9 @@ def test_legacy_table_robot_telemetry_normalization(db: sqlite3.Connection):
         "ax": 0.05,
         "ay": -0.02,
         "az": 0.98,
+        "gx": 1.5,
+        "gy": -2.5,
+        "gz": 0.25,
         "tempC": 26.4,
         "hum": 48.2,
         "pressHpa": 1012.8,
@@ -329,6 +332,9 @@ def test_legacy_table_robot_telemetry_normalization(db: sqlite3.Connection):
     assert latest["press"] == 1012.8
     assert latest["light"] == 150
     assert latest["accelerometer"] == [0.05, -0.02, 0.98]
+    assert latest["gx"] == 1.5
+    assert latest["gy"] == -2.5
+    assert latest["gz"] == 0.25
     assert latest["s"] == "IDLE"
 
     # Verify tool read mapping
@@ -347,4 +353,272 @@ def test_find_available_port_fallback():
     """Verify find_available_port handles missing devices gracefully."""
     port = ArduinoBridge.find_available_port("/dev/nonexistent_mock_port")
     assert port is not None
+
+
+def test_port_env_override(monkeypatch):
+    """POTAETO_ARDUINO_PORT overrides the canonical symlink at construction time."""
+    monkeypatch.setenv("POTAETO_ARDUINO_PORT", "/dev/ttyACM1")
+    bridge = ArduinoBridge()
+    assert bridge.port == "/dev/ttyACM1"
+
+
+def test_port_explicit_argument_beats_env(monkeypatch):
+    """An explicit port argument wins over the environment override."""
+    monkeypatch.setenv("POTAETO_ARDUINO_PORT", "/dev/ttyACM1")
+    bridge = ArduinoBridge(port="/dev/ttyACM9")
+    assert bridge.port == "/dev/ttyACM9"
+
+
+@pytest.mark.asyncio
+async def test_connect_sends_handshake(monkeypatch):
+    """connect() opens the port and sends a ping handshake with a short timeout."""
+    bridge = ArduinoBridge(port="/dev/null")
+    sent: list[tuple[str, dict | None, float | None]] = []
+
+    async def fake_open_serial_connection(url, baudrate):  # noqa: ANN001
+        return asyncio.StreamReader(), _FakeWriter()
+
+    async def fake_send_command(cmd, params=None, *, cmd_id=None, timeout=None):  # noqa: ANN001
+        sent.append((cmd, params, timeout))
+        bridge.protocol_version = 1
+        bridge.last_command_at = time.time()
+        return {"ok": True, "id": cmd_id, "result": "pong"}
+
+    import serial_asyncio
+
+    monkeypatch.setattr(serial_asyncio, "open_serial_connection", fake_open_serial_connection)
+    monkeypatch.setattr(bridge, "send_command", fake_send_command)
+
+    assert await bridge.connect() is True
+    assert bridge.is_connected is True
+    assert sent and sent[0][0] == "ping"
+    assert sent[0][2] is not None and sent[0][2] <= 2.0
+    assert bridge.last_error is None
+    assert bridge.protocol_version == 1
+    await bridge.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_handshake_timeout_records_error_but_keeps_port_open(monkeypatch):
+    """A failed handshake sets last_error yet leaves the port open for retries."""
+    bridge = ArduinoBridge(port="/dev/null")
+
+    async def fake_open_serial_connection(url, baudrate):  # noqa: ANN001
+        return asyncio.StreamReader(), _FakeWriter()
+
+    async def fake_send_command(cmd, params=None, *, cmd_id=None, timeout=None):  # noqa: ANN001
+        return {"ok": False, "error": "Command cmd_x timed out after 1.0s"}
+
+    import serial_asyncio
+
+    monkeypatch.setattr(serial_asyncio, "open_serial_connection", fake_open_serial_connection)
+    monkeypatch.setattr(bridge, "send_command", fake_send_command)
+
+    assert await bridge.connect() is True
+    assert bridge.is_connected is True
+    assert bridge.last_error is not None
+    assert "timed out" in bridge.last_error.lower()
+    await bridge.disconnect()
+
+
+class _FakeWriter:
+    """Minimal StreamWriter stand-in for connect() tests."""
+
+    def write(self, data: bytes) -> None:
+        return None
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        return None
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+def test_telemetry_updates_last_seen_without_clearing_command_error():
+    """Telemetry timestamps the frame but does not mask a command/handshake error."""
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.last_error = "Handshake failed: command timed out after 1.0s"
+
+    bridge.handle_line(json.dumps({"evt": "telemetry", "v": 1, "tempC": 21.0, "hum": 40.0}))
+
+    assert bridge.last_telemetry_at is not None
+    assert bridge.last_telemetry_at <= time.time()
+    assert bridge.protocol_version == 1
+    # A telemetry-only firmware still streams frames without understanding commands.
+    assert bridge.last_error == "Handshake failed: command timed out after 1.0s"
+
+
+def test_ack_updates_last_command_at():
+    """A correlated ACK records last_command_at and clears last_error."""
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.connected = True
+    bridge.last_error = "previous failure"
+
+    async def scenario() -> None:
+        async def ack() -> None:
+            await asyncio.sleep(0.01)
+            bridge.handle_line(json.dumps({"id": "cmd_ping", "ok": True, "v": 1}))
+
+        task = asyncio.create_task(ack())
+        res = await bridge.send_command("ping", cmd_id="cmd_ping", timeout=1.0)
+        await task
+        assert res["ok"] is True
+
+    asyncio.run(scenario())
+    assert bridge.last_command_at is not None
+    assert bridge.protocol_version == 1
+    assert bridge.last_error is None
+
+
+def test_command_timeout_records_last_error():
+    """A command timeout is surfaced through last_error."""
+    bridge = ArduinoBridge(port="/dev/null", timeout=0.01)
+    bridge.connected = True
+
+    res = asyncio.run(bridge.send_command("led", {"r": 1, "g": 2, "b": 3}))
+    assert res["ok"] is False
+    assert bridge.last_error is not None
+    assert "timed out" in bridge.last_error.lower()
+
+
+# -- Telemetry history & continuous alerts ---------------------------------
+
+
+def _insert_telemetry(conn: sqlite3.Connection, payload: dict, created_at: float) -> None:
+    conn.execute(
+        "INSERT INTO serial_events (event_type, payload_json, created_at) VALUES (?, ?, ?)",
+        ("telemetry", json.dumps(payload), created_at),
+    )
+
+
+def test_history_buckets_aliases_and_filters(client, api_db: sqlite3.Connection):
+    """History normalizes aliases, averages into buckets, and honours fields."""
+    now = int(time.time())
+    for i in range(100):
+        _insert_telemetry(
+            api_db,
+            {
+                "evt": "telemetry",
+                "tempC": 20.0 + i * 0.1,
+                "hum": 40.0,
+                "pressHpa": 1013.0,
+                "a": 100 + i,
+            },
+            now + i,
+        )
+    api_db.commit()
+
+    body = client.get(
+        "/v1/hardware/telemetry/history",
+        params={
+            "since": now - 5,
+            "until": now + 200,
+            "fields": "temp,hum,press,light",
+            "bucket": 10,
+        },
+    ).json()
+
+    assert body["fields"] == ["temp", "hum", "press", "light"]
+    assert body["bucket"] == 10
+    assert body["points"], "expected bucketed points"
+    assert len(body["points"]) <= 2000
+    assert all(point["t"] % 10 == 0 for point in body["points"])
+    timestamps = [point["t"] for point in body["points"]]
+    assert timestamps == sorted(timestamps)
+    for point in body["points"]:
+        assert set(point["values"]) <= {"temp", "hum", "press", "light"}
+        assert point["values"]["hum"] == 40.0
+        assert point["values"]["press"] == 1013.0
+
+
+def test_history_caps_points_at_2000(client, api_db: sqlite3.Connection):
+    """A dense window is capped at 2,000 points instead of returning raw rows."""
+    now = int(time.time())
+    for i in range(2500):
+        _insert_telemetry(api_db, {"evt": "telemetry", "temp": 20.0 + (i % 5)}, now - 2500 + i)
+    api_db.commit()
+
+    body = client.get(
+        "/v1/hardware/telemetry/history",
+        params={"since": now - 3000, "until": now + 10, "fields": "temp", "bucket": 1},
+    ).json()
+
+    assert len(body["points"]) == 2000
+
+
+def test_history_is_empty_without_rows(client):
+    """No history returns an empty points list, not a fake flat line."""
+    body = client.get("/v1/hardware/telemetry/history").json()
+    assert body["points"] == []
+    assert body["ok"] is True
+
+
+def test_alert_manager_updates_on_ingest(db: sqlite3.Connection):
+    """Ingested telemetry feeds the alert manager without an explicit /alerts read."""
+    from app.hardware.alerts import get_alert_manager
+
+    manager = get_alert_manager()
+    manager.reset()
+    bridge = ArduinoBridge(port="/dev/null", db=db)
+
+    bridge.handle_line(json.dumps({"evt": "telemetry", "v": 1, "tempC": 36.0, "hum": 40.0}))
+
+    history = manager.get_history()
+    assert any(alert.metric == "temperature" for alert in history)
+    manager.reset()
+
+
+def test_alerts_history_endpoint(client):
+    """The alerts history endpoint returns recent alert entries."""
+    from app.hardware.alerts import get_alert_manager
+
+    manager = get_alert_manager()
+    manager.reset()
+    manager.update({"temperature": 40.0, "sound": 90.0})
+
+    body = client.get("/v1/hardware/sensors/alerts/history").json()
+
+    assert body["ok"] is True
+    assert body["count"] >= 1
+    assert {alert["metric"] for alert in body["alerts"]} >= {"temperature"}
+    manager.reset()
+
+
+def test_firmware_telemetry_reads_real_sensors():
+    """The sketch must emit sensor reads, not placeholder constants."""
+    from pathlib import Path
+
+    sketch = (
+        Path(__file__).resolve().parents[3]
+        / "firmware"
+        / "table_robot_v3"
+        / "table_robot_v3.ino"
+    ).read_text(encoding="utf-8")
+
+    # Real drivers are wired in.
+    for call in (
+        "HTS.readTemperature",
+        "HTS.readHumidity",
+        "BARO.readPressure",
+        "APDS.readColor",
+        "APDS.readProximity",
+        "IMU.readAcceleration",
+        "IMU.readGyroscope",
+        "PDM.begin",
+    ):
+        assert call in sketch
+
+    # Legacy-compatible field names stay on the wire.
+    for field in ('"tempC"', '"hum"', '"pressHpa"', '"snd"', '"prox"', '"ax"', '"gx"', '"t"'):
+        assert field in sketch
+
+    # The old placeholder constants must be gone.
+    for placeholder in ('t["tempC"] = 24.5', 't["hum"] = 45.0', 't["pressHpa"] = 1013.2'):
+        assert placeholder not in sketch
+    assert 't["sound"] = 42' not in sketch
+
+
 
