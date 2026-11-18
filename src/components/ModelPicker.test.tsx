@@ -241,6 +241,12 @@ describe('ModelPicker component', () => {
     expect(screen.queryByTestId('model-picker-empty')).not.toBeInTheDocument();
     // The control stays available so the user can retry.
     expect(screen.getByTestId('model-refresh')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('model-refresh'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('model-picker-error')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('model-section-all')).toBeInTheDocument();
   });
 
   it('tags a refresh failure with its own error state', async () => {

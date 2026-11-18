@@ -137,6 +137,7 @@ export function ModelPicker() {
     try {
       const catalog = await client.listModels(true);
       applyCatalog(catalog);
+      setError(null);
     } catch {
       // Keep the existing list; the user can retry.
       setRefreshError('Could not refresh the catalog. Showing the last known list.');
