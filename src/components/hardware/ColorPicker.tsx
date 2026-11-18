@@ -68,6 +68,17 @@ export function ColorPicker({
   const [g, setG] = useState(255);
   const [b, setB] = useState(0);
   const [pattern, setPattern] = useState<LedPattern>('solid');
+  /**
+   * Last state the firmware actually acknowledged. The header swatch and the
+   * preset highlight follow this, not the draft sliders, so a timed-out
+   * command never looks like it was applied.
+   */
+  const [confirmed, setConfirmed] = useState<{
+    r: number;
+    g: number;
+    b: number;
+    pattern: LedPattern;
+  }>({ r: 0, g: 255, b: 0, pattern: 'solid' });
   const [sending, setSending] = useState(false);
   const [status, setStatus] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
@@ -90,7 +101,11 @@ export function ColorPicker({
               : 'LED command sent (no firmware ACK; physical output not verified)',
           });
           onSent?.({ ok: true, acked });
-          onColorSent?.({ r: newR, g: newG, b: newB, pattern: newPattern });
+          // Only an ACKed command can be shown as the device's current color.
+          if (acked) {
+            setConfirmed({ r: newR, g: newG, b: newB, pattern: newPattern });
+            onColorSent?.({ r: newR, g: newG, b: newB, pattern: newPattern });
+          }
         } else {
           const message = res.error || 'Device not connected or command failed';
           setStatus({ type: 'error', message });
@@ -126,8 +141,9 @@ export function ColorPicker({
     void sendColor(r, g, b, newPattern);
   };
 
-  const isOff = r === 0 && g === 0 && b === 0;
+  const isOff = confirmed.r === 0 && confirmed.g === 0 && confirmed.b === 0;
   const currentHex = rgbToHex(r, g, b);
+  const confirmedHex = rgbToHex(confirmed.r, confirmed.g, confirmed.b);
 
   return (
     <div className={`card p-5 space-y-5 ${className}`} data-testid="arduino-color-picker">
@@ -138,19 +154,21 @@ export function ColorPicker({
         </div>
         {/* Glow Preview Indicator */}
         <div className="flex items-center gap-2">
-          <span className="text-xs font-mono text-[var(--muted)] uppercase">{currentHex}</span>
+          <span className="text-xs font-mono text-[var(--muted)] uppercase">{confirmedHex}</span>
           <div
             data-testid="led-preview"
             className={`w-7 h-7 rounded-full border border-black/10 dark:border-white/20 transition-all duration-300 ${
-              pattern === 'breathe' && !isOff ? 'animate-pulse' : ''
-            } ${pattern === 'blink' && !isOff ? 'animate-bounce' : ''}`}
+              confirmed.pattern === 'breathe' && !isOff ? 'animate-pulse' : ''
+            } ${confirmed.pattern === 'blink' && !isOff ? 'animate-bounce' : ''}`}
             style={{
-              backgroundColor: isOff ? '#1c1917' : `rgb(${r}, ${g}, ${b})`,
+              backgroundColor: isOff
+                ? '#1c1917'
+                : `rgb(${confirmed.r}, ${confirmed.g}, ${confirmed.b})`,
               boxShadow: isOff
                 ? 'none'
-                : `0 0 12px rgba(${r}, ${g}, ${b}, 0.8), 0 0 24px rgba(${r}, ${g}, ${b}, 0.4)`,
+                : `0 0 12px rgba(${confirmed.r}, ${confirmed.g}, ${confirmed.b}, 0.8), 0 0 24px rgba(${confirmed.r}, ${confirmed.g}, ${confirmed.b}, 0.4)`,
             }}
-            title={`RGB(${r}, ${g}, ${b}) - ${pattern}`}
+            title={`Confirmed RGB(${confirmed.r}, ${confirmed.g}, ${confirmed.b}) - ${confirmed.pattern}`}
           />
         </div>
       </div>
@@ -171,12 +189,16 @@ export function ColorPicker({
         </label>
         <div className="grid grid-cols-3 sm:grid-cols-6 gap-2">
           {PRESET_COLORS.map((preset) => {
-            const active = r === preset.r && g === preset.g && b === preset.b;
+            const active =
+              confirmed.r === preset.r &&
+              confirmed.g === preset.g &&
+              confirmed.b === preset.b;
             return (
               <button
                 key={preset.name}
                 type="button"
                 data-testid={`preset-${preset.name.toLowerCase()}`}
+                data-active={active ? 'true' : 'false'}
                 onClick={() => handlePresetClick(preset)}
                 disabled={sending || disabled}
                 className={`flex flex-col items-center gap-1.5 p-2 rounded-xl border transition-all text-xs font-medium ${
