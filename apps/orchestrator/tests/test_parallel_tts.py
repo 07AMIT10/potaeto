@@ -12,6 +12,7 @@ from app.voice.kokoro_tts import KokoroTts
 from app.voice.parallel_tts import (
     ClausePrioritySentenceSplitter,
     ParallelStreamingTtsManager,
+    merge_short_units,
 )
 
 
@@ -74,6 +75,57 @@ def test_clause_splitter_abbreviations_and_decimals() -> None:
     assert len(sentences) >= 1
     assert "Dr. Smith" in sentences[0]
     assert "3.14" in sentences[0]
+
+
+def test_long_sentence_is_capped() -> None:
+    """A single unpunctuated sentence never becomes one huge synthesis unit."""
+    splitter = ClausePrioritySentenceSplitter()
+    text = "This is a deliberately long sentence " * 12 + "."
+    units = splitter.push(text) + splitter.flush()
+    assert units
+    assert max(len(u.split()) for u in units) <= 18
+
+
+def test_cap_emits_incrementally_before_punctuation() -> None:
+    """Long token streams emit capped units without waiting for a period."""
+    splitter = ClausePrioritySentenceSplitter()
+    units = splitter.push("word " * 25)
+    assert units
+    assert max(len(u.split()) for u in units) <= 18
+
+
+def test_cap_prefers_a_comma_boundary() -> None:
+    """The cap cuts at the last comma inside the window, preserving punctuation."""
+    splitter = ClausePrioritySentenceSplitter()
+    text = (
+        "alpha bravo charlie delta echo foxtrot golf hotel india juliet, "
+        "kilo lima mike november oscar papa quebec romeo sierra tango "
+        "uniform victor whiskey xray yankee zulu."
+    )
+    units = splitter.push(text) + splitter.flush()
+    assert max(len(u.split()) for u in units) <= 18
+    # First unit ends at the comma inside the first 18-word window.
+    assert units[0].endswith(",")
+    assert "juliet," in units[0]
+
+
+def test_short_fragment_merges_into_previous_unit() -> None:
+    """A sub-3-word fragment joins the previous unit when the cap allows."""
+    merged = merge_short_units(["one two three four", "ok"])
+    assert merged == ["one two three four ok"]
+
+
+def test_short_fragment_does_not_merge_past_the_cap() -> None:
+    eighteen = " ".join(["word"] * 18)
+    merged = merge_short_units([eighteen, "ok"])
+    assert merged == [eighteen, "ok"]
+
+
+def test_short_complete_sentences_stay_separate() -> None:
+    """Two genuine short sentences keep their own prosody units."""
+    splitter = ClausePrioritySentenceSplitter()
+    units = splitter.push("First sentence. Second sentence.") + splitter.flush()
+    assert units == ["First sentence.", "Second sentence."]
 
 
 @pytest.mark.asyncio
@@ -167,6 +219,95 @@ async def test_parallel_stream_tokens(tmp_path: Path) -> None:
     assert len(sentences_received) >= 2
     assert "Sure, I can help you with that," in sentences_received[0]
     manager.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_first_chunk_yields_before_later_sentences() -> None:
+    """The first sentence is synthesized before later ones are submitted."""
+    engine = MagicMock()
+    finish_times: dict[str, float] = {}
+
+    def mock_synthesize(text: str, voice: str | None = None, **kwargs) -> bytes:
+        time.sleep(0.06 if "First" in text else 0.02)
+        finish_times[text] = time.monotonic()
+        return b"\x00\x00" * 64
+
+    engine.synthesize_pcm = mock_synthesize
+    engine.sample_rate = 24000
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    first_chunk_at: float | None = None
+    sentences: list[str] = []
+    async for sentence, _chunk in manager.stream_text_chunks(
+        "First sentence here. Second sentence follows."
+    ):
+        if first_chunk_at is None:
+            first_chunk_at = time.monotonic()
+        if not sentences or sentences[-1] != sentence:
+            sentences.append(sentence)
+
+    assert first_chunk_at is not None
+    second_text = next(text for text in finish_times if "Second" in text)
+    # The slow first sentence still finishes before the second sentence starts/finishes.
+    assert first_chunk_at < finish_times[second_text]
+    assert "First" in sentences[0]
+    manager.shutdown(wait=True)
+
+
+@pytest.mark.asyncio
+async def test_closing_the_stream_cancels_pending_sentences() -> None:
+    """Closing the async generator cancels work that has not finished."""
+    engine = MagicMock()
+
+    def mock_synthesize(text: str, voice: str | None = None, **kwargs) -> bytes:
+        time.sleep(0.01 if "Alpha" in text else 0.4)
+        return b"\x00\x00" * 64
+
+    engine.synthesize_pcm = mock_synthesize
+    engine.sample_rate = 24000
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    stream = manager.stream_text_chunks("Alpha one. Beta two. Gamma three.")
+    first_sentence, first_chunk = await stream.__anext__()
+    assert "Alpha" in first_sentence
+    assert first_chunk
+
+    await stream.aclose()
+
+    assert manager.last_cancelled_futures > 0
+    manager.shutdown(wait=False)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_callback_stops_stream_and_cancels_pending() -> None:
+    """A disconnected request stops before later sentences and cancels them."""
+    engine = MagicMock()
+
+    def mock_synthesize(text: str, voice: str | None = None, **kwargs) -> bytes:
+        time.sleep(0.2)
+        return b"\x00\x00" * 64
+
+    engine.synthesize_pcm = mock_synthesize
+    engine.sample_rate = 24000
+    manager = ParallelStreamingTtsManager(engine=engine, max_workers=3)
+
+    calls = {"count": 0}
+
+    async def is_disconnected() -> bool:
+        calls["count"] += 1
+        return calls["count"] > 2
+
+    received: list[str] = []
+    async for sentence, _chunk in manager.stream_text_chunks(
+        "Alpha one. Beta two. Gamma three.", is_disconnected=is_disconnected
+    ):
+        if not received or received[-1] != sentence:
+            received.append(sentence)
+
+    assert len(received) == 1
+    assert "Alpha" in received[0]
+    assert manager.last_cancelled_futures > 0
+    manager.shutdown(wait=False)
 
 
 def test_synthesize_parallel_multi_sentence(tmp_path: Path) -> None:

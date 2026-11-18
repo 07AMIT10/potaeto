@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import logging
 import re
 import wave
@@ -16,6 +17,120 @@ from app.voice.kokoro_tts import KokoroTts, write_wav_file
 from app.voice.tts import sanitize_speech_text
 
 logger = logging.getLogger(__name__)
+
+MAX_SYNTH_WORDS = 18
+MIN_SYNTH_WORDS = 3
+
+_CLAUSE_END_RE = re.compile(r"[,;:—\-]+$")
+_SENTENCE_END_RE = re.compile(r"""[.?!]["')\]]?$""")
+_WORD_RE = re.compile(r"\S+")
+
+
+def _word_tokens(text: str) -> list[re.Match[str]]:
+    return list(_WORD_RE.finditer(text))
+
+
+def split_capped_units(text: str, max_words: int = MAX_SYNTH_WORDS) -> list[str]:
+    """Split text into units of at most ``max_words`` words.
+
+    Prefers the last comma/semicolon/dash boundary inside each window and falls
+    back to a plain word boundary, preserving punctuation in the output.
+    """
+    units: list[str] = []
+    rest = text.strip()
+    while rest:
+        tokens = _word_tokens(rest)
+        if not tokens:
+            break
+        if len(tokens) <= max_words:
+            units.append(rest.strip())
+            break
+        window = tokens[:max_words]
+        cut = len(window)
+        for i in range(len(window) - 1, 0, -1):
+            if _CLAUSE_END_RE.search(window[i].group(0)):
+                cut = i + 1
+                break
+        end = window[cut - 1].end()
+        units.append(rest[:end].strip())
+        rest = rest[end:].lstrip()
+    return [unit for unit in units if unit]
+
+
+def take_capped_prefix(
+    text: str, max_words: int = MAX_SYNTH_WORDS
+) -> tuple[str, str]:
+    """Split the first capped unit off ``text`` and return (unit, remainder)."""
+    stripped = text.strip()
+    tokens = _word_tokens(stripped)
+    if len(tokens) <= max_words:
+        return stripped, ""
+    window = tokens[:max_words]
+    cut = len(window)
+    for i in range(len(window) - 1, 0, -1):
+        if _CLAUSE_END_RE.search(window[i].group(0)):
+            cut = i + 1
+            break
+    end = window[cut - 1].end()
+    return stripped[:end].strip(), stripped[end:].lstrip()
+
+
+def merge_short_units(
+    units: list[str],
+    max_words: int = MAX_SYNTH_WORDS,
+    min_words: int = MIN_SYNTH_WORDS,
+) -> list[str]:
+    """Fold short *fragments* into the previous unit when under the cap.
+
+    Complete short sentences (ending in ``.?!``) are intentionally left alone:
+    merging them would combine two utterances and distort their prosody.
+    """
+    merged: list[str] = []
+    for unit in units:
+        unit_words = len(unit.split())
+        if (
+            merged
+            and unit_words < min_words
+            and not _SENTENCE_END_RE.search(unit)
+            and len(merged[-1].split()) + unit_words <= max_words
+        ):
+            merged[-1] = f"{merged[-1]} {unit}"
+        else:
+            merged.append(unit)
+    return merged
+
+
+def compute_engine_cache_key(
+    engine: Any,
+    clean_text: str,
+    voice: str | dict[str, float] | None = None,
+    speed: float = 1.0,
+    **kwargs: Any,
+) -> str:
+    """Return the disk-cache key an engine will use for this request.
+
+    Engines expose different ``compute_cache_key`` signatures (Kokoro takes
+    speed, Piper does not, SuperTonic takes a style id and step count). Inspect
+    the signature instead of guessing so the cache-hit header is truthful.
+    """
+    if hasattr(engine, "compute_cache_key"):
+        try:
+            key_fn = engine.compute_cache_key
+            params = inspect.signature(key_fn).parameters
+            if "style_id" in params:
+                steps = kwargs.get("steps", 2)
+                style_cfg = engine.load_style(voice) if hasattr(engine, "load_style") else None
+                style_id = (
+                    style_cfg.get("style_name", "default") if isinstance(style_cfg, dict) else "default"
+                )
+                return str(key_fn(clean_text, style_id, steps, speed))
+            if "speed" in params:
+                return str(key_fn(clean_text, voice, speed))
+            return str(key_fn(clean_text, voice))
+        except Exception:  # noqa: BLE001 - fall back to a deterministic key
+            logger.debug("Falling back to generic cache key for %s", type(engine).__name__)
+    v_str = str(voice or "default")
+    return hashlib.sha256(f"{v_str}:{speed:.2f}:{clean_text}".encode()).hexdigest()
 
 
 class ClausePrioritySentenceSplitter:
@@ -35,6 +150,23 @@ class ClausePrioritySentenceSplitter:
         self.clause_0_max_words = clause_0_max_words
         self.sentence_count = 0
 
+    def _drain_capped(self) -> list[str]:
+        """Emit one capped unit from the buffer when more than the cap is pending.
+
+        Only fires once the buffer ends on a word or clause boundary so an
+        in-flight token is never cut in half.
+        """
+        if not self.buffer or len(self.buffer.split()) <= MAX_SYNTH_WORDS:
+            return []
+        tail = self.buffer[-1]
+        if not (tail.isspace() or tail in ".?!,;:—-"):
+            return []
+        unit, rest = take_capped_prefix(self.buffer)
+        if not unit:
+            return []
+        self.buffer = rest
+        return [unit]
+
     def push(self, chunk: str) -> list[str]:
         """Push an incoming text chunk and return any completed sentences/clauses."""
         if not chunk:
@@ -52,6 +184,12 @@ class ClausePrioritySentenceSplitter:
                     self.buffer[start_idx:],
                 )
                 if not match:
+                    capped = self._drain_capped()
+                    if capped:
+                        sentences.extend(capped)
+                        self.clause_0_emitted = True
+                        self.sentence_count += len(capped)
+                        continue
                     break
 
                 term = match.group(1) or match.group(2) or match.group(3)
@@ -79,9 +217,10 @@ class ClausePrioritySentenceSplitter:
 
                 # Valid Clause 0 boundary!
                 if cand:
-                    sentences.append(cand)
+                    units = split_capped_units(cand)
+                    sentences.extend(units)
                     self.clause_0_emitted = True
-                    self.sentence_count += 1
+                    self.sentence_count += len(units)
                 self.buffer = rest
                 start_idx = 0
 
@@ -96,11 +235,17 @@ class ClausePrioritySentenceSplitter:
                         match_end = start_idx + comma_match.end()
                         cand = self.buffer[: match_start + len(comma_match.group(1))].strip()
                         if len(cand.split()) >= 15:
-                            sentences.append(cand)
-                            self.sentence_count += 1
+                            units = split_capped_units(cand)
+                            sentences.extend(units)
+                            self.sentence_count += len(units)
                             self.buffer = self.buffer[match_end:]
                             start_idx = 0
                             continue
+                    capped = self._drain_capped()
+                    if capped:
+                        sentences.extend(capped)
+                        self.sentence_count += len(capped)
+                        continue
                     break
 
                 term = match.group(1) or match.group(2)
@@ -118,21 +263,23 @@ class ClausePrioritySentenceSplitter:
                         continue
 
                 if cand:
-                    sentences.append(cand)
-                    self.sentence_count += 1
+                    units = split_capped_units(cand)
+                    sentences.extend(units)
+                    self.sentence_count += len(units)
                 self.buffer = rest
                 start_idx = 0
 
-        return sentences
+        return merge_short_units(sentences)
 
     def flush(self) -> list[str]:
-        """Flush and return any remaining text in the buffer as the final sentence."""
+        """Flush and return any remaining text in the buffer as final units."""
         rem = self.buffer.strip()
         self.buffer = ""
         if rem:
             self.clause_0_emitted = True
-            self.sentence_count += 1
-            return [rem]
+            units = merge_short_units(split_capped_units(rem))
+            self.sentence_count += len(units)
+            return units
         return []
 
     def reset(self) -> None:
@@ -171,6 +318,8 @@ class ParallelStreamingTtsManager:
             max_workers=self.max_workers,
             thread_name_prefix="parallel_tts",
         )
+        self.cancelled_futures = 0
+        self.last_cancelled_futures = 0
 
     def synthesize_sentence_pcm(self, text: str, voice: str | None = None, **kwargs: Any) -> bytes:
         """Synthesize a single sentence to raw PCM bytes using the configured engine."""
@@ -212,79 +361,57 @@ class ParallelStreamingTtsManager:
         # 4. Minimal valid fallback PCM silence
         return b"\x00\x00" * int(self.sample_rate * 0.2)
 
-    def synthesize_parallel(
+    def cache_path_for(
         self,
         text: str,
         voice: str | dict[str, float] | None = None,
         speed: float = 1.0,
         **kwargs: Any,
-    ) -> str:
-        """Synthesize multi-sentence text in parallel across worker threads, returning combined WAV path.
+    ) -> Path:
+        """Return the cache file path this manager would use for the text."""
+        clean_text = sanitize_speech_text(text).strip() or "..."
+        key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
+        return self.cache_dir / f"{key}.wav"
 
-        1. Checks full-text SHA-256 disk cache for an instant hit.
-        2. Splits text using ClausePrioritySentenceSplitter.
-        3. If 1 sentence or empty: uses single-sentence synthesis.
-        4. If > 1 sentence: submits each sentence concurrently to ThreadPoolExecutor.
-        5. Gathers PCM chunks in order, joins them, and writes the combined WAV file to cache.
-        """
-        clean_text = sanitize_speech_text(text).strip()
-        if not clean_text:
-            clean_text = "..."
+    def is_cached(
+        self,
+        text: str,
+        voice: str | dict[str, float] | None = None,
+        speed: float = 1.0,
+        **kwargs: Any,
+    ) -> bool:
+        """True when a previous request already wrote this text to the cache."""
+        try:
+            return self.cache_path_for(text, voice=voice, speed=speed, **kwargs).exists()
+        except Exception:  # noqa: BLE001 - probes must never break synthesis
+            return False
 
-        # 1. Full-text cache lookup
-        if hasattr(self.engine, "compute_cache_key"):
-            try:
-                if hasattr(self.engine, "load_style"):
-                    steps = kwargs.get("steps", 2)
-                    style_id = voice if isinstance(voice, str) else "default"
-                    cache_key = self.engine.compute_cache_key(clean_text, style_id, steps, speed)
-                else:
-                    cache_key = self.engine.compute_cache_key(clean_text, voice, speed)
-            except Exception:
-                v_str = str(voice or "default")
-                cache_key = hashlib.sha256(f"{v_str}:{speed:.2f}:{clean_text}".encode()).hexdigest()
-        else:
-            v_str = str(voice or "default")
-            cache_key = hashlib.sha256(f"{v_str}:{speed:.2f}:{clean_text}".encode()).hexdigest()
-
-        output_file = self.cache_dir / f"{cache_key}.wav"
-        if output_file.exists():
-            logger.debug("synthesize_parallel cache hit for key %s", cache_key)
-            return str(output_file)
-
-        # 2. Sentence splitting
+    def _render_combined_pcm(
+        self,
+        clean_text: str,
+        voice: str | dict[str, float] | None,
+        speed: float,
+        **kwargs: Any,
+    ) -> bytes:
+        """Split, synthesize (in parallel when multiple sentences), and join PCM."""
         splitter = ClausePrioritySentenceSplitter()
         sentences = splitter.push(clean_text) + splitter.flush()
-
         if not sentences:
             sentences = [clean_text]
 
-        # 3. Single sentence fallback
         if len(sentences) == 1:
-            if hasattr(self.engine, "synthesize"):
-                kwargs_copy = dict(kwargs)
-                if hasattr(self.engine, "load_style"):
-                    if "style" not in kwargs_copy:
-                        kwargs_copy["style"] = voice
-                elif voice:
-                    kwargs_copy["voice"] = voice
-                if speed != 1.0:
-                    kwargs_copy["speed"] = speed
-                return self.engine.synthesize(sentences[0], **kwargs_copy)
             pcm = self.synthesize_sentence_pcm(sentences[0], voice=voice, speed=speed, **kwargs)
-            write_wav_file(output_file, pcm, sample_rate=self.sample_rate)
-            return str(output_file)
+            return pcm or b"\x00\x00" * int(self.sample_rate * 0.2)
 
-        # 4. Multi-sentence concurrent execution across worker threads
         futures = [
             self.executor.submit(
                 self.synthesize_sentence_pcm,
-                s,
+                sentence,
                 voice=voice,
                 speed=speed,
                 **kwargs,
             )
-            for s in sentences
+            for sentence in sentences
         ]
 
         pcm_chunks: list[bytes] = []
@@ -299,7 +426,62 @@ class ParallelStreamingTtsManager:
         if not pcm_chunks:
             pcm_chunks.append(b"\x00\x00" * int(self.sample_rate * 0.2))
 
-        combined_pcm = b"".join(pcm_chunks)
+        return b"".join(pcm_chunks)
+
+    def synthesize_parallel_pcm(
+        self,
+        text: str,
+        voice: str | dict[str, float] | None = None,
+        speed: float = 1.0,
+        **kwargs: Any,
+    ) -> bytes:
+        """Synthesize multi-sentence text and return combined raw PCM bytes.
+
+        The WAV file is still written to the disk cache for future hits, but the
+        HTTP layer receives the bytes directly instead of re-reading the file.
+        """
+        clean_text = sanitize_speech_text(text).strip()
+        if not clean_text:
+            clean_text = "..."
+
+        cache_key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
+        output_file = self.cache_dir / f"{cache_key}.wav"
+        if output_file.exists():
+            try:
+                with wave.open(str(output_file), "rb") as wf:
+                    return wf.readframes(wf.getnframes())
+            except (wave.Error, OSError):
+                pass
+
+        combined_pcm = self._render_combined_pcm(clean_text, voice, speed, **kwargs)
+        write_wav_file(output_file, combined_pcm, sample_rate=self.sample_rate)
+        return combined_pcm
+
+    def synthesize_parallel(
+        self,
+        text: str,
+        voice: str | dict[str, float] | None = None,
+        speed: float = 1.0,
+        **kwargs: Any,
+    ) -> str:
+        """Synthesize multi-sentence text in parallel, returning the combined WAV path.
+
+        1. Checks full-text SHA-256 disk cache for an instant hit.
+        2. Splits text using ClausePrioritySentenceSplitter.
+        3. Renders the combined PCM (concurrently when multiple sentences).
+        4. Writes the combined WAV file to cache.
+        """
+        clean_text = sanitize_speech_text(text).strip()
+        if not clean_text:
+            clean_text = "..."
+
+        cache_key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
+        output_file = self.cache_dir / f"{cache_key}.wav"
+        if output_file.exists():
+            logger.debug("synthesize_parallel cache hit for key %s", cache_key)
+            return str(output_file)
+
+        combined_pcm = self._render_combined_pcm(clean_text, voice, speed, **kwargs)
         write_wav_file(output_file, combined_pcm, sample_rate=self.sample_rate)
         return str(output_file)
 
@@ -309,11 +491,19 @@ class ParallelStreamingTtsManager:
         voice: str | None = None,
         chunk_size: int = 2048,
         interrupted_event: asyncio.Event | None = None,
+        is_disconnected: Any = None,
         **kwargs: Any,
     ) -> AsyncIterator[tuple[str, bytes]]:
-        """Split text, synthesize concurrently in thread pool, and yield chunks sequentially.
+        """Split text, synthesize concurrently in the thread pool, yield in order.
 
-        Yields tuples of (sentence_text, pcm_chunk) preserving exact sentence order.
+        The first sentence is submitted (and awaited) on its own; the remaining
+        sentences are submitted only after it has produced audio, so later work
+        can never delay the first chunk. Yields ``(sentence_text, pcm_chunk)``
+        tuples preserving exact sentence order.
+
+        ``is_disconnected`` is an optional awaitable callback (usually
+        ``Request.is_disconnected``) checked before and after each sentence. On
+        interruption or client disconnect every unfinished future is cancelled.
         """
         splitter = ClausePrioritySentenceSplitter()
         sentences = splitter.push(text) + splitter.flush()
@@ -321,35 +511,72 @@ class ParallelStreamingTtsManager:
         if not sentences:
             return
 
-        # Concurrent scheduling across ThreadPoolExecutor
+        self.last_cancelled_futures = 0
         futures: list[tuple[str, Future[bytes]]] = []
-        for s in sentences:
-            fut = self.executor.submit(self.synthesize_sentence_pcm, s, voice, **kwargs)
-            futures.append((s, fut))
+
+        def submit(sentence: str) -> Future[bytes]:
+            fut = self.executor.submit(self.synthesize_sentence_pcm, sentence, voice, **kwargs)
+            futures.append((sentence, fut))
+            return fut
+
+        async def disconnected() -> bool:
+            if is_disconnected is None:
+                return False
+            try:
+                return bool(await is_disconnected())
+            except Exception:  # noqa: BLE001 - disconnect probes are best-effort
+                return False
+
+        def stopped() -> bool:
+            return bool(interrupted_event and interrupted_event.is_set())
 
         try:
-            for s, fut in futures:
-                if interrupted_event and interrupted_event.is_set():
-                    logger.info("Parallel TTS interrupted before yielding sentence: %s", s)
-                    break
+            if stopped() or await disconnected():
+                return
 
-                # Await sentence synthesis without blocking event loop
-                pcm_bytes = await asyncio.wrap_future(fut)
+            # Priority lane: the first sentence alone, then the rest.
+            first_sentence = sentences[0]
+            first_future = submit(first_sentence)
+            first_pcm = await asyncio.wrap_future(first_future)
 
-                if interrupted_event and interrupted_event.is_set():
-                    break
+            # The first sentence is done; now the rest may run concurrently.
+            for sentence in sentences[1:]:
+                submit(sentence)
 
-                # Stream PCM in chunk_size slices
+            if stopped() or await disconnected():
+                return
+
+            for offset in range(0, len(first_pcm), chunk_size):
+                if stopped():
+                    return
+                yield first_sentence, first_pcm[offset : offset + chunk_size]
+                await asyncio.sleep(0)
+
+            for sentence, future in futures[1:]:
+                if stopped() or await disconnected():
+                    logger.info("Parallel TTS stopped before sentence %r", sentence)
+                    return
+
+                pcm_bytes = await asyncio.wrap_future(future)
+
+                if stopped() or await disconnected():
+                    return
+
                 for offset in range(0, len(pcm_bytes), chunk_size):
-                    if interrupted_event and interrupted_event.is_set():
-                        break
-                    chunk = pcm_bytes[offset : offset + chunk_size]
-                    yield s, chunk
+                    if stopped():
+                        return
+                    yield sentence, pcm_bytes[offset : offset + chunk_size]
                     await asyncio.sleep(0)
         finally:
-            if interrupted_event and interrupted_event.is_set():
-                for _, fut in futures:
-                    fut.cancel()
+            cancelled = 0
+            for _sentence, future in futures:
+                if not future.done():
+                    # Running thread-pool work cannot be interrupted, but the
+                    # future is abandoned so no audio from it is delivered.
+                    future.cancel()
+                    cancelled += 1
+            self.last_cancelled_futures = cancelled
+            self.cancelled_futures += cancelled
 
     async def stream_tokens(
         self,
