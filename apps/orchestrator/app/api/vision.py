@@ -347,7 +347,6 @@ async def _analyze_with_openrouter(
     *,
     model: str,
     prompt: str,
-    proc_bytes: bytes,
     mime_type: str,
     proc_b64: str,
 ) -> str:
@@ -512,7 +511,6 @@ async def analyze_image(
     samp_block = build_samp_context(telemetry_data) if (include_telemetry and telemetry_data) else ""
     augmented_prompt = f"{prompt}\n\nContext:\n{samp_block}" if samp_block else prompt
 
-    state = request.app.state
     vision_model = _vision_model(request)
     description = ""
     chosen_provider_name = ""
@@ -526,7 +524,6 @@ async def analyze_image(
                 openrouter_provider,
                 model=vision_model,
                 prompt=augmented_prompt,
-                proc_bytes=proc_bytes,
                 mime_type=mime_type,
                 proc_b64=proc_b64,
             )
