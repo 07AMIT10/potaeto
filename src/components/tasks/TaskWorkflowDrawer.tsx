@@ -4,17 +4,22 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CoreClient } from '@/lib/core/client';
 import type {
   ApprovalRequest,
+  CreateJobInput,
   DagWorkflowDefinition,
+  JobInfo,
+  JobRunInfo,
   MonitorStatus,
   SwarmStatus,
   TaskRun,
   TaskSummary,
   TelemetryData,
+  UpdateJobPatch,
   WorkflowExecutionResponse,
   WorkflowInfo,
 } from '@/lib/core/types';
 import { coreBaseUrl, useCore } from '@/components/providers/CoreProvider';
 import type { WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
+import { CronsTab } from './tabs/CronsTab';
 import { DagTab } from './tabs/DagTab';
 import { SwarmsTab } from './tabs/SwarmsTab';
 import { VitalsTab } from './tabs/VitalsTab';
@@ -35,6 +40,7 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'workflows', label: '🚀 Workflow Launcher' },
   { key: 'dag', label: '📊 Visual DAG Workflows' },
   { key: 'swarms', label: '🐝 Active Swarms & Tasks' },
+  { key: 'crons', label: '⏰ Crons & Timers' },
 ];
 
 export function TaskWorkflowDrawer({
@@ -87,6 +93,12 @@ export function TaskWorkflowDrawer({
   const [swarmStatus, setSwarmStatus] = useState<SwarmStatus | null>(null);
   const [swarmLoading, setSwarmLoading] = useState<boolean>(false);
   const [swarmError, setSwarmError] = useState<string | null>(null);
+
+  // Cron job state
+  const [jobs, setJobs] = useState<JobInfo[]>([]);
+  const [jobRuns, setJobRuns] = useState<Record<string, JobRunInfo[]>>({});
+  const [jobsLoading, setJobsLoading] = useState<boolean>(true);
+  const [jobsError, setJobsError] = useState<string | null>(null);
 
   const handleNodeMove = (nodeId: string, newPos: { x: number; y: number }) => {
     setDagNodes((prev) =>
@@ -261,6 +273,88 @@ export function TaskWorkflowDrawer({
     }, 4000);
     return () => clearInterval(interval);
   }, [isOpen, activeTab, fetchSwarmStatus]);
+
+  // 8. Load scheduled cron jobs from the core
+  const fetchJobs = useCallback(async () => {
+    setJobsLoading(true);
+    try {
+      const list = await client.listJobs();
+      setJobs(list);
+      setJobsError(null);
+    } catch (err) {
+      setJobsError(err instanceof Error ? err.message : 'Failed to load scheduled jobs');
+    } finally {
+      setJobsLoading(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void fetchJobs();
+  }, [isOpen, fetchJobs]);
+
+  const handleCreateJob = async (input: CreateJobInput) => {
+    try {
+      await client.createJob(input);
+      await fetchJobs();
+    } catch (err) {
+      setJobsError(err instanceof Error ? err.message : 'Failed to create the job');
+      throw err;
+    }
+  };
+
+  const handleUpdateJob = async (id: string, patch: UpdateJobPatch) => {
+    try {
+      const updated = await client.updateJob(id, patch);
+      setJobs((prev) => prev.map((job) => (job.id === id ? updated : job)));
+      setJobsError(null);
+    } catch (err) {
+      setJobsError(err instanceof Error ? err.message : 'Failed to update the job');
+      throw err;
+    }
+  };
+
+  const handleDeleteJob = async (id: string) => {
+    try {
+      await client.deleteJob(id);
+      setJobs((prev) => prev.filter((job) => job.id !== id));
+      setJobRuns((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setJobsError(null);
+    } catch (err) {
+      setJobsError(err instanceof Error ? err.message : 'Failed to delete the job');
+      throw err;
+    }
+  };
+
+  const handleRunJob = async (id: string) => {
+    try {
+      const updated = await client.runJob(id);
+      setJobs((prev) => prev.map((job) => (job.id === id ? updated : job)));
+      setJobsError(null);
+    } catch (err) {
+      setJobsError(err instanceof Error ? err.message : 'Failed to run the job');
+      throw err;
+    }
+  };
+
+  const handleLoadJobRuns = async (id: string) => {
+    try {
+      const history = await client.getJobRuns(id);
+      setJobRuns((prev) => ({ ...prev, [id]: history }));
+      setJobsError(null);
+    } catch (err) {
+      setJobRuns((prev) => ({ ...prev, [id]: [] }));
+      setJobsError(err instanceof Error ? err.message : 'Failed to load run history');
+      throw err;
+    }
+  };
+
+  const handlePreviewSchedule = (schedule: string, timezone: string) =>
+    client.previewSchedule(schedule, timezone);
 
   // Keep the editable canvas in sync with the selected stored definition.
   useEffect(() => {
@@ -504,6 +598,8 @@ export function TaskWorkflowDrawer({
                 data-testid={`tab-${tab.key}`}
                 onClick={() => setActiveTab(tab.key)}
                 className={`w-full sm:w-auto py-2.5 px-2 sm:py-3 sm:px-3 text-xs sm:text-sm font-semibold border-b-2 text-center transition-all ${
+                  tab.key === 'crons' ? 'col-span-2 sm:col-span-1' : ''
+                } ${
                   activeTab === tab.key
                     ? 'border-potato-500 text-potato-600 dark:text-potato-400'
                     : 'border-transparent text-[var(--muted)] hover:text-[var(--foreground)]'
@@ -568,6 +664,22 @@ export function TaskWorkflowDrawer({
                 loading={swarmLoading}
                 error={swarmError}
                 onRefresh={() => void fetchSwarmStatus()}
+              />
+            )}
+
+            {activeTab === 'crons' && (
+              <CronsTab
+                jobs={jobs}
+                runs={jobRuns}
+                loading={jobsLoading}
+                error={jobsError}
+                onCreate={handleCreateJob}
+                onUpdate={handleUpdateJob}
+                onDelete={handleDeleteJob}
+                onRun={handleRunJob}
+                onLoadRuns={handleLoadJobRuns}
+                onRefresh={() => void fetchJobs()}
+                onPreview={handlePreviewSchedule}
               />
             )}
           </div>
