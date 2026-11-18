@@ -9,6 +9,7 @@ export interface WorkflowsTabProps {
   loading: boolean;
   error: string | null;
   onExecute: (id: string) => void;
+  onCancel: (id: string) => void;
 }
 
 export function WorkflowsTab({
@@ -17,6 +18,7 @@ export function WorkflowsTab({
   loading,
   error,
   onExecute,
+  onCancel,
 }: WorkflowsTabProps) {
   return (
     <div className="space-y-4 animate-fade-in" data-testid="workflows-tab-content">
@@ -105,6 +107,17 @@ export function WorkflowsTab({
                 </button>
               </div>
 
+              {isRunning && (
+                <button
+                  type="button"
+                  data-testid={`workflow-cancel-${wf.id}`}
+                  onClick={() => onCancel(wf.id)}
+                  className="text-xs px-3 py-1 rounded-lg border border-[var(--card-border)] text-[var(--muted)] hover:text-[var(--foreground)]"
+                >
+                  Cancel
+                </button>
+              )}
+
               {/* Real-time execution status feedback */}
               {state.status === 'completed' && (
                 <div
@@ -126,6 +139,24 @@ export function WorkflowsTab({
                       {state.summary}
                     </p>
                   )}
+                  {state.data && (
+                    <pre
+                      data-testid={`workflow-data-${wf.id}`}
+                      className="text-[11px] font-mono bg-black/5 dark:bg-black/30 p-2 rounded overflow-x-auto whitespace-pre-wrap break-words"
+                    >
+                      {JSON.stringify(state.data, null, 2)}
+                    </pre>
+                  )}
+                </div>
+              )}
+
+              {state.status === 'cancelled' && (
+                <div
+                  className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/20 text-xs space-y-1 text-amber-800 dark:text-amber-300 animate-fade-in"
+                  data-testid={`workflow-cancelled-${wf.id}`}
+                >
+                  <div className="font-semibold">Cancelled</div>
+                  <p>{state.error || 'Cancelled by user.'}</p>
                 </div>
               )}
 

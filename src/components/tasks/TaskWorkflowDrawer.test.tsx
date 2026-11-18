@@ -193,6 +193,13 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
   });
 
   it('switches to Workflow Launcher Tab and renders all 5 triggers', async () => {
+    mocks.listWorkflows.mockResolvedValue([
+      { id: 'morning-briefing', name: 'Morning Briefing', icon: '🌅', description: 'Brief', endpoint: '/v1/workflows/morning-briefing' },
+      { id: 'memory-consolidation', name: 'Memory Consolidation', icon: '🧠', description: 'Memory', endpoint: '/v1/workflows/memory-consolidation' },
+      { id: 'research-drill', name: 'Research Drill', icon: '🔬', description: 'Research', endpoint: '/v1/workflows/research-drill' },
+      { id: 'hardware-sweep', name: 'Hardware Sweep', icon: '🔌', description: 'Hardware', endpoint: '/v1/workflows/hardware-sweep' },
+      { id: 'backup-snapshot', name: 'Backup Snapshot', icon: '📦', description: 'Backup', endpoint: '/v1/workflows/backup-snapshot' },
+    ]);
     render(<TaskWorkflowDrawer isOpen={true} onClose={vi.fn()} pollIntervalMs={60000} />);
 
     const workflowsTab = screen.getByTestId('tab-workflows');
@@ -200,7 +207,7 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
 
     expect(screen.getByTestId('workflows-tab-content')).toBeInTheDocument();
 
-    expect(screen.getByText('Morning Briefing')).toBeInTheDocument();
+    expect(await screen.findByText('Morning Briefing')).toBeInTheDocument();
     expect(screen.getByText('Memory Consolidation')).toBeInTheDocument();
     expect(screen.getByText('Research Drill')).toBeInTheDocument();
     expect(screen.getByText('Hardware Sweep')).toBeInTheDocument();
@@ -214,20 +221,73 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
   });
 
   it('executes a workflow and shows real-time execution feedback and summary', async () => {
+    mocks.listWorkflows.mockResolvedValue([
+      { id: 'morning-briefing', name: 'Morning Briefing', icon: '🌅', description: 'Brief', endpoint: '/v1/workflows/morning-briefing' },
+    ]);
     render(<TaskWorkflowDrawer isOpen={true} onClose={vi.fn()} pollIntervalMs={60000} />);
 
     // Switch to workflows
     fireEvent.click(screen.getByTestId('tab-workflows'));
 
-    const runBtn = screen.getByTestId('workflow-btn-morning-briefing');
+    const runBtn = await screen.findByTestId('workflow-btn-morning-briefing');
     fireEvent.click(runBtn);
 
-    expect(mocks.executeWorkflow).toHaveBeenCalledWith('morning-briefing');
+    expect(mocks.executeWorkflow).toHaveBeenCalledWith(
+      'morning-briefing',
+      {},
+      expect.any(AbortSignal)
+    );
 
     await waitFor(() => {
       expect(screen.getByTestId('workflow-result-morning-briefing')).toBeInTheDocument();
-      expect(screen.getByText(/Good morning! System vitals nominal/i)).toBeInTheDocument();
+      expect(screen.getAllByText(/Good morning! System vitals nominal/i).length).toBeGreaterThan(0);
     });
+  });
+
+  it('renders the backend workflow catalog and shows result data', async () => {
+    client.listWorkflows = vi.fn().mockResolvedValue([
+      { id: 'brief', name: 'Brief', icon: '🌅', description: 'Real workflow', endpoint: '' },
+    ]);
+    client.executeWorkflow = vi.fn().mockResolvedValue({
+      workflow: 'brief',
+      status: 'completed',
+      summary: 'done',
+      timestamp: 'now',
+      data: { findings: ['one'] },
+    });
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-workflows'));
+    expect(await screen.findByText('Brief')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Execute'));
+    expect(await screen.findByText(/findings/)).toBeInTheDocument();
+  });
+
+  it('shows a workflow catalog error instead of a hardcoded list', async () => {
+    client.listWorkflows = vi.fn().mockRejectedValue(new Error('catalog offline'));
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-workflows'));
+    expect(await screen.findByTestId('workflows-error')).toHaveTextContent(/catalog offline/i);
+  });
+
+  it('cancels a long-running workflow and surfaces the abort', async () => {
+    client.listWorkflows = vi.fn().mockResolvedValue([
+      { id: 'slow', name: 'Slow Workflow', icon: '🐢', description: 'Takes a while', endpoint: '' },
+    ]);
+    client.executeWorkflow = vi.fn().mockImplementation(
+      (_id: string, _payload: unknown, signal?: AbortSignal) =>
+        new Promise((_resolve, reject) => {
+          signal?.addEventListener('abort', () =>
+            reject(new DOMException('The operation was aborted.', 'AbortError'))
+          );
+        })
+    );
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-workflows'));
+
+    fireEvent.click(await screen.findByTestId('workflow-btn-slow'));
+    fireEvent.click(await screen.findByTestId('workflow-cancel-slow'));
+
+    expect(await screen.findByTestId('workflow-cancelled-slow')).toHaveTextContent(/cancel/i);
   });
 
   it('calls onClose when close button is clicked or Escape is pressed', async () => {

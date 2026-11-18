@@ -393,10 +393,12 @@ export class CoreClient {
   async executeWorkflow(
     workflow: string,
     payload: Record<string, unknown> = {},
+    signal?: AbortSignal,
   ): Promise<WorkflowExecutionResponse> {
     return this.requestJson<WorkflowExecutionResponse>(`/v1/workflows/${workflow}`, {
       method: 'POST',
       body: JSON.stringify(payload),
+      ...(signal ? { signal } : {}),
     });
   }
 

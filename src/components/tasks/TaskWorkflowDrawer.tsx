@@ -34,44 +34,6 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'swarms', label: '🐝 Active Swarms & Tasks' },
 ];
 
-const DEFAULT_WORKFLOWS: WorkflowInfo[] = [
-  {
-    id: 'morning-briefing',
-    name: 'Morning Briefing',
-    icon: '🌅',
-    description: 'Synthesizes server health, recent memory notes, and pending items into an executive briefing.',
-    endpoint: '/v1/workflows/morning-briefing',
-  },
-  {
-    id: 'memory-consolidation',
-    name: 'Memory Consolidation',
-    icon: '🧠',
-    description: 'Scans recent memories, identifies clusters, and generates consolidation summary.',
-    endpoint: '/v1/workflows/memory-consolidation',
-  },
-  {
-    id: 'research-drill',
-    name: 'Research Drill',
-    icon: '🔬',
-    description: 'Executes an autonomous research query across Lens MCP / scientific literature tools.',
-    endpoint: '/v1/workflows/research-drill',
-  },
-  {
-    id: 'hardware-sweep',
-    name: 'Hardware Sweep',
-    icon: '🔌',
-    description: 'Polls Arduino telemetry, checks sensor boundaries, and returns health status.',
-    endpoint: '/v1/workflows/hardware-sweep',
-  },
-  {
-    id: 'backup-snapshot',
-    name: 'Backup Snapshot',
-    icon: '📦',
-    description: 'Invokes database backup script and returns backup metadata.',
-    endpoint: '/v1/workflows/backup-snapshot',
-  },
-];
-
 const DEFAULT_DAG_NODES: WorkflowNode[] = [
   {
     id: 'trigger_cron',
@@ -162,6 +124,10 @@ export function TaskWorkflowDrawer({
   const [tasksError, setTasksError] = useState<string | null>(null);
 
   const [workflowStates, setWorkflowStates] = useState<Record<string, ExecutionState>>({});
+  const [workflows, setWorkflows] = useState<WorkflowInfo[]>([]);
+  const [workflowsLoading, setWorkflowsLoading] = useState<boolean>(false);
+  const [workflowsError, setWorkflowsError] = useState<string | null>(null);
+  const workflowAborts = useRef<Map<string, AbortController>>(new Map());
   const [approvalsResolving, setApprovalsResolving] = useState<Record<string, boolean>>({});
 
   // Visual DAG State
@@ -282,15 +248,46 @@ export function TaskWorkflowDrawer({
     }
   };
 
-  // 5. Trigger workflow execution
+  // 5. Load the real workflow catalog from the core
+  const fetchWorkflows = useCallback(async () => {
+    setWorkflowsLoading(true);
+    try {
+      const catalog = await client.listWorkflows();
+      setWorkflows(catalog);
+      setWorkflowsError(null);
+    } catch (err) {
+      setWorkflows([]);
+      setWorkflowsError(
+        err instanceof Error ? err.message : 'Failed to load the workflow catalog'
+      );
+    } finally {
+      setWorkflowsLoading(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void fetchWorkflows();
+  }, [isOpen, fetchWorkflows]);
+
+  // 6. Trigger workflow execution with a per-run abort controller
   const executeWorkflow = async (workflowId: string) => {
+    workflowAborts.current.get(workflowId)?.abort();
+    const controller = new AbortController();
+    workflowAborts.current.set(workflowId, controller);
+
     setWorkflowStates((prev) => ({
       ...prev,
       [workflowId]: { status: 'running' },
     }));
 
     try {
-      const res: WorkflowExecutionResponse = await client.executeWorkflow(workflowId);
+      const res: WorkflowExecutionResponse = await client.executeWorkflow(
+        workflowId,
+        {},
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       setWorkflowStates((prev) => ({
         ...prev,
         [workflowId]: {
@@ -303,17 +300,36 @@ export function TaskWorkflowDrawer({
       // Refresh vitals to reflect any state changes
       void fetchStatus();
     } catch (err) {
-      setWorkflowStates((prev) => ({
-        ...prev,
-        [workflowId]: {
-          status: 'failed',
-          error: err instanceof Error ? err.message : 'Workflow execution failed',
-        },
-      }));
+      if (controller.signal.aborted) {
+        setWorkflowStates((prev) => ({
+          ...prev,
+          [workflowId]: { status: 'cancelled', error: 'Cancelled before the core responded.' },
+        }));
+      } else {
+        setWorkflowStates((prev) => ({
+          ...prev,
+          [workflowId]: {
+            status: 'failed',
+            error: err instanceof Error ? err.message : 'Workflow execution failed',
+          },
+        }));
+      }
+    } finally {
+      if (workflowAborts.current.get(workflowId) === controller) {
+        workflowAborts.current.delete(workflowId);
+      }
     }
   };
 
-  // 6. Handle approval resolution inside HUD
+  const cancelWorkflow = (workflowId: string) => {
+    workflowAborts.current.get(workflowId)?.abort();
+    setWorkflowStates((prev) => ({
+      ...prev,
+      [workflowId]: { status: 'cancelled', error: 'Cancelled before the core responded.' },
+    }));
+  };
+
+  // 7. Handle approval resolution inside HUD
   const handleResolveApproval = async (approvalId: string, decision: 'approved' | 'rejected') => {
     setApprovalsResolving((prev) => ({ ...prev, [approvalId]: true }));
     try {
@@ -422,11 +438,12 @@ export function TaskWorkflowDrawer({
 
             {activeTab === 'workflows' && (
               <WorkflowsTab
-                workflows={DEFAULT_WORKFLOWS}
+                workflows={workflows}
                 states={workflowStates}
-                loading={false}
-                error={null}
+                loading={workflowsLoading}
+                error={workflowsError}
                 onExecute={(id) => void executeWorkflow(id)}
+                onCancel={cancelWorkflow}
               />
             )}
 
