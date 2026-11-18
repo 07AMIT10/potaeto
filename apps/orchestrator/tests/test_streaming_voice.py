@@ -309,7 +309,10 @@ def test_http_stream_tts_post(client: TestClient, tmp_path: Path) -> None:
     )
     assert response.status_code == 200
     assert response.headers["content-type"] == "audio/pcm"
-    assert response.headers["x-audio-rate"] == "16000"
+    assert response.headers["x-audio-rate"] == "22050"
+    assert response.headers["x-audio-format"] == "s16le"
+    assert response.headers["x-audio-channels"] == "1"
+    assert "tts_setup;dur=" in response.headers["server-timing"]
     assert len(response.content) > 0
     assert len(response.content) % 2 == 0
 
@@ -366,7 +369,7 @@ def test_stream_tts_routes_piper_to_a_piper_manager(
         )
         assert response.status_code == 200
         assert response.headers["x-tts-engine"] == "piper"
-        assert response.headers["x-audio-rate"] == "16000"
+        assert response.headers["x-audio-rate"] == "22050"
         assert "piper" in requested_engines
         assert len(response.content) > 0
     finally:
@@ -430,3 +433,61 @@ def test_stream_tts_engine_header_reflects_the_real_engine(
     )
     assert response.status_code == 200
     assert response.headers["x-tts-engine"] == "fallback"
+
+
+def test_stream_tts_reports_kokoro_rate(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kokoro streaming advertises 24kHz, matching the PCM it yields."""
+    import app.api.voice as voice_module
+
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    voice_module._kokoro_tts = None
+    voice_module._tts_manager = None
+    voice_module._parallel_managers.clear()
+    try:
+        response = client.post(
+            "/v1/voice/stream/tts",
+            json={"text": "Hello Kokoro stream.", "engine": "kokoro"},
+        )
+        assert response.status_code == 200
+        assert response.headers["x-audio-rate"] == "24000"
+        assert response.headers["x-audio-format"] == "s16le"
+        assert response.headers["x-audio-channels"] == "1"
+        assert len(response.content) > 0
+    finally:
+        voice_module._kokoro_tts = None
+        voice_module._tts_manager = None
+        voice_module._parallel_managers.clear()
+
+
+def test_stream_tts_reports_supertonic_rate(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SuperTonic streaming advertises 24kHz."""
+    import app.api.voice as voice_module
+
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    voice_module._supertonic_tts = None
+    voice_module._parallel_managers.clear()
+    try:
+        response = client.post(
+            "/v1/voice/stream/tts",
+            json={"text": "Hello SuperTonic stream.", "engine": "supertonic"},
+        )
+        assert response.status_code == 200
+        assert response.headers["x-audio-rate"] == "24000"
+        assert len(response.content) > 0
+    finally:
+        voice_module._supertonic_tts = None
+        voice_module._parallel_managers.clear()
+
+
+def test_piper_sample_rate_uses_the_engine_wav_rate(tmp_path: Path) -> None:
+    """Piper's advertised rate comes from its WAV/model, not a 16kHz guess."""
+    tts = PiperTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
+    assert tts.sample_rate == 22050
+
+    wav_path = tts.synthesize("Piper rate probe.")
+    with wave.open(wav_path, "rb") as wf:
+        assert wf.getframerate() == tts.sample_rate

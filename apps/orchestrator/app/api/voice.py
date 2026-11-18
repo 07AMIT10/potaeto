@@ -48,7 +48,12 @@ from app.voice.streaming_stt import StreamingSttManager
 from app.voice.streaming_tts import StreamingTtsManager
 from app.voice.stt import WhisperStt
 from app.voice.supertonic_tts import SuperTonicTts
-from app.voice.tts import PiperTts, sanitize_speech_text
+from app.voice.tts import (
+    PIPER_SAMPLE_RATE,
+    PiperTts,
+    sanitize_speech_text,
+    wav_sample_rate,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -162,7 +167,7 @@ def resolve_engine(request: SynthesizeRequest, fallback_manager: Any = None) -> 
 
     if engine_name == "piper":
         resolved_voice = voice or "en_US-lessac-medium"
-        sample_rate = "16000"
+        sample_rate = str(PIPER_SAMPLE_RATE)
     elif engine_name == "supertonic":
         resolved_voice = voice or "default"
         sample_rate = "24000"
@@ -302,6 +307,8 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
         else:
             pcm = parallel_mgr.synthesize_parallel_pcm(request.text, voice=voice, speed=speed)
         if pcm:
+            # The manager learns the real rate from the engine/WAV header.
+            sample_rate = str(parallel_mgr.sample_rate)
             content = wav_bytes(pcm, sample_rate=int(sample_rate))
         else:
             # The engine produced nothing; degrade to the direct path instead
@@ -316,6 +323,9 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
         cache_hit = _engine_cache_hit(engine_obj, request.text, voice, speed, steps)
         wav_path = engine_obj.synthesize(request.text, voice=voice)
         cache_key = Path(wav_path).stem
+        observed_rate = wav_sample_rate(wav_path)
+        if observed_rate:
+            sample_rate = str(observed_rate)
         content = _wav_bytes_from_path(wav_path)
     elif not use_parallel and engine_name == "supertonic":
         engine_obj = get_supertonic_tts()
@@ -328,6 +338,7 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
         )
         if cache_path is not None and not cache_hit and pcm:
             write_wav_file(cache_path, pcm, sample_rate=engine_obj.sample_rate)
+        sample_rate = str(engine_obj.sample_rate)
         content = wav_bytes(pcm, sample_rate=int(sample_rate))
     elif not use_parallel:
         engine_obj = get_kokoro_tts()
@@ -338,6 +349,7 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
         pcm = engine_obj.synthesize_pcm(request.text, voice=voice, speed=speed, use_cache=True)
         if cache_path is not None and not cache_hit and pcm:
             write_wav_file(cache_path, pcm, sample_rate=engine_obj.sample_rate)
+        sample_rate = str(engine_obj.sample_rate)
         content = wav_bytes(pcm, sample_rate=int(sample_rate))
 
     synth_ms = (time.perf_counter() - started) * 1000.0
@@ -564,6 +576,7 @@ async def websocket_tts_stream(websocket: WebSocket) -> None:
 @router.post("/stream/tts")
 async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> StreamingResponse:
     """Sentence-streaming HTTP endpoint yielding raw PCM audio chunks."""
+    setup_started = time.perf_counter()
     engine_name, voice, sample_rate = resolve_engine(request, fallback_manager=_tts_manager)
     request_id = http_request.headers.get("X-Request-Id")
 
@@ -581,6 +594,12 @@ async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> 
         manager = get_parallel_tts_manager(engine="supertonic")
     else:
         manager = get_streaming_tts_manager()
+
+    # Header time is before synthesis, so take the rate from the engine object
+    # (Piper resolves it from its model config or a previously written WAV).
+    engine_rate = getattr(_manager_engine(manager), "sample_rate", None)
+    if isinstance(engine_rate, int) and engine_rate > 0:
+        sample_rate = str(engine_rate)
 
     speed = request.speed if request.speed is not None else 1.0
 
@@ -601,6 +620,7 @@ async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> 
         "X-Audio-Channels": "1",
         "X-Audio-Format": "s16le",
         "X-TTS-Engine": _engine_label(engine_name, _manager_engine(manager)),
+        "Server-Timing": f"tts_setup;dur={(time.perf_counter() - setup_started) * 1000.0:.1f}",
     }
     if request_id:
         headers["X-Request-Id"] = request_id
