@@ -271,12 +271,23 @@ export function ModelPicker() {
                 Refresh
               </button>
             </div>
-            <p className="px-0.5 text-[10px] text-[var(--muted)]">
-              {loading
-                ? 'Refreshing…'
-                : updated
-                  ? `Updated ${updated}`
-                  : 'Update time unavailable'}
+            <p className="flex items-center gap-1.5 px-0.5 text-[10px] text-[var(--muted)]">
+              <span>
+                {loading
+                  ? 'Refreshing…'
+                  : updated
+                    ? `Updated ${updated}`
+                    : 'Update time unavailable'}
+              </span>
+              {stale && (
+                <span
+                  data-testid="model-cached"
+                  className="shrink-0 rounded-full border border-[var(--card-border)] px-1.5 py-0.5 text-[9px] uppercase tracking-wide"
+                  title="Served from the last known catalog"
+                >
+                  Cached
+                </span>
+              )}
             </p>
           </div>
 
@@ -291,7 +302,11 @@ export function ModelPicker() {
               </p>
             )}
             {refreshError && (
-              <p role="alert" className="px-2 py-2 text-xs text-red-400">
+              <p
+                data-testid="model-refresh-error"
+                role="alert"
+                className="px-2 py-2 text-xs text-red-400"
+              >
                 {refreshError}
               </p>
             )}

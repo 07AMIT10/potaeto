@@ -1,4 +1,4 @@
-import { render, screen, cleanup, waitFor, fireEvent, within } from '@testing-library/react';
+import { render, screen, cleanup, waitFor, fireEvent, within, act } from '@testing-library/react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ModelPicker } from './ModelPicker';
 import { useCore } from '@/components/providers/CoreProvider';
@@ -206,6 +206,87 @@ describe('ModelPicker component', () => {
 
     expect(await screen.findByText(/could not refresh/i)).toBeInTheDocument();
     expect(screen.getAllByText('Model A')[0]).toBeInTheDocument();
+  });
+
+  it('shows a loading state while the first fetch is in flight', async () => {
+    let resolveCatalog: (value: ReturnType<typeof catalog>) => void = () => {};
+    const pending = new Promise<ReturnType<typeof catalog>>((resolve) => {
+      resolveCatalog = resolve;
+    });
+    const client = mockClient(mockCatalog);
+    client.listModels.mockReturnValueOnce(pending);
+
+    renderPicker(client);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+
+    expect(screen.getByTestId('model-picker-loading')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveCatalog(mockCatalog);
+    });
+    await waitFor(() => {
+      expect(screen.queryByTestId('model-picker-loading')).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId('model-section-all')).toBeInTheDocument();
+  });
+
+  it('shows an error state when the initial fetch fails', async () => {
+    const client = mockClient(mockCatalog);
+    client.listModels.mockRejectedValueOnce(new Error('offline'));
+
+    renderPicker(client);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+
+    expect(await screen.findByTestId('model-picker-error')).toBeInTheDocument();
+    expect(screen.queryByTestId('model-picker-empty')).not.toBeInTheDocument();
+    // The control stays available so the user can retry.
+    expect(screen.getByTestId('model-refresh')).toBeInTheDocument();
+  });
+
+  it('tags a refresh failure with its own error state', async () => {
+    const client = mockClient(mockCatalog);
+    client.listModels
+      .mockResolvedValueOnce(mockCatalog)
+      .mockRejectedValueOnce(new Error('offline'));
+
+    renderPicker(client);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+    fireEvent.click(screen.getByTestId('model-refresh'));
+
+    const error = await screen.findByTestId('model-refresh-error');
+    expect(error).toHaveTextContent(/could not refresh/i);
+    expect(screen.getAllByText('Model A')[0]).toBeInTheDocument();
+  });
+
+  it('shows cached state and last-updated time', async () => {
+    const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+    const client = mockClient(
+      catalog({ ...mockCatalog, fetchedAt: twoHoursAgo, stale: true })
+    );
+
+    renderPicker(client);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+
+    expect(await screen.findByText(/cached/i)).toBeInTheDocument();
+    expect(screen.getByText(/updated 2h ago/i)).toBeInTheDocument();
+  });
+
+  it('formats a just-fetched catalog and older catalogs', async () => {
+    const client = mockClient(
+      catalog({ ...mockCatalog, fetchedAt: new Date().toISOString() })
+    );
+    const first = renderPicker(client);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+    expect(await screen.findByText(/updated just now/i)).toBeInTheDocument();
+
+    first.unmount();
+    const threeDaysAgo = new Date(Date.now() - 3 * 24 * 60 * 60 * 1000).toISOString();
+    const olderClient = mockClient(
+      catalog({ ...mockCatalog, fetchedAt: threeDaysAgo, stale: true })
+    );
+    renderPicker(olderClient);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+    expect(await screen.findByText(/updated 3d ago/i)).toBeInTheDocument();
   });
 
   it('closes on Escape and after a backdrop tap', async () => {
