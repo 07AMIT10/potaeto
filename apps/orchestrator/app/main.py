@@ -8,6 +8,7 @@ import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from functools import partial
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -148,6 +149,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.telegram_bot = None
     app.state.scheduler = Scheduler(db)
     app.state.job_runner = None
+    # "Run now" must work even when the background poll is disabled, so the
+    # router can build the same runner on demand.
+    app.state.job_runner_factory = partial(_build_job_runner, app)
     app.state.job_notify_client = None
     app.state.swarm_coordinator = SwarmCoordinator()
     app.state.task_engine = TaskEngine(db, swarm_coordinator=app.state.swarm_coordinator)
@@ -248,9 +252,14 @@ def _start_telegram_bot(app: FastAPI) -> asyncio.Task | None:
     return asyncio.create_task(bot.run_forever(), name="telegram-bot")
 
 
+def _build_job_runner(app: FastAPI) -> JobRunner:
+    """Build the runner shared by the background loop and "run now"."""
+    return JobRunner(app.state.scheduler, _telegram_notify(app))
+
+
 def _start_job_runner(app: FastAPI) -> asyncio.Task:
     """Start the durable job runner as an optional background task."""
-    runner = JobRunner(app.state.scheduler, _telegram_notify(app))
+    runner = app.state.job_runner or _build_job_runner(app)
     app.state.job_runner = runner
     logger.info("scheduler: job runner started")
     return asyncio.create_task(runner.run_forever(), name="job-runner")

@@ -98,6 +98,23 @@ def _encode_output(output: Any) -> str | None:
     return output if isinstance(output, str) else dump_json(output)
 
 
+def preview_next_runs(schedule: str, timezone: str, *, count: int = 3) -> list[str]:
+    """Return the next `count` occurrences as ISO-8601 strings in `timezone`.
+
+    Each value carries the schedule zone's UTC offset, so the client can render
+    it without knowing the zone. An invalid cron expression or timezone raises
+    ``ValueError`` (the API maps that to 422).
+    """
+    schedule = _clean_schedule(schedule)
+    zone = _load_zone(timezone)
+    iterator = croniter(schedule, datetime.now(zone))
+    try:
+        occurrences = [iterator.get_next(datetime) for _ in range(count)]
+    except (KeyError, ValueError) as exc:
+        raise ValueError(f"invalid cron schedule: {schedule!r}") from exc
+    return [occurrence.isoformat() for occurrence in occurrences]
+
+
 class Scheduler:
     """Create due jobs, claim them atomically, and record their completion."""
 
@@ -283,13 +300,25 @@ class Scheduler:
                 return None
             return self.jobs.get(job_id)
 
-    def complete(self, job_id: str, status: str, output: Any) -> Job:
-        """Record a run, release the lease, and move `next_run` into the future."""
+    def complete(
+        self,
+        job_id: str,
+        status: str,
+        output: Any,
+        *,
+        advance_next_run: bool = True,
+    ) -> Job:
+        """Record a run, release the lease, and advance `next_run` into the future.
+
+        A manual run of a job that is not yet due passes
+        ``advance_next_run=False``: the run is recorded, but the pending scheduled
+        occurrence is preserved instead of being consumed by the manual trigger.
+        """
         with self.jobs.write_transaction():
             job = self.jobs.require(self.jobs.get(job_id), "job", job_id)
             finished_at = datetime.now(UTC)
-            next_run: str | None = None
-            if job.schedule and job.timezone:
+            next_run: str | None = job.next_run if not advance_next_run else None
+            if advance_next_run and job.schedule and job.timezone:
                 # Re-run the schedule from the later of "now" and the occurrence
                 # just completed: a missed window fires once, then advances.
                 base = finished_at
@@ -307,8 +336,9 @@ class Scheduler:
                     new_id("jr"),
                     job_id,
                     status,
-                    # `started_at` names the scheduled occurrence this run covers.
-                    job.next_run,
+                    # For a scheduled run this names the occurrence it covers; a
+                    # manual run has no scheduled occurrence, so it starts now.
+                    job.next_run if advance_next_run else _to_db(finished_at),
                     _to_db(finished_at),
                     _encode_output(output),
                 ),
@@ -374,6 +404,44 @@ class JobRunner:
             except Exception:  # a bad job must not stop the loop
                 logger.exception("scheduler: job run failed")
             await asyncio.sleep(interval_sec)
+
+    async def run_job_now(self, job_id: str) -> Job:
+        """Execute `job_id` immediately under the scheduler's lease.
+
+        The lease is the single-flight gate: a job the worker already holds is
+        returned untouched instead of being executed twice. A job that is not yet
+        due is claimed anyway, but its pending scheduled occurrence is preserved.
+        Disabled jobs are rejected so "run now" cannot bypass the enable switch.
+        """
+        job = self.scheduler.jobs.require(
+            self.scheduler.jobs.get(job_id), "job", job_id
+        )
+        if not job.enabled:
+            raise ValueError(f"job {job_id!r} is disabled")
+
+        now_text = _normalize_now(None)
+        was_due = job.next_run is not None and job.next_run <= now_text
+        claimed = (
+            self.scheduler.lease_job(job_id)
+            if was_due
+            else self.scheduler.claim_job(job_id)
+        )
+        if claimed is None:
+            # Another worker holds a live lease; never double-run the job.
+            return self.scheduler.jobs.require(
+                self.scheduler.jobs.get(job_id), "job", job_id
+            )
+        try:
+            status, output = await self._execute(claimed)
+        except Exception as exc:  # noqa: BLE001 - always release the lease
+            status, output = (
+                "error",
+                {"error": f"{type(exc).__name__}: {exc}", "steps": []},
+            )
+        advance = claimed.next_run is not None and claimed.next_run <= now_text
+        return self.scheduler.complete(
+            job_id, status, output, advance_next_run=advance
+        )
 
     async def _execute(self, job: Job) -> tuple[str, dict[str, Any]]:
         workflow = job.workflow_json
