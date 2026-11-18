@@ -6,6 +6,8 @@
  * wire shapes emitted by the FastAPI core (see `apps/orchestrator/app/api/`).
  */
 
+import type { WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
+
 export type AgentEventType = 'token' | 'tool_call' | 'tool_result' | 'done' | 'error' | 'approval_required' | 'tool_approval_required';
 
 export interface AgentEvent {
@@ -279,6 +281,24 @@ export interface TaskSummary {
   started_at?: string | null;
   finished_at?: string | null;
   error?: string | null;
+}
+
+/** A stored visual DAG definition from `GET /v1/workflows/dag`. */
+export interface DagWorkflowDefinition {
+  id: string;
+  name: string;
+  description: string;
+  dag: { nodes: WorkflowNode[]; edges: WorkflowEdge[] };
+  enabled: boolean;
+  created_at?: string;
+}
+
+/** The task instance returned when a DAG definition is executed. */
+export interface TaskRun {
+  id: string;
+  title: string;
+  status: string;
+  progress?: number | null;
 }
 
 export interface WorkflowExecutionResponse {

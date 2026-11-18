@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TaskWorkflowDrawer } from './TaskWorkflowDrawer';
 import type { CoreClient } from '@/lib/core/client';
@@ -342,7 +342,97 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
 
     expect(screen.getByTestId('dag-tab-content')).toBeInTheDocument();
     expect(screen.getByTestId('workflow-canvas')).toBeInTheDocument();
-    expect(screen.getByText(/Kahn Cycle Check: 0 cycles/i)).toBeInTheDocument();
+    // No definitions on the core: an explicit empty state, not demo nodes.
+    expect(await screen.findByTestId('dag-empty')).toHaveTextContent(/no dag workflows/i);
+    expect(screen.queryByText(/Kahn Cycle Check/i)).toBeNull();
+  });
+
+  it('loads a real DAG, validates it, and executes it', async () => {
+    client.listDagWorkflows = vi.fn().mockResolvedValue([
+      {
+        id: 'wf1',
+        name: 'Real DAG',
+        description: '',
+        enabled: true,
+        dag: {
+          nodes: [
+            { id: 'a', type: 'trigger', label: 'Start', position: { x: 20, y: 20 } },
+            { id: 'b', type: 'action', label: 'Finish', position: { x: 240, y: 20 } },
+          ],
+          edges: [{ id: 'e1', source: 'a', target: 'b' }],
+        },
+      },
+    ]);
+    client.executeDagWorkflow = vi
+      .fn()
+      .mockResolvedValue({ id: 'task1', title: 'Execute: Real DAG', status: 'queued' });
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-dag'));
+    expect(await screen.findByText('Real DAG')).toBeInTheDocument();
+    expect(await screen.findByText(/2 nodes/)).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('run-dag-btn'));
+    expect(client.executeDagWorkflow).toHaveBeenCalledWith('wf1');
+  });
+
+  it('updates the DAG status from the live task stream', async () => {
+    let emit: (event: unknown) => void = () => undefined;
+    client.listDagWorkflows = vi.fn().mockResolvedValue([
+      {
+        id: 'wf1',
+        name: 'Real DAG',
+        description: '',
+        enabled: true,
+        dag: {
+          nodes: [{ id: 'a', type: 'trigger', label: 'Start', position: { x: 20, y: 20 } }],
+          edges: [],
+        },
+      },
+    ]);
+    client.executeDagWorkflow = vi
+      .fn()
+      .mockResolvedValue({ id: 'task1', title: 'Execute: Real DAG', status: 'queued' });
+    client.subscribeTask = vi.fn().mockImplementation((_id: string, cb: (event: unknown) => void) => {
+      emit = cb;
+      return () => undefined;
+    });
+
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-dag'));
+    fireEvent.click(await screen.findByTestId('run-dag-btn'));
+
+    await waitFor(() => expect(client.subscribeTask).toHaveBeenCalledWith('task1', expect.any(Function)));
+
+    act(() => emit({ type: 'step_progress', step_key: 'Start', data: {} }));
+    expect(await screen.findByTestId('dag-task-status')).toHaveTextContent('running');
+
+    act(() => emit({ type: 'task_completed', data: {} }));
+    await waitFor(() => {
+      expect(screen.getByTestId('dag-task-status')).toHaveTextContent('completed');
+      expect(screen.getByTestId('run-dag-btn')).toHaveTextContent(/Run DAG Pipeline/i);
+    });
+  });
+
+  it('creates a starter DAG when the core has no definitions', async () => {
+    client.listDagWorkflows = vi.fn().mockResolvedValue([]);
+    client.createDagWorkflow = vi.fn().mockResolvedValue({
+      id: 'wf_starter',
+      name: 'Starter DAG',
+      description: '',
+      enabled: true,
+      dag: {
+        nodes: [
+          { id: 'start', type: 'trigger', label: 'Start', position: { x: 40, y: 80 } },
+          { id: 'finish', type: 'action', label: 'Finish', position: { x: 300, y: 80 } },
+        ],
+        edges: [{ id: 'e1', source: 'start', target: 'finish' }],
+      },
+    });
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-dag'));
+    fireEvent.click(await screen.findByTestId('create-starter-dag-btn'));
+    expect(client.createDagWorkflow).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'Starter DAG' })
+    );
   });
 
   it('renders real tasks and shows a task error', async () => {

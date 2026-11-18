@@ -16,6 +16,7 @@ import type {
   CatalogModel,
   ChatStreamInput,
   ConversationInfo,
+  DagWorkflowDefinition,
   MemoryGraphData,
   MemoryItem,
   MemoryStatus,
@@ -28,11 +29,13 @@ import type {
   PushStatus,
   ScheduledTimerItem,
   SyncResponse,
+  TaskRun,
   TaskSummary,
   TelemetryData,
   WorkflowExecutionResponse,
   WorkflowInfo,
 } from './types';
+import type { WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
 
 export interface CoreClientOptions {
   baseUrl: string;
@@ -387,6 +390,79 @@ export class CoreClient {
     if (limit !== undefined) params.set('limit', String(limit));
     const qs = params.toString();
     return this.requestJson<TaskSummary[]>(`/v1/tasks${qs ? `?${qs}` : ''}`);
+  }
+
+  /** List stored visual DAG workflow definitions. */
+  async listDagWorkflows(): Promise<DagWorkflowDefinition[]> {
+    return this.requestJson<DagWorkflowDefinition[]>('/v1/workflows/dag');
+  }
+
+  /** Create a visual DAG workflow definition (validated server-side). */
+  async createDagWorkflow(input: {
+    name: string;
+    description?: string;
+    nodes: WorkflowNode[];
+    edges: WorkflowEdge[];
+  }): Promise<DagWorkflowDefinition> {
+    return this.requestJson<DagWorkflowDefinition>('/v1/workflows/dag', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  }
+
+  /** Execute a stored DAG definition as a background task. */
+  async executeDagWorkflow(id: string): Promise<TaskRun> {
+    return this.requestJson<TaskRun>(
+      `/v1/workflows/dag/${encodeURIComponent(id)}/execute`,
+      { method: 'POST' }
+    );
+  }
+
+  /**
+   * Subscribe to task progress events (`GET /v1/tasks/{id}/stream`).
+   * Returns an unsubscribe function that aborts the stream.
+   */
+  subscribeTask(taskId: string, onEvent: (event: unknown) => void): () => void {
+    const controller = new AbortController();
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (typeof window !== 'undefined') {
+      const token = localStorage.getItem('potaeto_device_token');
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    void (async () => {
+      try {
+        const response = await fetch(
+          `${this.baseUrl}/v1/tasks/${encodeURIComponent(taskId)}/stream`,
+          { headers, credentials: 'include', signal: controller.signal }
+        );
+        if (!response.ok || !response.body) return;
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            let sep: number;
+            while ((sep = buffer.indexOf('\n\n')) >= 0) {
+              const frame = buffer.slice(0, sep);
+              buffer = buffer.slice(sep + 2);
+              const event = parseSseFrame(frame);
+              if (event) onEvent({ ...event.data, type: event.type });
+            }
+          }
+        } finally {
+          reader.releaseLock();
+        }
+      } catch {
+        // Aborted or network failure: the caller keeps the last known status.
+      }
+    })();
+
+    return () => controller.abort();
   }
 
   /** Trigger an executive workflow pipeline. */

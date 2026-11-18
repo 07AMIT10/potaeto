@@ -4,7 +4,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { CoreClient } from '@/lib/core/client';
 import type {
   ApprovalRequest,
+  DagWorkflowDefinition,
   MonitorStatus,
+  TaskRun,
   TaskSummary,
   TelemetryData,
   WorkflowExecutionResponse,
@@ -32,68 +34,6 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'workflows', label: '🚀 Workflow Launcher' },
   { key: 'dag', label: '📊 Visual DAG Workflows' },
   { key: 'swarms', label: '🐝 Active Swarms & Tasks' },
-];
-
-const DEFAULT_DAG_NODES: WorkflowNode[] = [
-  {
-    id: 'trigger_cron',
-    type: 'trigger',
-    label: '8AM Trigger',
-    status: 'completed',
-    position: { x: 30, y: 140 },
-  },
-  {
-    id: 'sub_research',
-    type: 'subagent',
-    subagentRole: 'sub_research',
-    label: 'arXiv Literature Drill',
-    status: 'completed',
-    position: { x: 250, y: 80 },
-    config: { instruction: 'Fetch preprints for edge neuromorphic fusion' },
-  },
-  {
-    id: 'gate_approval',
-    type: 'approval_gate',
-    label: 'Patch Gate',
-    status: 'waiting_approval',
-    position: { x: 470, y: 80 },
-    config: { tool_name: 'write_workspace_file', path: 'firmware/filter.c' },
-  },
-  {
-    id: 'sub_coder',
-    type: 'subagent',
-    subagentRole: 'sub_coder',
-    label: 'AST Refactor',
-    status: 'idle',
-    position: { x: 690, y: 80 },
-    config: { instruction: 'Apply C code optimizations' },
-  },
-  {
-    id: 'sub_gardener',
-    type: 'subagent',
-    subagentRole: 'sub_gardener',
-    label: 'Memory Consolidate',
-    status: 'completed',
-    position: { x: 250, y: 220 },
-    config: { instruction: 'Prune and cluster duplicate memories' },
-  },
-  {
-    id: 'sub_actuator',
-    type: 'subagent',
-    subagentRole: 'sub_actuator',
-    label: 'RGB Pulse',
-    status: 'running',
-    position: { x: 470, y: 220 },
-    config: { instruction: 'Set Arduino LED pattern' },
-  },
-];
-
-const DEFAULT_DAG_EDGES: WorkflowEdge[] = [
-  { id: 'e1', source: 'trigger_cron', target: 'sub_research', status: 'completed' },
-  { id: 'e2', source: 'sub_research', target: 'gate_approval', status: 'waiting' },
-  { id: 'e3', source: 'gate_approval', target: 'sub_coder', status: 'idle' },
-  { id: 'e4', source: 'trigger_cron', target: 'sub_gardener', status: 'completed' },
-  { id: 'e5', source: 'sub_gardener', target: 'sub_actuator', status: 'running' },
 ];
 
 export function TaskWorkflowDrawer({
@@ -131,31 +71,21 @@ export function TaskWorkflowDrawer({
   const [approvalsResolving, setApprovalsResolving] = useState<Record<string, boolean>>({});
 
   // Visual DAG State
-  const [dagNodes, setDagNodes] = useState<WorkflowNode[]>(DEFAULT_DAG_NODES);
-  const [dagEdges, setDagEdges] = useState<WorkflowEdge[]>(DEFAULT_DAG_EDGES);
+  const [dagDefinitions, setDagDefinitions] = useState<DagWorkflowDefinition[]>([]);
+  const [activeDagId, setActiveDagId] = useState<string | null>(null);
+  const [dagNodes, setDagNodes] = useState<WorkflowNode[]>([]);
+  const [dagEdges, setDagEdges] = useState<WorkflowEdge[]>([]);
   const [selectedNode, setSelectedNode] = useState<WorkflowNode | null>(null);
   const [dagRunning, setDagRunning] = useState<boolean>(false);
+  const [dagLoading, setDagLoading] = useState<boolean>(false);
+  const [dagError, setDagError] = useState<string | null>(null);
+  const [dagTask, setDagTask] = useState<TaskRun | null>(null);
+  const dagUnsubscribeRef = useRef<(() => void) | null>(null);
 
   const handleNodeMove = (nodeId: string, newPos: { x: number; y: number }) => {
     setDagNodes((prev) =>
       prev.map((n) => (n.id === nodeId ? { ...n, position: newPos } : n))
     );
-  };
-
-  const handleSimulateDagRun = () => {
-    setDagRunning(true);
-    setDagNodes((prev) =>
-      prev.map((n) => ({ ...n, status: n.id === 'trigger_cron' ? 'completed' : 'running' }))
-    );
-    setTimeout(() => {
-      setDagNodes((prev) =>
-        prev.map((n) => ({
-          ...n,
-          status: n.id === 'gate_approval' ? 'waiting_approval' : 'completed',
-        }))
-      );
-      setDagRunning(false);
-    }, 1200);
   };
 
   // 1. Fetch monitor status, telemetry, and the real background task list
@@ -270,7 +200,139 @@ export function TaskWorkflowDrawer({
     void fetchWorkflows();
   }, [isOpen, fetchWorkflows]);
 
-  // 6. Trigger workflow execution with a per-run abort controller
+  // 6. Load stored DAG definitions from the core
+  const fetchDags = useCallback(async () => {
+    setDagLoading(true);
+    try {
+      const definitions = await client.listDagWorkflows();
+      setDagDefinitions(definitions);
+      setDagError(null);
+      setActiveDagId((current) => {
+        if (current && definitions.some((definition) => definition.id === current)) {
+          return current;
+        }
+        return definitions[0]?.id ?? null;
+      });
+    } catch (err) {
+      setDagDefinitions([]);
+      setActiveDagId(null);
+      setDagError(
+        err instanceof Error ? err.message : 'Failed to load DAG workflow definitions'
+      );
+    } finally {
+      setDagLoading(false);
+    }
+  }, [client]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    void fetchDags();
+  }, [isOpen, fetchDags]);
+
+  // Keep the editable canvas in sync with the selected stored definition.
+  useEffect(() => {
+    const definition = dagDefinitions.find((item) => item.id === activeDagId) ?? null;
+    setDagNodes(definition?.dag?.nodes ?? []);
+    setDagEdges(definition?.dag?.edges ?? []);
+    setSelectedNode(null);
+    setDagTask(null);
+    setDagRunning(false);
+  }, [activeDagId, dagDefinitions]);
+
+  useEffect(
+    () => () => {
+      dagUnsubscribeRef.current?.();
+      dagUnsubscribeRef.current = null;
+    },
+    []
+  );
+
+  const handleTaskEvent = (event: unknown) => {
+    const payload = event as {
+      type?: string;
+      step_key?: string;
+      data?: Record<string, unknown>;
+    };
+    const stepKey = payload.step_key ?? (payload.data?.step_key as string | undefined);
+
+    if (payload.type === 'step_progress' && stepKey) {
+      setDagNodes((prev) =>
+        prev.map((node) => {
+          if (node.id === stepKey || node.label === stepKey) {
+            return { ...node, status: 'running' };
+          }
+          if (node.status === 'running') {
+            return { ...node, status: 'completed' };
+          }
+          return node;
+        })
+      );
+      setDagTask((prev) => (prev ? { ...prev, status: 'running' } : prev));
+      return;
+    }
+
+    if (payload.type === 'task_completed') {
+      setDagNodes((prev) => prev.map((node) => ({ ...node, status: 'completed' })));
+      setDagTask((prev) => (prev ? { ...prev, status: 'completed', progress: 100 } : prev));
+      setDagRunning(false);
+      return;
+    }
+
+    if (payload.type === 'task_failed') {
+      setDagNodes((prev) =>
+        prev.map((node) => (node.status === 'running' ? { ...node, status: 'failed' } : node))
+      );
+      setDagTask((prev) => (prev ? { ...prev, status: 'failed' } : prev));
+      setDagRunning(false);
+      return;
+    }
+
+    if (payload.type === 'task_cancelled') {
+      setDagTask((prev) => (prev ? { ...prev, status: 'cancelled' } : prev));
+      setDagRunning(false);
+    }
+  };
+
+  const runDag = async () => {
+    if (!activeDagId) return;
+    dagUnsubscribeRef.current?.();
+    dagUnsubscribeRef.current = null;
+    setDagRunning(true);
+    setDagTask(null);
+    setDagError(null);
+    try {
+      const task = await client.executeDagWorkflow(activeDagId);
+      setDagTask(task);
+      dagUnsubscribeRef.current = client.subscribeTask(task.id, handleTaskEvent);
+      void fetchStatus();
+    } catch (err) {
+      setDagRunning(false);
+      setDagError(err instanceof Error ? err.message : 'Failed to execute the DAG workflow');
+    }
+  };
+
+  const createStarterDag = async () => {
+    try {
+      const created = await client.createDagWorkflow({
+        name: 'Starter DAG',
+        description: 'Two-node starter workflow created from the Executive Center.',
+        nodes: [
+          { id: 'start', type: 'trigger', label: 'Start', position: { x: 40, y: 80 } },
+          { id: 'finish', type: 'action', label: 'Finish', position: { x: 300, y: 80 } },
+        ],
+        edges: [{ id: 'e1', source: 'start', target: 'finish' }],
+      });
+      setDagDefinitions((prev) => [created, ...prev]);
+      setActiveDagId(created.id);
+      setDagError(null);
+    } catch (err) {
+      setDagError(
+        err instanceof Error ? err.message : 'Failed to create the starter DAG'
+      );
+    }
+  };
+
+  // 7. Trigger workflow execution with a per-run abort controller
   const executeWorkflow = async (workflowId: string) => {
     workflowAborts.current.get(workflowId)?.abort();
     const controller = new AbortController();
@@ -449,20 +511,21 @@ export function TaskWorkflowDrawer({
 
             {activeTab === 'dag' && (
               <DagTab
-                definitions={[]}
-                activeId={null}
+                definitions={dagDefinitions}
+                activeId={activeDagId}
                 nodes={dagNodes}
                 edges={dagEdges}
                 selectedNode={selectedNode}
-                loading={false}
-                error={null}
+                task={dagTask}
+                loading={dagLoading}
+                error={dagError}
                 running={dagRunning}
-                onSelect={() => undefined}
+                onSelect={setActiveDagId}
                 onNodeClick={setSelectedNode}
                 onNodeMove={handleNodeMove}
-                onExecute={handleSimulateDagRun}
-                onSave={() => undefined}
-                onRefresh={() => undefined}
+                onExecute={() => void runDag()}
+                onSave={() => void createStarterDag()}
+                onRefresh={() => void fetchDags()}
               />
             )}
 

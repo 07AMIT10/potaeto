@@ -1,14 +1,17 @@
 'use client';
 
-import type { WorkflowDefinition, WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
+import type { DagWorkflowDefinition, TaskRun } from '@/lib/core/types';
+import type { WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
+import { validateDAG } from '@/lib/workflow/topological';
 import { WorkflowCanvas } from '../WorkflowCanvas';
 
 export interface DagTabProps {
-  definitions: WorkflowDefinition[];
+  definitions: DagWorkflowDefinition[];
   activeId: string | null;
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
   selectedNode: WorkflowNode | null;
+  task?: TaskRun | null;
   loading: boolean;
   error: string | null;
   running: boolean;
@@ -21,16 +24,25 @@ export interface DagTabProps {
 }
 
 export function DagTab({
+  definitions,
+  activeId,
   nodes,
   edges,
   selectedNode,
+  task,
   loading,
   error,
   running,
+  onSelect,
   onNodeClick,
   onNodeMove,
   onExecute,
+  onSave,
+  onRefresh,
 }: DagTabProps) {
+  const validation = validateDAG(nodes, edges);
+  const activeDefinition = definitions.find((definition) => definition.id === activeId) ?? null;
+
   return (
     <div className="space-y-4 animate-fade-in" data-testid="dag-tab-content">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
@@ -43,13 +55,19 @@ export function DagTab({
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <span className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
-            ✓ Kahn Cycle Check: 0 cycles ({nodes.length} nodes)
-          </span>
+          <button
+            type="button"
+            data-testid="dag-refresh-btn"
+            onClick={onRefresh}
+            disabled={loading}
+            className="text-xs text-potato-600 dark:text-potato-400 hover:underline"
+          >
+            Refresh
+          </button>
           <button
             type="button"
             data-testid="run-dag-btn"
-            disabled={running}
+            disabled={running || !activeDefinition}
             onClick={onExecute}
             className="btn-primary text-xs px-3 py-1.5 shrink-0 flex items-center gap-1.5"
           >
@@ -71,6 +89,72 @@ export function DagTab({
       {loading && (
         <div className="card p-4 text-center text-xs text-[var(--muted)]">
           Loading DAG definitions…
+        </div>
+      )}
+
+      {!loading && definitions.length > 0 && (
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+          <label className="text-[11px] font-semibold uppercase tracking-wider text-[var(--muted)]" htmlFor="dag-definition">
+            Definition
+          </label>
+          <select
+            id="dag-definition"
+            data-testid="dag-definition-select"
+            value={activeId ?? ''}
+            onChange={(event) => onSelect(event.target.value)}
+            className="flex-1 text-xs rounded-lg border border-[var(--card-border)] bg-[var(--card)] px-2 py-1.5 text-[var(--foreground)]"
+          >
+            {definitions.map((definition) => (
+              <option key={definition.id} value={definition.id}>
+                {definition.name}
+              </option>
+            ))}
+          </select>
+          <span
+            data-testid="dag-validation"
+            className={`text-[11px] font-mono px-2 py-0.5 rounded-full border ${
+              validation.valid
+                ? 'bg-emerald-500/10 text-emerald-500 border-emerald-500/20'
+                : 'bg-rose-500/10 text-rose-500 border-rose-500/20'
+            }`}
+          >
+            {validation.valid
+              ? `✓ No cycles · ${nodes.length} nodes / ${edges.length} edges`
+              : `✕ ${validation.error ?? 'Invalid DAG'}`}
+          </span>
+        </div>
+      )}
+
+      {!loading && definitions.length === 0 && (
+        <div
+          className="card p-4 space-y-3 text-center text-xs text-[var(--muted)]"
+          data-testid="dag-empty"
+        >
+          <p>No DAG workflows are defined on the core.</p>
+          <button
+            type="button"
+            data-testid="create-starter-dag-btn"
+            onClick={onSave}
+            className="btn-primary text-xs px-3 py-1.5"
+          >
+            Create starter DAG
+          </button>
+        </div>
+      )}
+
+      {activeDefinition?.description && (
+        <div className="text-[11px] text-[var(--muted)]" data-testid="dag-active-description">
+          {activeDefinition.description}
+        </div>
+      )}
+
+      {task && (
+        <div
+          className="card p-3 flex items-center justify-between text-xs"
+          data-testid="dag-task-status"
+        >
+          <span className="font-mono text-[var(--foreground)]">{task.id}</span>
+          <span className="font-semibold capitalize text-[var(--muted)]">{task.status}</span>
         </div>
       )}
 
