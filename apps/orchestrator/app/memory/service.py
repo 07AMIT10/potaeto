@@ -226,14 +226,15 @@ class MemoryService:
             # Retracting twice is a no-op, so the recorded prior state and the
             # original retraction timestamp survive a repeated tap.
             return
+        now = utc_now()
         with self.repo.write_transaction():
             self.repo.update(
                 target_id,
                 status=RETRACTED,
-                valid_to=utc_now(),
+                valid_to=now,
                 status_before_retract=memory.status,
                 valid_to_before_retract=memory.valid_to,
-                retracted_at=utc_now(),
+                retracted_at=now,
             )
             self._audit(
                 memory.user_id,

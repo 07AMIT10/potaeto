@@ -577,7 +577,7 @@ def test_eval_7_project_scope_isolation(db):
 
 
 def test_search_fallback_excludes_retracted(db, monkeypatch):
-    import app.memory.embeddings as embeddings
+    from app.memory import embeddings
 
     def _vector_path_unavailable(_text):
         raise RuntimeError("vector path unavailable")
