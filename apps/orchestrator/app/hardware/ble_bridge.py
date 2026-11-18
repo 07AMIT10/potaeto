@@ -63,6 +63,13 @@ class BleBridge:
         self._keepalive_task: asyncio.Task[None] | None = None
         self._last_prune_time: float = 0.0
 
+        # Observability: mirror ArduinoBridge so /v1/hardware/status can describe
+        # a BLE link as truthfully as a serial one.
+        self.last_telemetry_at: float | None = None
+        self.last_command_at: float | None = None
+        self.last_error: str | None = None
+        self.protocol_version: int | None = None
+
         # Debug & inspection hooks
         self.last_sent_payload: dict[str, Any] | None = None
         self.last_wire_message: str | None = None
@@ -132,6 +139,7 @@ class BleBridge:
 
         if not address:
             self._connected = False
+            self.last_error = "BLE device not found"
             return False
 
         try:
@@ -141,10 +149,12 @@ class BleBridge:
             await client.connect()
             if not client.is_connected:
                 self._connected = False
+                self.last_error = "BLE client did not connect"
                 return False
 
             self._client = client
             self._connected = True
+            self.last_error = None
 
             # Subscribe to NUS TX notifications
             await client.start_notify(NUS_TX_CHAR_UUID, self._on_nus_notification)
@@ -165,6 +175,7 @@ class BleBridge:
             )
             self._connected = False
             self._client = None
+            self.last_error = f"BLE connect failed: {exc}"
             return False
 
     async def disconnect(self) -> None:
@@ -259,6 +270,13 @@ class BleBridge:
             fut = self._pending_commands[cid]
             if not fut.done():
                 fut.set_result(msg)
+        if cid:
+            # Any well-formed ACK means the firmware is answering.
+            self.last_command_at = time.time()
+            self.last_error = None
+            version = msg.get("v")
+            if isinstance(version, int):
+                self.protocol_version = version
 
         # 2. Telemetry ingestion
         is_telemetry = (
@@ -282,6 +300,12 @@ class BleBridge:
 
             self._latest_telemetry = msg
             evt_type = msg.get("evt", "telemetry")
+            self.last_telemetry_at = time.time()
+            # Telemetry proves the sensor stream works, not that commands are
+            # understood: keep any handshake/command error until an ACK clears it.
+            version = msg.get("v")
+            if isinstance(version, int):
+                self.protocol_version = version
             self.record_event(evt_type, msg)
             self.prune_events_if_needed()
 
@@ -318,7 +342,9 @@ class BleBridge:
 
         # If a mock response is pre-configured
         if cid in self._mock_responses:
-            return self._mock_responses[cid]
+            res = self._mock_responses[cid]
+            self._note_command_result(res)
+            return res
 
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
@@ -336,16 +362,33 @@ class BleBridge:
             except Exception as exc:  # noqa: BLE001
                 self._pending_commands.pop(cid, None)
                 self._connected = False
+                self.last_error = f"BLE write failed: {exc}"
                 logger.warning("Failed to write to BLE NUS: %s", exc)
                 return {"ok": False, "error": f"Failed to write to BLE NUS: {exc}"}
 
         eff_timeout = timeout if timeout is not None else self.timeout
         try:
-            return await asyncio.wait_for(fut, timeout=eff_timeout)
+            res = await asyncio.wait_for(fut, timeout=eff_timeout)
+            self._note_command_result(res)
+            return res
         except TimeoutError:
-            return {"ok": False, "error": f"BLE Command {cid} timed out after {eff_timeout}s"}
+            error = f"BLE Command {cid} timed out after {eff_timeout}s"
+            self.last_error = error
+            logger.warning("BLE command timeout: %s", error)
+            return {"ok": False, "error": error}
         finally:
             self._pending_commands.pop(cid, None)
+
+    def _note_command_result(self, res: dict[str, Any]) -> None:
+        """Record command responsiveness for status/telemetry consumers."""
+        if not isinstance(res, dict):
+            return
+        self.last_command_at = time.time()
+        version = res.get("v")
+        if isinstance(version, int):
+            self.protocol_version = version
+        if res.get("ok"):
+            self.last_error = None
 
     async def set_led(
         self,

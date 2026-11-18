@@ -35,12 +35,14 @@ UMask=0077
 
 # Serial bridge: scope access to the actual Arduino device path.
 # `DeviceAllow` matches device nodes, not globs, and does not reliably follow
-# symlinks: allow the real /dev/ttyACM* node the board enumerates as. If
-# POTAETO_ARDUINO_PORT points at a different node (for example /dev/ttyACM1),
-# add a second DeviceAllow line for that exact path.
+# symlinks: allow the real /dev/ttyACM* node the board enumerates as. Both
+# common CDC-ACM nodes are listed because the board's number depends on how
+# many other USB serial devices were present at boot. For a custom node
+# (POTAETO_ARDUINO_PORT=/dev/ttyXYZ), add one exact `DeviceAllow=/dev/ttyXYZ rw`
+# line; a wildcard or symlink will not work.
 SupplementaryGroups=dialout
 DeviceAllow=/dev/ttyACM0 rw
-# DeviceAllow=/dev/ttyACM1 rw
+DeviceAllow=/dev/ttyACM1 rw
 
 
 [Install]

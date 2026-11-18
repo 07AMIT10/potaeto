@@ -57,6 +57,19 @@ const mockStatusFirmwareError: HardwareStatus = {
   last_error: 'Handshake failed: command timed out after 1.0s',
 };
 
+const mockStatusBle: HardwareStatus = {
+  connected: true,
+  transport: 'ble',
+  usb_connected: false,
+  ble_connected: true,
+  port: null,
+  last_telemetry_at: 1760000000,
+  last_command_at: null,
+  last_error: null,
+  protocol_version: null,
+  ok: true,
+};
+
 const mocks = vi.hoisted(() => ({
   getTelemetry: vi.fn(),
   getHardwareStatus: vi.fn(),
@@ -159,6 +172,33 @@ describe('ArduinoPanel', () => {
       );
     });
     expect(screen.getByTestId('hardware-last-error')).toHaveTextContent(/handshake failed/i);
+  });
+
+  it('renders BLE as the link, not the inactive USB serial path', async () => {
+    mocks.getHardwareStatus.mockResolvedValue(mockStatusBle);
+    render(<ArduinoPanel pollIntervalMs={60000} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('connection-status-badge')).toHaveTextContent('Connected');
+    });
+
+    expect(screen.getByTestId('hardware-transport')).toHaveTextContent(/ble/i);
+    expect(screen.getByTestId('hardware-port')).toHaveTextContent('— / BLE');
+    expect(screen.getByTestId('hardware-port')).not.toHaveTextContent('/dev/');
+  });
+
+  it('treats recent telemetry as a responding firmware before the first ACK', async () => {
+    mocks.getHardwareStatus.mockResolvedValue(mockStatusBle);
+    render(<ArduinoPanel pollIntervalMs={60000} />);
+
+    // last_command_at/protocol_version are null, but telemetry proves the link
+    // works; BLE must not sit on "Handshaking" forever.
+    await waitFor(() => {
+      expect(screen.getByTestId('connection-status-badge')).toHaveTextContent('Connected');
+    });
+    expect(screen.getByTestId('connection-status-badge')).not.toHaveTextContent(
+      /handshaking/i,
+    );
   });
 
   it('renders telemetry history from the core', async () => {

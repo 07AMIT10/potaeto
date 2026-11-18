@@ -54,7 +54,15 @@ function connectionPhase(
   if (!connected) return 'disconnected';
   // A port that opened but never ACKed a command is not a working link.
   if (status?.last_error) return 'error';
-  if (status && status.last_command_at == null && status.protocol_version == null) {
+  const lastTelemetryAt = status?.last_telemetry_at ?? telemetry?.last_telemetry_at ?? null;
+  // Recent telemetry is proof of a live firmware even before the first ACK
+  // (BLE starts with keepalive pings and may only stream sensor frames).
+  if (
+    status &&
+    status.last_command_at == null &&
+    status.protocol_version == null &&
+    lastTelemetryAt == null
+  ) {
     return 'handshaking';
   }
   return 'connected';
@@ -190,7 +198,10 @@ export function ArduinoPanel({
   const isConnected = status?.connected ?? telemetry?.connected ?? false;
   const phase = connectionPhase(status, telemetry);
   const transport = status?.transport ?? telemetry?.transport ?? 'none';
-  const port = status?.port ?? '/dev/potaeto-arduino';
+  // BLE has no serial device node; never show the inactive USB path as if it
+  // were the live link.
+  const isBle = transport === 'ble';
+  const port = isBle ? '— / BLE' : (status?.port ?? '/dev/potaeto-arduino');
   const lastTelemetryAt = status?.last_telemetry_at ?? telemetry?.last_telemetry_at ?? null;
   const lastError = status?.last_error ?? telemetry?.last_error ?? null;
   const protocolVersion = status?.protocol_version ?? telemetry?.protocol_version ?? null;
@@ -214,7 +225,7 @@ export function ArduinoPanel({
             </span>
           </div>
           <p className="text-xs text-[var(--muted)]">
-            Serial port: <code data-testid="hardware-port" className="font-mono text-potato-600 dark:text-potato-400">{port}</code>
+            {isBle ? 'Link' : 'Serial port'}: <code data-testid="hardware-port" className="font-mono text-potato-600 dark:text-potato-400">{port}</code>
             <span className="ml-2" data-testid="hardware-transport">
               • Transport: <strong className="uppercase">{transport}</strong>
             </span>

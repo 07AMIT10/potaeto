@@ -78,6 +78,11 @@ async def test_ble_command_formatting_and_ack_resolution():
     assert res["ok"] is True
     assert res["id"] == "ble_cmd_99"
     assert res["action"] == "nod"
+    # ACKs make the link observable: last command time, protocol version, and
+    # a cleared error, mirroring the USB ArduinoBridge.
+    assert bridge.last_command_at is not None
+    assert bridge.protocol_version == 1
+    assert bridge.last_error is None
     assert bridge.last_sent_payload == {
         "id": "ble_cmd_99",
         "v": 1,
@@ -129,6 +134,7 @@ async def test_ble_telemetry_ingestion_and_sqlite_persistence():
 
     telemetry_line = json.dumps({
         "evt": "telemetry",
+        "v": 1,
         "s_pan": 110,
         "s_tilt": 75,
         "s_wave": 40,
@@ -147,6 +153,11 @@ async def test_ble_telemetry_ingestion_and_sqlite_persistence():
     assert latest["robot_state"] == "listening"
     assert latest["temp"] == 23.4
     assert latest["press"] == 1012.8
+
+    # Telemetry health fields mirror ArduinoBridge, so status can report a
+    # live BLE link instead of "Handshaking" forever.
+    assert bridge.last_telemetry_at is not None
+    assert bridge.protocol_version == 1
 
     # Verify database insertion
     cur = db.execute("SELECT event_type, payload_json FROM serial_events")
@@ -168,6 +179,8 @@ async def test_ble_timeout_handling():
     assert res["ok"] is False
     assert "timed out" in res["error"].lower()
     assert len(bridge._pending_commands) == 0
+    assert bridge.last_error is not None
+    assert "timed out" in bridge.last_error.lower()
 
 
 @pytest.mark.asyncio
@@ -194,3 +207,40 @@ async def test_ble_disconnect_cleanup():
     assert bridge.is_connected is False
     assert fut.cancelled()
     assert len(bridge._pending_commands) == 0
+
+
+@pytest.mark.asyncio
+async def test_ble_write_failure_records_last_error():
+    """A failed BLE write is surfaced through last_error, not only the log."""
+
+    class FailingClient:
+        async def write_gatt_char(self, *_args, **_kwargs):
+            raise RuntimeError("GATT write rejected")
+
+    bridge = BleBridge(timeout=0.05)
+    bridge.connected = True
+    bridge._client = FailingClient()
+
+    res = await bridge.send_command("ping", timeout=0.05)
+
+    assert res["ok"] is False
+    assert "write" in res["error"].lower()
+    assert bridge.last_error is not None
+    assert "GATT write rejected" in bridge.last_error
+    assert bridge.is_connected is False
+
+
+def test_ble_mock_ack_records_last_command_at():
+    """A pre-seeded mock ACK still updates command health fields."""
+    bridge = BleBridge()
+    bridge.connected = True
+    bridge._mock_responses["ble_cmd_mock"] = {"id": "ble_cmd_mock", "ok": True, "v": 1}
+
+    res = asyncio.run(
+        bridge.send_command("ping", cmd_id="ble_cmd_mock", timeout=0.05)
+    )
+
+    assert res["ok"] is True
+    assert bridge.last_command_at is not None
+    assert bridge.protocol_version == 1
+    assert bridge.last_error is None

@@ -14,7 +14,10 @@ import sqlite3
 import pytest
 
 HISTORY_URL = "/v1/hardware/telemetry/history"
+ALERTS_HISTORY_URL = "/v1/hardware/sensors/alerts/history"
 DEFAULT_FIELDS = ["temp", "hum", "press", "light", "sound", "prox"]
+MAX_WINDOW_SECONDS = 7 * 24 * 60 * 60
+MIN_BUCKET_SECONDS = 5
 
 
 def _insert(
@@ -29,15 +32,31 @@ def _insert(
     )
 
 
-def _history(client, **params):
-    res = client.get(HISTORY_URL, params=params)
+def _history(client, headers, **params):
+    res = client.get(HISTORY_URL, params=params, headers=headers)
     assert res.status_code == 200, res.text
     return res.json()
 
 
-def test_history_response_shape_and_empty_window(client):
+def test_history_requires_device_auth(client):
+    """Telemetry history is device data; anonymous reads are rejected."""
+    assert client.get(HISTORY_URL).status_code == 401
+
+
+def test_alert_history_requires_device_auth(client):
+    """Alert history is device data; anonymous reads are rejected."""
+    assert client.get(ALERTS_HISTORY_URL).status_code == 401
+
+
+@pytest.mark.parametrize("url", [HISTORY_URL, ALERTS_HISTORY_URL])
+def test_history_accepts_device_token(client, auth_headers, url):
+    """A paired device may read both history feeds."""
+    assert client.get(url, headers=auth_headers).status_code == 200
+
+
+def test_history_response_shape_and_empty_window(client, auth_headers):
     """The response keeps the documented keys and returns no points when empty."""
-    body = _history(client, since=1_700_000_000, until=1_700_000_600)
+    body = _history(client, auth_headers, since=1_700_000_000, until=1_700_000_600)
 
     assert set(body) == {"points", "fields", "bucket", "since", "until", "ok"}
     assert body["points"] == []
@@ -61,7 +80,13 @@ def test_history_response_shape_and_empty_window(client):
     ],
 )
 def test_history_buckets_windows(
-    client, api_db: sqlite3.Connection, window: int, bucket: int, step: int, expected_points: int
+    client,
+    auth_headers,
+    api_db: sqlite3.Connection,
+    window: int,
+    bucket: int,
+    step: int,
+    expected_points: int,
 ):
     """1 h / 24 h / 7 d windows aggregate into aligned, ordered buckets."""
     start = 1_700_000_000
@@ -75,6 +100,7 @@ def test_history_buckets_windows(
 
     body = _history(
         client,
+        auth_headers,
         since=start,
         until=start + window,
         fields="temp",
@@ -101,7 +127,7 @@ def test_history_buckets_windows(
     assert points[-1]["t"] == start + window - bucket
 
 
-def test_history_aliases_and_ble_rows(client, api_db: sqlite3.Connection):
+def test_history_aliases_and_ble_rows(client, auth_headers, api_db: sqlite3.Connection):
     """Firmware aliases normalize and BLE telemetry rows are included."""
     start = 1_700_000_000
     for i in range(300):
@@ -123,6 +149,7 @@ def test_history_aliases_and_ble_rows(client, api_db: sqlite3.Connection):
 
     body = _history(
         client,
+        auth_headers,
         since=start,
         until=start + 300,
         fields="tempC,humidity,pressHpa,a,snd,proximity",
@@ -140,7 +167,7 @@ def test_history_aliases_and_ble_rows(client, api_db: sqlite3.Connection):
         assert point["values"]["prox"] == pytest.approx(12.0)
 
 
-def test_history_skips_malformed_json(client, api_db: sqlite3.Connection):
+def test_history_skips_malformed_json(client, auth_headers, api_db: sqlite3.Connection):
     """Malformed payloads are filtered in SQL and never break the read."""
     start = 1_700_000_000
     for i in range(100):
@@ -150,26 +177,28 @@ def test_history_skips_malformed_json(client, api_db: sqlite3.Connection):
     _insert(api_db, "[1, 2, 3]", start)
     api_db.commit()
 
-    body = _history(client, since=start, until=start + 100, fields="temp", bucket=10)
+    body = _history(
+        client, auth_headers, since=start, until=start + 100, fields="temp", bucket=10
+    )
 
     assert body["points"]
     assert all(point["values"]["temp"] == pytest.approx(25.0) for point in body["points"])
 
 
-def test_history_malformed_only_window_is_empty(client, api_db: sqlite3.Connection):
+def test_history_malformed_only_window_is_empty(client, auth_headers, api_db: sqlite3.Connection):
     """A window with only unparseable rows returns no points, not an error."""
     start = 1_700_000_000
     for i in range(10):
         _insert(api_db, '{"temp": ', start + i)
     api_db.commit()
 
-    body = _history(client, since=start, until=start + 100)
+    body = _history(client, auth_headers, since=start, until=start + 100)
 
     assert body["points"] == []
     assert body["ok"] is True
 
 
-def test_history_non_object_payloads_are_ignored(client, api_db: sqlite3.Connection):
+def test_history_non_object_payloads_are_ignored(client, auth_headers, api_db: sqlite3.Connection):
     """Valid JSON that is not an object cannot carry telemetry fields."""
     start = 1_700_000_000
     _insert(api_db, "[1, 2, 3]", start)
@@ -177,12 +206,12 @@ def test_history_non_object_payloads_are_ignored(client, api_db: sqlite3.Connect
     _insert(api_db, "17", start + 2)
     api_db.commit()
 
-    body = _history(client, since=start, until=start + 100, fields="temp")
+    body = _history(client, auth_headers, since=start, until=start + 100, fields="temp")
 
     assert body["points"] == []
 
 
-def test_history_filters_event_types(client, api_db: sqlite3.Connection):
+def test_history_filters_event_types(client, auth_headers, api_db: sqlite3.Connection):
     """Only telemetry event types feed the chart."""
     start = 1_700_000_000
     _insert(api_db, {"temp": 30.0}, start, event_type="led")
@@ -190,12 +219,12 @@ def test_history_filters_event_types(client, api_db: sqlite3.Connection):
     _insert(api_db, {"temp": 22.0}, start, event_type="telemetry")
     api_db.commit()
 
-    body = _history(client, since=start, until=start + 10, fields="temp", bucket=10)
+    body = _history(client, auth_headers, since=start, until=start + 10, fields="temp", bucket=10)
 
     assert [point["values"]["temp"] for point in body["points"]] == [22.0]
 
 
-def test_history_never_interpolates_requested_fields(client, api_db: sqlite3.Connection):
+def test_history_never_interpolates_requested_fields(client, auth_headers, api_db: sqlite3.Connection):
     """Unknown/unsafe field names are echoed but never reach the SQL text."""
     start = 1_700_000_000
     _insert(api_db, {"temp": 23.0, "ax": 9.5}, start)
@@ -204,6 +233,7 @@ def test_history_never_interpolates_requested_fields(client, api_db: sqlite3.Con
     injection = "temp,ax,payload_json);DROP TABLE serial_events;--"
     body = _history(
         client,
+        auth_headers,
         since=start,
         until=start + 10,
         fields=injection,
@@ -224,19 +254,21 @@ def test_history_never_interpolates_requested_fields(client, api_db: sqlite3.Con
 
     # The table is still there and readable.
     still_readable = client.get(
-        HISTORY_URL, params={"since": start, "until": start + 10}
+        HISTORY_URL,
+        params={"since": start, "until": start + 10},
+        headers=auth_headers,
     )
     assert still_readable.status_code == 200
 
 
-def test_history_skips_non_numeric_values(client, api_db: sqlite3.Connection):
+def test_history_skips_non_numeric_values(client, auth_headers, api_db: sqlite3.Connection):
     """Strings/booleans are not averaged as zero, matching the old normalization."""
     start = 1_700_000_000
     _insert(api_db, {"temp": "hot", "hum": True}, start)
     _insert(api_db, {"temp": 24.0, "hum": 50.0}, start + 1)
     api_db.commit()
 
-    body = _history(client, since=start, until=start + 10, fields="temp,hum", bucket=10)
+    body = _history(client, auth_headers, since=start, until=start + 10, fields="temp,hum", bucket=10)
 
     assert len(body["points"]) == 1
     assert body["points"][0]["values"] == {
@@ -245,14 +277,82 @@ def test_history_skips_non_numeric_values(client, api_db: sqlite3.Connection):
     }
 
 
-def test_history_swaps_inverted_window(client, api_db: sqlite3.Connection):
+def test_history_swaps_inverted_window(client, auth_headers, api_db: sqlite3.Connection):
     """A backwards window is normalized instead of returning nothing."""
     start = 1_700_000_000
     _insert(api_db, {"temp": 26.0}, start + 5)
     api_db.commit()
 
-    body = _history(client, since=start + 100, until=start, fields="temp", bucket=10)
+    body = _history(client, auth_headers, since=start + 100, until=start, fields="temp", bucket=10)
 
     assert body["since"] == start
     assert body["until"] == start + 100
     assert body["points"][0]["values"]["temp"] == pytest.approx(26.0)
+
+
+def test_history_clamps_unbounded_window_and_tiny_bucket(client, auth_headers):
+    """``since=0&bucket=1`` cannot create an unbounded number of buckets."""
+    until = 1_700_000_000
+    body = _history(client, auth_headers, since=0, until=until, bucket=1)
+
+    assert body["bucket"] == MIN_BUCKET_SECONDS
+    assert body["since"] == until - MAX_WINDOW_SECONDS
+    assert body["until"] == until
+
+
+@pytest.mark.parametrize(
+    ("bucket", "expected"),
+    [(0, 10), (-10, 10), (1, MIN_BUCKET_SECONDS), (4, MIN_BUCKET_SECONDS)],
+)
+def test_history_clamps_bucket_below_minimum(client, auth_headers, bucket: int, expected: int):
+    """Non-positive buckets use the default; sub-minimum buckets are raised."""
+    body = _history(
+        client,
+        auth_headers,
+        since=1_700_000_000,
+        until=1_700_000_100,
+        bucket=bucket,
+    )
+    assert body["bucket"] == expected
+
+
+def test_history_keeps_long_windows_within_the_maximum(
+    client, auth_headers, api_db: sqlite3.Connection
+):
+    """Rows older than the maximum window are excluded and reported honestly."""
+    until = 1_700_000_000
+    start = until - MAX_WINDOW_SECONDS
+    _insert(api_db, {"temp": 10.0}, start - 3600)
+    _insert(api_db, {"temp": 20.0}, start + 60)
+    api_db.commit()
+
+    body = _history(client, auth_headers, since=0, until=until, fields="temp", bucket=600)
+
+    assert body["since"] == start
+    assert [point["values"]["temp"] for point in body["points"]] == [20.0]
+
+
+def test_history_reads_through_locked_fetch_all(
+    client, auth_headers, api_db: sqlite3.Connection, monkeypatch
+):
+    """History uses the shared fetch_all helper, not a cursor outside WRITE_LOCK."""
+    from app.api import hardware as hardware_api
+
+    calls: list[str] = []
+    real_fetch_all = hardware_api.fetch_all
+
+    def spy(conn, sql, params=()):
+        calls.append(sql)
+        return real_fetch_all(conn, sql, params)
+
+    monkeypatch.setattr(hardware_api, "fetch_all", spy)
+    start = 1_700_000_000
+    _insert(api_db, {"temp": 21.0}, start)
+    api_db.commit()
+
+    body = _history(client, auth_headers, since=start, until=start + 10, fields="temp")
+
+    assert body["points"][0]["values"]["temp"] == pytest.approx(21.0)
+    assert len(calls) == 1
+    assert "GROUP BY bucket_start" in calls[0]
+
