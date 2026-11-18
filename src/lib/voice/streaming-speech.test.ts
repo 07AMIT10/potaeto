@@ -227,3 +227,104 @@ describe('StreamingSpeechPlayer', () => {
     expect(player.interrupt).toHaveBeenCalled();
   });
 });
+
+describe('StreamingSpeechPlayer lifecycle and fallback', () => {
+  beforeEach(() => {
+    vi.stubGlobal('fetch', vi.fn());
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('reuses one gapless player across turns and closes it only on dispose', () => {
+    const playerUnderTest = new StreamingSpeechPlayer();
+
+    playerUnderTest.startStream();
+    const firstPlayer = playerUnderTest.getPlayer();
+    expect(firstPlayer).not.toBeNull();
+
+    playerUnderTest.stop();
+    playerUnderTest.startStream();
+
+    expect(playerUnderTest.getPlayer()).toBe(firstPlayer);
+
+    const closeSpy = vi.spyOn(firstPlayer!, 'close');
+    playerUnderTest.dispose();
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(playerUnderTest.getPlayer()).toBeNull();
+  });
+
+  it('reports isSpeaking while streamed audio is scheduled and stops after stop()', async () => {
+    const stream = makePcmStream();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'X-TTS-Engine': 'kokoro' }),
+        body: stream.body,
+      })
+    );
+
+    const player = mockPlayer();
+    vi.mocked(player.isPlaying).mockReturnValue(true);
+    const playerUnderTest = new StreamingSpeechPlayer({ player });
+
+    playerUnderTest.startStream();
+    expect(playerUnderTest.isSpeaking()).toBe(false);
+
+    playerUnderTest.push('A sentence to speak. ');
+    await flushTicks();
+    stream.push(pcmBytes([1, 2, 3, 4]));
+    await flushTicks();
+
+    expect(playerUnderTest.isSpeaking()).toBe(true);
+
+    playerUnderTest.stop();
+    expect(playerUnderTest.isSpeaking()).toBe(false);
+    expect(player.interrupt).toHaveBeenCalled();
+  });
+
+  it('interrupts gapless audio and replays the failed sentence as WAV', async () => {
+    let firstStream: PcmStream | null = null;
+    let calls = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(() => {
+        const call = calls++;
+        if (call === 0) {
+          firstStream = makePcmStream();
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'X-TTS-Engine': 'kokoro' }),
+            body: firstStream.body,
+          });
+        }
+        return Promise.resolve({ ok: false, status: 503, headers: new Headers(), body: null });
+      })
+    );
+
+    const player = mockPlayer();
+    vi.mocked(player.isPlaying).mockReturnValue(true);
+    const { player: fallback, stream: fallbackStream } = mockFallback();
+    const playerUnderTest = new StreamingSpeechPlayer({ player, fallback });
+
+    playerUnderTest.startStream();
+    playerUnderTest.push('First sentence works. Second sentence fails. Third sentence follows.');
+    await flushTicks();
+
+    firstStream!.push(pcmBytes([1, 2, 3, 4]));
+    firstStream!.close();
+    await flushTicks();
+
+    expect(player.interrupt).toHaveBeenCalled();
+    expect(fallback.startStream).toHaveBeenCalled();
+    expect(fallbackStream.push).toHaveBeenCalled();
+    const spoken = String(fallbackStream.push.mock.calls[0][0]);
+    expect(spoken).toContain('Second sentence fails.');
+    expect(spoken).not.toContain('First sentence works.');
+  });
+});
