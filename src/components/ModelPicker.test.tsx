@@ -1,4 +1,4 @@
-import { render, screen, cleanup, waitFor } from '@testing-library/react';
+import { render, screen, cleanup, waitFor, fireEvent, within } from '@testing-library/react';
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { ModelPicker } from './ModelPicker';
 import { useCore } from '@/components/providers/CoreProvider';
@@ -12,8 +12,32 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
+function catalog(overrides: Record<string, unknown> = {}) {
+  return {
+    models: [],
+    activeModel: null,
+    activeProvider: null,
+    fetchedAt: '2026-11-18T00:00:00Z',
+    stale: false,
+    ...overrides,
+  };
+}
+
+function mockClient(catalogValue: ReturnType<typeof catalog>) {
+  return {
+    listModels: vi.fn().mockResolvedValue(catalogValue),
+    setActiveModel: vi.fn().mockResolvedValue(undefined),
+    getModelUsage: vi.fn().mockResolvedValue(null),
+  };
+}
+
+function renderPicker(client: ReturnType<typeof mockClient>) {
+  vi.mocked(useCore).mockReturnValue({ online: true, client } as any);
+  return render(<ModelPicker />);
+}
+
 describe('ModelPicker component', () => {
-  const mockCatalog = {
+  const mockCatalog = catalog({
     models: [
       {
         provider: 'provider_1',
@@ -29,41 +53,33 @@ describe('ModelPicker component', () => {
     ],
     activeModel: 'model_a',
     activeProvider: 'provider_1',
-  };
+  });
 
-  it('renders nothing when offline or no models', async () => {
+  it('renders nothing when offline', async () => {
     vi.mocked(useCore).mockReturnValue({
       online: false,
-      client: {
-        listModels: vi.fn().mockResolvedValue({ models: [] }),
-        getModelUsage: vi.fn().mockResolvedValue(null),
-      },
+      client: mockClient(mockCatalog),
     } as any);
 
     const { container } = render(<ModelPicker />);
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('renders model select and compact usage badge when usage data is available', async () => {
-    vi.mocked(useCore).mockReturnValue({
-      online: true,
-      client: {
-        listModels: vi.fn().mockResolvedValue(mockCatalog),
-        getModelUsage: vi.fn().mockResolvedValue({
-          total_tokens_in: 12500,
-          total_tokens_out: 4200,
-          total_cost: 0.05,
-          call_count: 14,
-          by_provider: {},
-          by_model: {},
-        }),
-      },
-    } as any);
+  it('renders the trigger and compact usage badge when usage data is available', async () => {
+    const client = mockClient(mockCatalog);
+    client.getModelUsage.mockResolvedValue({
+      total_tokens_in: 12500,
+      total_tokens_out: 4200,
+      total_cost: 0.05,
+      call_count: 14,
+      by_provider: {},
+      by_model: {},
+    });
 
-    render(<ModelPicker />);
+    renderPicker(client);
 
     await waitFor(() => {
-      expect(screen.getByRole('combobox', { name: /model/i })).toBeInTheDocument();
+      expect(screen.getByTestId('model-picker-trigger')).toBeInTheDocument();
     });
 
     const badge = await screen.findByTestId('model-usage-badge');
@@ -71,5 +87,141 @@ describe('ModelPicker component', () => {
     // 12500 + 4200 = 16700 -> 16.7k tok
     expect(badge).toHaveTextContent('16.7k tok');
     expect(badge).toHaveTextContent('$0.05');
+  });
+
+  it('shows the active provider and model on the trigger', async () => {
+    renderPicker(mockClient(mockCatalog));
+
+    const trigger = await screen.findByTestId('model-picker-trigger');
+    expect(trigger).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(trigger).toHaveTextContent('provider_1 · Model A');
+  });
+
+  it('shows an empty catalog as a panel state instead of hiding the control', async () => {
+    renderPicker(mockClient(catalog()));
+
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+    expect(await screen.findByTestId('model-picker-empty')).toBeInTheDocument();
+  });
+
+  it('searches models and shows latest first', async () => {
+    const client = mockClient(
+      catalog({
+        models: [
+          {
+            provider: 'a',
+            id: 'old',
+            name: 'Old Model',
+            contextLength: null,
+            maxOutputTokens: null,
+            supportsTools: false,
+            protocol: 'openai',
+            pricing: null,
+            retention: null,
+            releasedAt: '2025-01-01',
+          },
+          {
+            provider: 'b',
+            id: 'new',
+            name: 'New Model',
+            contextLength: null,
+            maxOutputTokens: null,
+            supportsTools: true,
+            protocol: 'openai',
+            pricing: null,
+            retention: null,
+            releasedAt: '2026-10-01',
+            featured: true,
+          },
+        ],
+        activeModel: 'new',
+        activeProvider: 'b',
+      })
+    );
+
+    renderPicker(client);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+
+    expect(screen.getByTestId('model-search')).toHaveAttribute(
+      'placeholder',
+      'Search models…'
+    );
+    const latest = screen.getByTestId('model-section-latest');
+    const latestRows = within(latest).getAllByTestId('model-row');
+    expect(latestRows[0]).toHaveTextContent('New Model');
+    expect(screen.getAllByText('New Model')[0]).toBeInTheDocument();
+
+    fireEvent.change(screen.getByTestId('model-search'), { target: { value: 'old' } });
+    expect(screen.queryByText('New Model')).not.toBeInTheDocument();
+    expect(screen.getAllByText('Old Model')[0]).toBeInTheDocument();
+  });
+
+  it('groups all models by provider and marks the active selection', async () => {
+    renderPicker(mockClient(mockCatalog));
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+
+    expect(screen.getByTestId('model-section-all')).toBeInTheDocument();
+    expect(within(screen.getByTestId('model-section-all')).getByText('provider_1')).toBeInTheDocument();
+    const rows = screen.getAllByTestId('model-row');
+    expect(rows.some((row) => row.getAttribute('aria-current') === 'true')).toBe(true);
+  });
+
+  it('persists the choice and closes the panel', async () => {
+    const client = mockClient(mockCatalog);
+    renderPicker(client);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+
+    const row = screen.getAllByTestId('model-row')[0];
+    fireEvent.click(row);
+
+    await waitFor(() => {
+      expect(client.setActiveModel).toHaveBeenCalledWith('model_a', 'provider_1');
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+  });
+
+  it('shows a save error and keeps the previous selection', async () => {
+    const client = mockClient(mockCatalog);
+    client.setActiveModel.mockRejectedValue(new Error('offline'));
+    renderPicker(client);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+
+    fireEvent.click(screen.getAllByTestId('model-row')[0]);
+
+    expect(await screen.findByTestId('model-save-error')).toBeInTheDocument();
+    expect(screen.getByTestId('model-picker-trigger')).toHaveTextContent('provider_1 · Model A');
+  });
+
+  it('shows a refresh error without clearing the list', async () => {
+    const client = mockClient(mockCatalog);
+    client.listModels
+      .mockResolvedValueOnce(mockCatalog)
+      .mockRejectedValueOnce(new Error('offline'));
+
+    renderPicker(client);
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+    fireEvent.click(screen.getByTestId('model-refresh'));
+
+    expect(await screen.findByText(/could not refresh/i)).toBeInTheDocument();
+    expect(screen.getAllByText('Model A')[0]).toBeInTheDocument();
+  });
+
+  it('closes on Escape and after a backdrop tap', async () => {
+    renderPicker(mockClient(mockCatalog));
+    fireEvent.click(await screen.findByTestId('model-picker-trigger'));
+    expect(screen.getByRole('dialog', { name: 'Choose a model' })).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('model-picker-trigger'));
+    fireEvent.click(screen.getByTestId('model-picker-backdrop'));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
   });
 });
