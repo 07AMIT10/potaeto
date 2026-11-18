@@ -315,6 +315,9 @@ def test_legacy_table_robot_telemetry_normalization(db: sqlite3.Connection):
         "ax": 0.05,
         "ay": -0.02,
         "az": 0.98,
+        "gx": 1.5,
+        "gy": -2.5,
+        "gz": 0.25,
         "tempC": 26.4,
         "hum": 48.2,
         "pressHpa": 1012.8,
@@ -329,6 +332,9 @@ def test_legacy_table_robot_telemetry_normalization(db: sqlite3.Connection):
     assert latest["press"] == 1012.8
     assert latest["light"] == 150
     assert latest["accelerometer"] == [0.05, -0.02, 0.98]
+    assert latest["gx"] == 1.5
+    assert latest["gy"] == -2.5
+    assert latest["gz"] == 0.25
     assert latest["s"] == "IDLE"
 
     # Verify tool read mapping
@@ -431,17 +437,18 @@ class _FakeWriter:
         return None
 
 
-def test_telemetry_updates_last_seen_and_clears_error():
-    """Ingested telemetry timestamps the frame and clears stale errors."""
+def test_telemetry_updates_last_seen_without_clearing_command_error():
+    """Telemetry timestamps the frame but does not mask a command/handshake error."""
     bridge = ArduinoBridge(port="/dev/null")
-    bridge.last_error = "stale handshake error"
+    bridge.last_error = "Handshake failed: command timed out after 1.0s"
 
     bridge.handle_line(json.dumps({"evt": "telemetry", "v": 1, "tempC": 21.0, "hum": 40.0}))
 
     assert bridge.last_telemetry_at is not None
     assert bridge.last_telemetry_at <= time.time()
     assert bridge.protocol_version == 1
-    assert bridge.last_error is None
+    # A telemetry-only firmware still streams frames without understanding commands.
+    assert bridge.last_error == "Handshake failed: command timed out after 1.0s"
 
 
 def test_ack_updates_last_command_at():
@@ -578,5 +585,40 @@ def test_alerts_history_endpoint(client):
     assert body["count"] >= 1
     assert {alert["metric"] for alert in body["alerts"]} >= {"temperature"}
     manager.reset()
+
+
+def test_firmware_telemetry_reads_real_sensors():
+    """The sketch must emit sensor reads, not placeholder constants."""
+    from pathlib import Path
+
+    sketch = (
+        Path(__file__).resolve().parents[3]
+        / "firmware"
+        / "table_robot_v3"
+        / "table_robot_v3.ino"
+    ).read_text(encoding="utf-8")
+
+    # Real drivers are wired in.
+    for call in (
+        "HTS.readTemperature",
+        "HTS.readHumidity",
+        "BARO.readPressure",
+        "APDS.readColor",
+        "APDS.readProximity",
+        "IMU.readAcceleration",
+        "IMU.readGyroscope",
+        "PDM.begin",
+    ):
+        assert call in sketch
+
+    # Legacy-compatible field names stay on the wire.
+    for field in ('"tempC"', '"hum"', '"pressHpa"', '"snd"', '"prox"', '"ax"', '"gx"', '"t"'):
+        assert field in sketch
+
+    # The old placeholder constants must be gone.
+    for placeholder in ('t["tempC"] = 24.5', 't["hum"] = 45.0', 't["pressHpa"] = 1013.2'):
+        assert placeholder not in sketch
+    assert 't["sound"] = 42' not in sketch
+
 
 

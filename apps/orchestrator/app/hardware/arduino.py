@@ -366,7 +366,8 @@ class ArduinoBridge:
             self._latest_telemetry = msg
             evt_type = msg.get("evt", "telemetry")
             self.last_telemetry_at = time.time()
-            self.last_error = None
+            # Telemetry proves the sensor stream works, not that commands are
+            # understood: keep any handshake/command error until an ACK clears it.
             version = msg.get("v")
             if isinstance(version, int):
                 self.protocol_version = version

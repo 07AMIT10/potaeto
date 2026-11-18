@@ -17,13 +17,22 @@
  * 5. Active-Low RGB Affective Lighting:
  *    - LEDR, LEDG, LEDB (0 = full bright, 255 = off)
  *    - Cognitive States: listening, thinking, speaking, alert, curious, idle
- * 6. Telemetry Stream:
- *    - Emits JSON telemetry with s_pan, s_tilt, s_wave, robot_state
+ * 6. Telemetry Stream (2 Hz, Legacy-compatible JSON):
+ *    - evt, v, t (millis), state (numeric), s (state name)
+ *    - tempC/hum (HTS221), pressHpa (LPS22HB), light/a/r/g/b/prox/gest (APDS-9960)
+ *    - snd (PDM RMS), ax/ay/az, gx/gy/gz (BMI270)
+ *    - s_pan, s_tilt, s_wave, robot_state
+ *    - A read that fails or is unavailable is omitted, never replaced by a constant.
  */
 
 #include <ArduinoBLE.h>
-#include <Servo.h>
 #include <Arduino_JSON.h>
+#include <Servo.h>
+#include <Arduino_HTS221.h>
+#include <Arduino_LPS22HB.h>
+#include <Arduino_APDS9960.h>
+#include <Arduino_BMI270_BMM150.h>
+#include <PDM.h>
 
 // --- Pin Definitions ---
 #define PIN_SERVO_PITCH 9   // Head Pitch / Tilt (Nod)
@@ -120,6 +129,52 @@ String serialInputBuffer = "";
 String bleInputBuffer = "";
 unsigned long lastTelemetryTime = 0;
 const unsigned long TELEMETRY_INTERVAL_MS = 500;
+
+// --- Onboard Sensors (Arduino Nano 33 BLE Sense Rev2) ---
+bool htsReady = false;
+bool baroReady = false;
+bool apdsReady = false;
+bool imuReady = false;
+bool micReady = false;
+
+// PDM microphone buffer. The callback only copies samples; RMS is computed in
+// the main loop so the interrupt context stays short.
+#define PDM_BUFFER_SAMPLES 256
+short soundBuffer[PDM_BUFFER_SAMPLES];
+volatile int soundSamplesRead = 0;
+
+void onPDMdata() {
+  int bytesAvailable = PDM.available();
+  if (bytesAvailable <= 0) return;
+  int bytesToRead = bytesAvailable;
+  if (bytesToRead > (int)sizeof(soundBuffer)) {
+    bytesToRead = (int)sizeof(soundBuffer);
+  }
+  PDM.read(soundBuffer, bytesToRead);
+  soundSamplesRead = bytesToRead / 2;
+}
+
+// Numeric robot FSM state kept for Legacy-compatible dashboards.
+int robotStateCode() {
+  if (currentRobotState == "listening") return 1;
+  if (currentRobotState == "thinking") return 2;
+  if (currentRobotState == "speaking") return 3;
+  if (currentRobotState == "alert") return 4;
+  if (currentRobotState == "curious") return 5;
+  return 0; // idle
+}
+
+float readSoundRms() {
+  int sampleCount = soundSamplesRead;
+  if (sampleCount <= 0) return -1.0f;
+  double sumSquares = 0.0;
+  for (int i = 0; i < sampleCount; i++) {
+    double sample = (double)soundBuffer[i];
+    sumSquares += sample * sample;
+  }
+  soundSamplesRead = 0;
+  return (float)sqrt(sumSquares / (double)sampleCount);
+}
 
 // --- Cubic Easing-in-out Math ---
 float cubicEaseInOut(float t) {
@@ -423,6 +478,11 @@ void handleCommand(const String &line) {
     if (doc.hasOwnProperty("b")) ledB = (int)doc["b"];
     if (doc.hasOwnProperty("pattern")) ledPattern = (const char*)doc["pattern"];
     res["action"] = "led";
+    // Echo the applied values so the core can log what the board accepted.
+    res["r"] = ledR;
+    res["g"] = ledG;
+    res["b"] = ledB;
+    res["pattern"] = ledPattern;
   } else {
     res["ok"] = false;
     res["error"] = "Unknown command: " + cmd;
@@ -436,19 +496,74 @@ void sendTelemetry() {
   JSONVar t;
   t["evt"] = "telemetry";
   t["v"] = 1;
+  t["t"] = (double)millis();
   t["s_pan"] = yawState.currentAngle;
   t["s_tilt"] = pitchState.currentAngle;
   t["s_wave"] = waveState.currentAngle;
   t["is_waving"] = (activeGesture == GESTURE_WAVE);
   t["robot_state"] = currentRobotState;
+  t["s"] = currentRobotState;
+  t["state"] = robotStateCode();
+  t["imu"] = imuReady ? 1 : 0;
 
-  // Placeholder sensor readings (compatible with HTS221/LPS22HB/APDS-9960)
-  t["tempC"] = 24.5;
-  t["hum"] = 45.0;
-  t["pressHpa"] = 1013.2;
-  t["sound"] = 42;
-  t["prox"] = 0;
-  t["light"] = 120;
+  // HTS221: temperature (°C) and relative humidity (%)
+  if (htsReady) {
+    float temperature = HTS.readTemperature();
+    float humidity = HTS.readHumidity();
+    if (!isnan(temperature)) t["tempC"] = temperature;
+    if (!isnan(humidity)) t["hum"] = humidity;
+  }
+
+  // LPS22HB: pressure in kPa; report hPa to match the telemetry schema.
+  if (baroReady) {
+    float pressureKpa = BARO.readPressure();
+    if (!isnan(pressureKpa) && pressureKpa > 0.0f) {
+      t["pressHpa"] = pressureKpa * 10.0f;
+    }
+  }
+
+  // APDS-9960: ambient light, RGBA color, proximity, and gesture.
+  if (apdsReady) {
+    if (APDS.colorAvailable()) {
+      int red, green, blue, clear;
+      APDS.readColor(red, green, blue, clear);
+      t["r"] = red;
+      t["g"] = green;
+      t["b"] = blue;
+      t["a"] = clear;
+      t["light"] = clear;
+    }
+    if (APDS.proximityAvailable()) {
+      t["prox"] = APDS.readProximity();
+    }
+    if (APDS.gestureAvailable()) {
+      t["gest"] = (int)APDS.readGesture();
+    }
+  }
+
+  // BMI270: acceleration in g and angular rate in deg/s.
+  if (imuReady) {
+    float ax, ay, az;
+    if (IMU.accelerationAvailable()) {
+      IMU.readAcceleration(ax, ay, az);
+      t["ax"] = ax;
+      t["ay"] = ay;
+      t["az"] = az;
+    }
+    float gx, gy, gz;
+    if (IMU.gyroscopeAvailable()) {
+      IMU.readGyroscope(gx, gy, gz);
+      t["gx"] = gx;
+      t["gy"] = gy;
+      t["gz"] = gz;
+    }
+  }
+
+  // MP34DT06J PDM microphone: raw RMS amplitude.
+  if (micReady) {
+    float rms = readSoundRms();
+    if (rms >= 0.0f) t["snd"] = (int)round(rms);
+  }
 
   sendResponse(JSON.stringify(t));
 }
@@ -483,6 +598,19 @@ void setup() {
     nusService.addCharacteristic(nusTxChar);
     BLE.addService(nusService);
     BLE.advertise();
+  }
+
+  // Initialize onboard sensors. A failed init omits its fields from telemetry
+  // instead of emitting a placeholder constant.
+  htsReady = HTS.begin();
+  baroReady = BARO.begin();
+  apdsReady = APDS.begin();
+  imuReady = IMU.begin();
+
+  PDM.onReceive(onPDMdata);
+  micReady = PDM.begin(1, 16000);
+  if (micReady) {
+    PDM.setGain(20);
   }
 
   // Startup Chime and Affective State
