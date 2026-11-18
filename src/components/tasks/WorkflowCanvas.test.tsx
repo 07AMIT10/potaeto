@@ -95,4 +95,10 @@ describe('WorkflowCanvas component & Bezier curves', () => {
     fireEvent.click(resetBtn);
     expect(screen.getByText('100%')).toBeDefined();
   });
+
+  it('uses a non-scrolling touch surface and exposes a fit control', () => {
+    render(<WorkflowCanvas nodes={[]} edges={[]} />);
+    expect(screen.getByTestId('workflow-canvas')).toHaveStyle({ touchAction: 'none' });
+    expect(screen.getByTestId('fit-view-btn')).toBeInTheDocument();
+  });
 });
