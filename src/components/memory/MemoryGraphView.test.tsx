@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryGraphView } from './MemoryGraphView';
 import type { MemoryGraphData } from '@/lib/core/types';
@@ -167,6 +167,38 @@ describe('MemoryGraphView', () => {
 
     const projectBtn = screen.getByRole('button', { name: /Project/ });
     fireEvent.click(projectBtn);
+  });
+
+  it('keeps the category legend visible and compact on phones', async () => {
+    render(<MemoryGraphView />);
+
+    await waitFor(() => {
+      expect(screen.getByText('3D Knowledge Graph')).toBeInTheDocument();
+    });
+
+    const legend = screen.getByTestId('graph-legend');
+    // `hidden sm:flex` made the legend disappear below 640px.
+    expect(legend).not.toHaveClass('hidden');
+    expect(legend).toHaveClass('flex', 'flex-wrap');
+    expect(legend).toHaveClass('text-[10px]');
+    expect(within(legend).getByRole('button', { name: /Project/ })).toBeInTheDocument();
+  });
+
+  it('selects a node from the mobile node list fallback', async () => {
+    render(<MemoryGraphView />);
+
+    await waitFor(() => {
+      expect(screen.getByText('3D Knowledge Graph')).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByTestId('toggle-node-list'));
+
+    const list = screen.getByTestId('graph-node-list');
+    fireEvent.click(within(list).getByTestId('graph-node-option-node_beta'));
+
+    const drawer = await screen.findByTestId('node-inspector-drawer');
+    expect(drawer).toHaveTextContent('Adopt SQLite Vector Store');
+    expect(screen.queryByTestId('graph-node-list')).not.toBeInTheDocument();
   });
 
   it('opens Node Inspector Drawer on 2D canvas click and triggers retract', async () => {

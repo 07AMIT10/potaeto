@@ -68,6 +68,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
   // Visualization state
   const [mode, setMode] = useState<'3d' | '2d'>('3d');
   const [selectedNode, setSelectedNode] = useState<GraphNode | null>(null);
+  const [nodeListOpen, setNodeListOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedTypeFilter, setSelectedTypeFilter] = useState<string>('all');
   const [retractingId, setRetractingId] = useState<string | null>(null);
@@ -333,30 +334,52 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       scene.add(linesMesh);
     }
 
-    // 8. Raycaster for clicking nodes
+    // 8. Raycaster for tapping nodes. Pointer events cover mouse, touch, and
+    // pen; a small movement threshold distinguishes a tap from an orbit drag,
+    // which is what makes node selection work on a phone.
     const raycaster = new THREE.Raycaster();
     const mouse = new THREE.Vector2();
+    let tapStart: { x: number; y: number; at: number } | null = null;
 
-    const handleClick = (e: MouseEvent) => {
+    const pickNodeAt = (clientX: number, clientY: number) => {
       const rect = renderer.domElement.getBoundingClientRect();
-      mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
-      mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+      if (!rect.width || !rect.height) return;
+      mouse.x = ((clientX - rect.left) / rect.width) * 2 - 1;
+      mouse.y = -((clientY - rect.top) / rect.height) * 2 + 1;
 
       raycaster.setFromCamera(mouse, camera);
       const intersects = raycaster.intersectObjects(Array.from(nodeMeshes.values()));
 
-      if (intersects.length > 0) {
-        const clickedMesh = intersects[0].object as THREE.Mesh;
-        const nid = clickedMesh.userData.nodeId;
-        const found = simNodes.find((s) => s.id === nid);
-        if (found) {
-          setSelectedNode(found);
-          flyToNode(found);
-        }
+      if (intersects.length === 0) return;
+      const clickedMesh = intersects[0].object as THREE.Mesh;
+      const nid = clickedMesh.userData.nodeId;
+      const found = simNodes.find((s) => s.id === nid);
+      if (found) {
+        setSelectedNode(found);
+        flyToNode(found);
       }
     };
 
-    renderer.domElement.addEventListener('click', handleClick);
+    const handlePointerDown = (e: PointerEvent) => {
+      tapStart = { x: e.clientX, y: e.clientY, at: Date.now() };
+    };
+
+    const handlePointerUp = (e: PointerEvent) => {
+      if (!tapStart) return;
+      const moved = Math.hypot(e.clientX - tapStart.x, e.clientY - tapStart.y);
+      const elapsed = Date.now() - tapStart.at;
+      tapStart = null;
+      if (moved > 10 || elapsed > 700) return;
+      pickNodeAt(e.clientX, e.clientY);
+    };
+
+    const handlePointerCancel = () => {
+      tapStart = null;
+    };
+
+    renderer.domElement.addEventListener('pointerdown', handlePointerDown);
+    renderer.domElement.addEventListener('pointerup', handlePointerUp);
+    renderer.domElement.addEventListener('pointercancel', handlePointerCancel);
 
     // 9. Resize listener
     const handleResize = () => {
@@ -393,7 +416,9 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       isRunning = false;
       if (animFrameIdRef.current) cancelAnimationFrame(animFrameIdRef.current);
       window.removeEventListener('resize', handleResize);
-      renderer.domElement.removeEventListener('click', handleClick);
+      renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
+      renderer.domElement.removeEventListener('pointerup', handlePointerUp);
+      renderer.domElement.removeEventListener('pointercancel', handlePointerCancel);
       controls.dispose();
       renderer.dispose();
       container.innerHTML = '';
@@ -415,6 +440,16 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       render2D();
     }
   }, [mode]);
+
+  /** Shared selection used by the canvas, the inspector links, and the phone list. */
+  const selectNode = useCallback(
+    (node: GraphNode) => {
+      setSelectedNode(node);
+      setNodeListOpen(false);
+      flyToNode(node);
+    },
+    [flyToNode]
+  );
 
   // 2D Canvas Fallback Renderer
   const render2D = useCallback(() => {
@@ -532,7 +567,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     });
 
     if (clicked) {
-      setSelectedNode(clicked);
+      selectNode(clicked);
     }
   };
 
@@ -641,6 +676,12 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     return true;
   });
 
+  // A DOM list gives phones (and screen readers) a selection path that does
+  // not depend on hitting a tiny 3D sphere with a fingertip.
+  const listNodes = [...visibleNodes]
+    .sort((a, b) => b.importance - a.importance)
+    .slice(0, 120);
+
   const retractedCount = data.nodes.filter(isRetracted).length;
   const selectedIsRetracted = selectedNode ? isRetracted(selectedNode) : false;
 
@@ -687,6 +728,18 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
               2D Canvas
             </button>
           </div>
+
+          <button
+            type="button"
+            data-testid="toggle-node-list"
+            aria-expanded={nodeListOpen}
+            aria-controls="graph-node-list"
+            onClick={() => setNodeListOpen((open) => !open)}
+            title="Browse and select nodes"
+            className="px-2 py-1.5 text-xs rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-slate-100 transition-colors"
+          >
+            ☰ Nodes
+          </button>
 
           <button
             onClick={loadGraph}
@@ -759,8 +812,79 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
           />
         )}
 
+        {/* Mobile-friendly node list: a reliable selection path on touch. */}
+        {nodeListOpen && (
+          <div
+            id="graph-node-list"
+            data-testid="graph-node-list"
+            className="absolute inset-x-2 top-2 bottom-2 sm:inset-x-auto sm:bottom-auto sm:left-3 sm:top-3 sm:w-72 z-20 flex flex-col overflow-hidden rounded-xl border border-slate-700/80 bg-slate-900/95 shadow-2xl backdrop-blur-md"
+          >
+            <div className="flex items-center justify-between gap-2 border-b border-slate-800 px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-100">Select a memory</p>
+                <p className="text-[10px] text-slate-400">
+                  {listNodes.length} of {visibleNodes.length}
+                  {visibleNodes.length > listNodes.length ? ' · top by importance' : ''}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNodeListOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                aria-label="Close node list"
+              >
+                ✕
+              </button>
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-1">
+              {listNodes.length === 0 ? (
+                <p className="px-2 py-3 text-xs text-slate-400">
+                  No nodes match the current filter.
+                </p>
+              ) : (
+                listNodes.map((node) => {
+                  const cfg = TYPE_CONFIG[node.type] || TYPE_CONFIG.observation;
+                  const active = selectedNode?.id === node.id;
+                  return (
+                    <button
+                      key={node.id}
+                      type="button"
+                      data-testid={`graph-node-option-${node.id}`}
+                      aria-current={active ? 'true' : undefined}
+                      onClick={() => selectNode(node)}
+                      className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition-colors ${
+                        active ? 'bg-potato-600/20' : 'hover:bg-slate-800/70'
+                      }`}
+                    >
+                      <span
+                        className="h-2 w-2 shrink-0 rounded-full"
+                        style={{
+                          backgroundColor:
+                            node.status === 'retracted' ? '#64748b' : cfg.hex,
+                        }}
+                      />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-xs text-slate-200">
+                          {node.title}
+                        </span>
+                        <span className="block truncate text-[10px] text-slate-400">
+                          {cfg.label}
+                          {node.status === 'retracted' ? ' · not in use' : ''}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </div>
+        )}
+
         {/* Category Legend Overlay */}
-        <div className="absolute bottom-3 left-3 z-10 hidden sm:flex flex-wrap items-center gap-1.5 p-2 rounded-xl bg-slate-900/85 backdrop-blur-md border border-slate-800/80 text-[11px]">
+        <div
+          data-testid="graph-legend"
+          className="absolute bottom-2 left-2 right-2 sm:right-auto sm:bottom-3 sm:left-3 z-10 flex max-h-28 flex-wrap items-center gap-1 overflow-y-auto rounded-xl border border-slate-800/80 bg-slate-900/90 p-1.5 text-[10px] backdrop-blur-md sm:gap-1.5 sm:p-2 sm:text-[11px]"
+        >
           {Object.entries(TYPE_CONFIG).map(([typeKey, cfg]) => {
             const count = data.nodes.filter((n) => n.type === typeKey).length;
             return (
@@ -875,8 +999,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
                           onClick={() => {
                             const target = data.nodes.find((n) => n.id === nb.id);
                             if (target) {
-                              setSelectedNode(target);
-                              flyToNode(target);
+                              selectNode(target);
                             }
                           }}
                           className="px-2 py-1 text-[10px] rounded bg-potato-600/30 hover:bg-potato-600 text-potato-300 hover:text-white transition-colors"
