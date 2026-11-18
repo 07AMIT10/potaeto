@@ -166,6 +166,60 @@ def test_synthesize_reports_engine_and_cache(
         voice_module._parallel_managers.clear()
 
 
+def test_synthesize_returns_bytes_without_rereading_the_wav(
+    client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The route returns the in-memory WAV and advertises cache metadata."""
+    monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
+    import app.api.voice as voice_module
+
+    voice_module._kokoro_tts = None
+    voice_module._tts_manager = None
+    voice_module._parallel_managers.clear()
+    file_response_calls: list[str] = []
+    monkeypatch.setattr(
+        "app.api.voice.FileResponse",
+        lambda *args, **kwargs: file_response_calls.append("file"),
+    )
+
+    try:
+        response = client.post(
+            "/v1/voice/synthesize",
+            json={"text": "Hello", "engine": "kokoro"},
+        )
+        assert response.status_code == 200
+        assert file_response_calls == []
+        assert response.content[:4] == b"RIFF"
+        assert response.headers["cache-control"] == "public, max-age=86400"
+        assert response.headers["etag"]
+    finally:
+        voice_module._kokoro_tts = None
+        voice_module._tts_manager = None
+        voice_module._parallel_managers.clear()
+
+
+def test_prewarm_synthesizes_once_and_swallows_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.api.voice as voice_module
+
+    calls: list[str] = []
+
+    class WarmEngine:
+        def synthesize_pcm(self, text: str, **_: object) -> bytes:
+            calls.append(text)
+            return b"\x00\x00"
+
+    monkeypatch.setattr(voice_module, "get_kokoro_tts", lambda: WarmEngine())
+    voice_module.prewarm_tts()
+    assert len(calls) == 1
+
+    class BrokenEngine:
+        def synthesize_pcm(self, text: str, **_: object) -> bytes:
+            raise RuntimeError("engine unavailable")
+
+    monkeypatch.setattr(voice_module, "get_kokoro_tts", lambda: BrokenEngine())
+    voice_module.prewarm_tts()  # must not raise
+
+
 def test_voice_api_synthesize_kokoro(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test POST /v1/voice/synthesize with Kokoro engine and 24kHz rate header."""
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))

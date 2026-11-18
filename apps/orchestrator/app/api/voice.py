@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import tempfile
 import time
+import wave
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -19,11 +21,21 @@ from fastapi import (
     WebSocket,
     WebSocketDisconnect,
 )
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,  # noqa: F401 - monkeypatched by tests to prove the route never uses it
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel, Field
 
 from app.voice.duplex import DuplexSession
-from app.voice.kokoro_tts import DEFAULT_VOICE, KokoroTts, log_engine_report
+from app.voice.kokoro_tts import (
+    DEFAULT_VOICE,
+    KokoroTts,
+    log_engine_report,
+    wav_bytes,
+    write_wav_file,
+)
 from app.voice.parallel_tts import (
     ClausePrioritySentenceSplitter,
     ParallelStreamingTtsManager,
@@ -169,6 +181,23 @@ def _engine_label(engine_name: str, engine_obj: Any) -> str:
     return label if label in {"kokoro", "piper", "fallback"} else "fallback"
 
 
+def _engine_cache_path(
+    engine_obj: Any,
+    text: str,
+    voice: str | None,
+    speed: float,
+    steps: int,
+) -> Path | None:
+    """Return the engine's disk-cache path for this request (best-effort)."""
+    try:
+        clean_text = sanitize_speech_text(text).strip() or "..."
+        key = compute_engine_cache_key(engine_obj, clean_text, voice, speed, steps=steps)
+        cache_dir = Path(getattr(engine_obj, "cache_dir", "data/audio_cache"))
+        return cache_dir / f"{key}.wav"
+    except Exception:  # noqa: BLE001 - instrumentation must never break a request
+        return None
+
+
 def _engine_cache_hit(
     engine_obj: Any,
     text: str,
@@ -177,13 +206,18 @@ def _engine_cache_hit(
     steps: int,
 ) -> bool:
     """Check the engine's disk cache before synthesizing (best-effort)."""
+    path = _engine_cache_path(engine_obj, text, voice, speed, steps)
+    return bool(path and path.exists())
+
+
+def _wav_bytes_from_path(path: str | Path) -> bytes:
+    """Read a synthesized WAV and return equivalent in-memory WAV bytes."""
     try:
-        clean_text = sanitize_speech_text(text).strip() or "..."
-        key = compute_engine_cache_key(engine_obj, clean_text, voice, speed, steps=steps)
-        cache_dir = Path(getattr(engine_obj, "cache_dir", "data/audio_cache"))
-        return (cache_dir / f"{key}.wav").exists()
-    except Exception:  # noqa: BLE001 - instrumentation must never break a request
-        return False
+        with wave.open(str(path), "rb") as wf:
+            frames = wf.readframes(wf.getnframes())
+            return wav_bytes(frames, sample_rate=wf.getframerate())
+    except (wave.Error, OSError):
+        return Path(path).read_bytes()
 
 
 def _tts_response_headers(
@@ -209,37 +243,75 @@ def log_tts_engine_report() -> None:
     log_engine_report(get_kokoro_tts())
 
 
+def prewarm_tts() -> float:
+    """Synthesize a one-word warm-up so the first real request is warm.
+
+    Returns the warm-up duration in milliseconds. Failures are logged and
+    swallowed: a broken engine must not block startup.
+    """
+    started = time.perf_counter()
+    try:
+        engine = get_kokoro_tts()
+        engine.synthesize_pcm("Warm up.", voice=None, speed=1.0, use_cache=False)
+    except Exception as exc:  # noqa: BLE001 - startup must survive engine failure
+        logger.warning("TTS pre-warm failed: %s", exc)
+        return 0.0
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    logger.info("TTS pre-warm complete in %.1fms", elapsed_ms)
+    return elapsed_ms
+
+
 @router.post("/synthesize")
-def synthesize(request: SynthesizeRequest) -> FileResponse:
+def synthesize(request: SynthesizeRequest) -> Response:
     """Synthesize text to speech using Kokoro, SuperTonic, or Piper TTS with SHA-256 hash caching and parallel sentence synthesis."""
     started = time.perf_counter()
     engine_name, voice, sample_rate = resolve_engine(request, fallback_manager=_tts_manager)
     speed = request.speed or 1.0
     steps = request.steps if request.steps is not None else 2
     use_parallel = request.parallel is not False
+    cache_key: str | None = None
 
     if use_parallel:
         parallel_mgr = get_parallel_tts_manager(engine=engine_name)
         engine_obj: Any = parallel_mgr.engine
-        cache_hit = parallel_mgr.is_cached(request.text, voice=voice, speed=speed, steps=steps)
+        cache_path = parallel_mgr.cache_path_for(request.text, voice=voice, speed=speed, steps=steps)
+        cache_hit = cache_path.exists()
+        cache_key = cache_path.stem
         if engine_name == "supertonic":
-            wav_path = parallel_mgr.synthesize_parallel(
+            pcm = parallel_mgr.synthesize_parallel_pcm(
                 request.text, voice=voice, speed=speed, steps=steps
             )
         else:
-            wav_path = parallel_mgr.synthesize_parallel(request.text, voice=voice, speed=speed)
+            pcm = parallel_mgr.synthesize_parallel_pcm(request.text, voice=voice, speed=speed)
+        content = wav_bytes(pcm, sample_rate=int(sample_rate))
     elif engine_name == "piper":
         engine_obj = get_tts()
         cache_hit = _engine_cache_hit(engine_obj, request.text, voice, speed, steps)
         wav_path = engine_obj.synthesize(request.text, voice=voice)
+        cache_key = Path(wav_path).stem
+        content = _wav_bytes_from_path(wav_path)
     elif engine_name == "supertonic":
         engine_obj = get_supertonic_tts()
-        cache_hit = _engine_cache_hit(engine_obj, request.text, voice, speed, steps)
-        wav_path = engine_obj.synthesize(request.text, style=voice, steps=steps, speed=speed)
+        cache_path = _engine_cache_path(engine_obj, request.text, voice, speed, steps)
+        cache_hit = bool(cache_path and cache_path.exists())
+        if cache_path is not None:
+            cache_key = cache_path.stem
+        pcm = engine_obj.synthesize_pcm(
+            request.text, style=voice, steps=steps, speed=speed, use_cache=True
+        )
+        if cache_path is not None and not cache_hit and pcm:
+            write_wav_file(cache_path, pcm, sample_rate=engine_obj.sample_rate)
+        content = wav_bytes(pcm, sample_rate=int(sample_rate))
     else:
         engine_obj = get_kokoro_tts()
-        cache_hit = _engine_cache_hit(engine_obj, request.text, voice, speed, steps)
-        wav_path = engine_obj.synthesize(request.text, voice=voice, speed=speed)
+        cache_path = _engine_cache_path(engine_obj, request.text, voice, speed, steps)
+        cache_hit = bool(cache_path and cache_path.exists())
+        if cache_path is not None:
+            cache_key = cache_path.stem
+        pcm = engine_obj.synthesize_pcm(request.text, voice=voice, speed=speed, use_cache=True)
+        if cache_path is not None and not cache_hit and pcm:
+            write_wav_file(cache_path, pcm, sample_rate=engine_obj.sample_rate)
+        content = wav_bytes(pcm, sample_rate=int(sample_rate))
 
     synth_ms = (time.perf_counter() - started) * 1000.0
     headers = {
@@ -256,13 +328,13 @@ def synthesize(request: SynthesizeRequest) -> FileResponse:
             synth_ms,
         )
     )
+    if cache_key:
+        headers["ETag"] = f'W/"{cache_key}"'
+    else:  # pragma: no cover - defensive fallback
+        headers["ETag"] = f'W/"{hashlib.sha256(content).hexdigest()}"'
+    headers["Cache-Control"] = "public, max-age=86400"
 
-    return FileResponse(
-        wav_path,
-        media_type="audio/wav",
-        filename=Path(wav_path).name,
-        headers=headers,
-    )
+    return Response(content=content, media_type="audio/wav", headers=headers)
 
 
 @router.post("/transcribe")

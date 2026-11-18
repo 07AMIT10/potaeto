@@ -384,65 +384,32 @@ class ParallelStreamingTtsManager:
         except Exception:  # noqa: BLE001 - probes must never break synthesis
             return False
 
-    def synthesize_parallel(
+    def _render_combined_pcm(
         self,
-        text: str,
-        voice: str | dict[str, float] | None = None,
-        speed: float = 1.0,
+        clean_text: str,
+        voice: str | dict[str, float] | None,
+        speed: float,
         **kwargs: Any,
-    ) -> str:
-        """Synthesize multi-sentence text in parallel across worker threads, returning combined WAV path.
-
-        1. Checks full-text SHA-256 disk cache for an instant hit.
-        2. Splits text using ClausePrioritySentenceSplitter.
-        3. If 1 sentence or empty: uses single-sentence synthesis.
-        4. If > 1 sentence: submits each sentence concurrently to ThreadPoolExecutor.
-        5. Gathers PCM chunks in order, joins them, and writes the combined WAV file to cache.
-        """
-        clean_text = sanitize_speech_text(text).strip()
-        if not clean_text:
-            clean_text = "..."
-
-        # 1. Full-text cache lookup
-        cache_key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
-        output_file = self.cache_dir / f"{cache_key}.wav"
-        if output_file.exists():
-            logger.debug("synthesize_parallel cache hit for key %s", cache_key)
-            return str(output_file)
-
-        # 2. Sentence splitting
+    ) -> bytes:
+        """Split, synthesize (in parallel when multiple sentences), and join PCM."""
         splitter = ClausePrioritySentenceSplitter()
         sentences = splitter.push(clean_text) + splitter.flush()
-
         if not sentences:
             sentences = [clean_text]
 
-        # 3. Single sentence fallback
         if len(sentences) == 1:
-            if hasattr(self.engine, "synthesize"):
-                kwargs_copy = dict(kwargs)
-                if hasattr(self.engine, "load_style"):
-                    if "style" not in kwargs_copy:
-                        kwargs_copy["style"] = voice
-                elif voice:
-                    kwargs_copy["voice"] = voice
-                if speed != 1.0:
-                    kwargs_copy["speed"] = speed
-                return self.engine.synthesize(sentences[0], **kwargs_copy)
             pcm = self.synthesize_sentence_pcm(sentences[0], voice=voice, speed=speed, **kwargs)
-            write_wav_file(output_file, pcm, sample_rate=self.sample_rate)
-            return str(output_file)
+            return pcm or b"\x00\x00" * int(self.sample_rate * 0.2)
 
-        # 4. Multi-sentence concurrent execution across worker threads
         futures = [
             self.executor.submit(
                 self.synthesize_sentence_pcm,
-                s,
+                sentence,
                 voice=voice,
                 speed=speed,
                 **kwargs,
             )
-            for s in sentences
+            for sentence in sentences
         ]
 
         pcm_chunks: list[bytes] = []
@@ -457,7 +424,62 @@ class ParallelStreamingTtsManager:
         if not pcm_chunks:
             pcm_chunks.append(b"\x00\x00" * int(self.sample_rate * 0.2))
 
-        combined_pcm = b"".join(pcm_chunks)
+        return b"".join(pcm_chunks)
+
+    def synthesize_parallel_pcm(
+        self,
+        text: str,
+        voice: str | dict[str, float] | None = None,
+        speed: float = 1.0,
+        **kwargs: Any,
+    ) -> bytes:
+        """Synthesize multi-sentence text and return combined raw PCM bytes.
+
+        The WAV file is still written to the disk cache for future hits, but the
+        HTTP layer receives the bytes directly instead of re-reading the file.
+        """
+        clean_text = sanitize_speech_text(text).strip()
+        if not clean_text:
+            clean_text = "..."
+
+        cache_key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
+        output_file = self.cache_dir / f"{cache_key}.wav"
+        if output_file.exists():
+            try:
+                with wave.open(str(output_file), "rb") as wf:
+                    return wf.readframes(wf.getnframes())
+            except (wave.Error, OSError):
+                pass
+
+        combined_pcm = self._render_combined_pcm(clean_text, voice, speed, **kwargs)
+        write_wav_file(output_file, combined_pcm, sample_rate=self.sample_rate)
+        return combined_pcm
+
+    def synthesize_parallel(
+        self,
+        text: str,
+        voice: str | dict[str, float] | None = None,
+        speed: float = 1.0,
+        **kwargs: Any,
+    ) -> str:
+        """Synthesize multi-sentence text in parallel, returning the combined WAV path.
+
+        1. Checks full-text SHA-256 disk cache for an instant hit.
+        2. Splits text using ClausePrioritySentenceSplitter.
+        3. Renders the combined PCM (concurrently when multiple sentences).
+        4. Writes the combined WAV file to cache.
+        """
+        clean_text = sanitize_speech_text(text).strip()
+        if not clean_text:
+            clean_text = "..."
+
+        cache_key = compute_engine_cache_key(self.engine, clean_text, voice, speed, **kwargs)
+        output_file = self.cache_dir / f"{cache_key}.wav"
+        if output_file.exists():
+            logger.debug("synthesize_parallel cache hit for key %s", cache_key)
+            return str(output_file)
+
+        combined_pcm = self._render_combined_pcm(clean_text, voice, speed, **kwargs)
         write_wav_file(output_file, combined_pcm, sample_rate=self.sample_rate)
         return str(output_file)
 

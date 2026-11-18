@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -9,7 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api.voice import log_tts_engine_report
+from app.api.voice import log_tts_engine_report, prewarm_tts
 from app.api.voice import router as voice_router
 from app.config import get_settings
 
@@ -20,11 +21,15 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Report the active TTS engine at startup (load time is measured on init)."""
+    """Report the engine and warm it up before the first real request."""
     try:
         log_tts_engine_report()
     except Exception as exc:  # noqa: BLE001 - startup diagnostics must not block
         logger.warning("Could not report TTS engine at startup: %s", exc)
+    try:
+        await asyncio.to_thread(prewarm_tts)
+    except Exception as exc:  # noqa: BLE001 - a cold engine must not block startup
+        logger.warning("TTS pre-warm raised at startup: %s", exc)
     yield
 
 
