@@ -1,11 +1,32 @@
 /**
  * Image upload helpers for the Vision HUD.
  *
- * Keeps the file-size / MIME checks and FileReader conversion in one place so
+ * Keeps the file-size / MIME checks and the bounded decode path in one place so
  * the component and its tests share the same rules as the core endpoint.
+ *
+ * Uploads are decoded only when the user asks to analyze. Phone WebViews can
+ * run under tight renderer memory limits, so we never hold a multi-MB data URL
+ * in React state and we ask the decoder to resize during decode (which also
+ * bounds decompression-bomb style images).
  */
 
 export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
+export const MAX_UPLOAD_DIMENSION = 1600;
+export const UPLOAD_JPEG_QUALITY = 0.85;
+
+const UNDECODABLE_MESSAGE = 'Could not decode this image. Try a JPEG or PNG.';
+
+export interface PreparedImage {
+  base64: string;
+  width: number;
+  height: number;
+  mimeType: string;
+}
+
+export interface PrepareImageOptions {
+  maxDimension?: number;
+  quality?: number;
+}
 
 export function isSupportedImageFile(file: File): boolean {
   return typeof file.type === 'string' && file.type.startsWith('image/');
@@ -32,4 +53,212 @@ export function readFileAsDataUrl(file: File): Promise<string> {
     reader.onerror = () => reject(reader.error ?? new Error('Could not read image file'));
     reader.readAsDataURL(file);
   });
+}
+
+/** Fit an image within a square bound while never upscaling. */
+export function fitWithinDimension(
+  width: number,
+  height: number,
+  maxDimension: number,
+): { width: number; height: number } {
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    width <= 0 ||
+    height <= 0 ||
+    maxDimension <= 0
+  ) {
+    throw new Error(UNDECODABLE_MESSAGE);
+  }
+  const scale = Math.min(1, maxDimension / Math.max(width, height));
+  return {
+    width: Math.max(1, Math.round(width * scale)),
+    height: Math.max(1, Math.round(height * scale)),
+  };
+}
+
+interface DecodedImage {
+  source: CanvasImageSource;
+  width: number;
+  height: number;
+  release: () => void;
+}
+
+function hasCreateObjectURL(): boolean {
+  return typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function';
+}
+
+function safeRevoke(url: string): void {
+  try {
+    if (hasCreateObjectURL() && typeof URL.revokeObjectURL === 'function') {
+      URL.revokeObjectURL(url);
+    }
+  } catch {
+    // Revoking is best-effort; a failed revoke must not break the upload.
+  }
+}
+
+function loadImageElement(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    if (typeof Image === 'undefined') {
+      reject(new Error(UNDECODABLE_MESSAGE));
+      return;
+    }
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error(UNDECODABLE_MESSAGE));
+    image.src = src;
+  });
+}
+
+/**
+ * Decode with createImageBitmap, asking the decoder to resize as it decodes.
+ * That keeps peak memory proportional to the bounded target instead of the
+ * source (a tiny compressed PNG can still decode to hundreds of MB).
+ */
+async function decodeWithBitmap(
+  file: File,
+  maxDimension: number,
+): Promise<DecodedImage | null> {
+  if (typeof createImageBitmap !== 'function') return null;
+
+  let bitmap: ImageBitmap | null = null;
+  try {
+    try {
+      bitmap = await createImageBitmap(file, {
+        resizeWidth: maxDimension,
+        resizeQuality: 'high',
+      });
+    } catch {
+      // Older WebViews may reject the resize options; fall back to a plain decode.
+      bitmap = await createImageBitmap(file);
+    }
+  } catch {
+    return null;
+  }
+
+  if (!bitmap) return null;
+
+  return {
+    source: bitmap,
+    width: bitmap.width,
+    height: bitmap.height,
+    release: () => {
+      try {
+        bitmap?.close();
+      } catch {
+        // Ignore a double close.
+      }
+    },
+  };
+}
+
+/**
+ * Decode through an <img> element. Uses an object URL when available, otherwise
+ * falls back to FileReader data URLs. This path cannot ask the browser to
+ * resize during decode, so it is only a compatibility fallback.
+ */
+async function decodeWithImageElement(file: File): Promise<DecodedImage | null> {
+  if (hasCreateObjectURL()) {
+    let url: string | null = null;
+    try {
+      url = URL.createObjectURL(file);
+      const image = await loadImageElement(url);
+      if (!image.naturalWidth || !image.naturalHeight) {
+        throw new Error(UNDECODABLE_MESSAGE);
+      }
+      const objectUrl = url;
+      return {
+        source: image,
+        width: image.naturalWidth,
+        height: image.naturalHeight,
+        release: () => safeRevoke(objectUrl),
+      };
+    } catch {
+      if (url) safeRevoke(url);
+      return null;
+    }
+  }
+
+  try {
+    const dataUrl = await readFileAsDataUrl(file);
+    const image = await loadImageElement(dataUrl);
+    if (!image.naturalWidth || !image.naturalHeight) return null;
+    return {
+      source: image,
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+      release: () => {},
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Read, downscale, and JPEG-encode an upload on demand (when the user taps
+ * Analyze), returning bounded base64 without the data URL prefix.
+ */
+export async function prepareImageForUpload(
+  file: File,
+  options: PrepareImageOptions = {},
+): Promise<PreparedImage> {
+  if (!isSupportedImageFile(file)) {
+    throw new Error('Please choose an image file');
+  }
+  if (file.size > MAX_UPLOAD_BYTES) {
+    throw new Error('Image is too large (max 8 MB)');
+  }
+
+  const maxDimension = options.maxDimension ?? MAX_UPLOAD_DIMENSION;
+  const quality = options.quality ?? UPLOAD_JPEG_QUALITY;
+
+  const decoded =
+    (await decodeWithBitmap(file, maxDimension)) ??
+    (await decodeWithImageElement(file));
+  if (!decoded) {
+    throw new Error(UNDECODABLE_MESSAGE);
+  }
+
+  let canvas: HTMLCanvasElement | null = null;
+  try {
+    const target = fitWithinDimension(decoded.width, decoded.height, maxDimension);
+    if (typeof document === 'undefined') {
+      throw new Error('Image processing is not supported in this environment');
+    }
+
+    canvas = document.createElement('canvas');
+    canvas.width = target.width;
+    canvas.height = target.height;
+    const context = canvas.getContext('2d');
+    if (!context) {
+      throw new Error('Could not process this image. Try a different photo.');
+    }
+    context.drawImage(decoded.source, 0, 0, target.width, target.height);
+
+    let dataUrl: string;
+    try {
+      dataUrl = canvas.toDataURL('image/jpeg', quality);
+    } catch {
+      throw new Error('Could not process this image. Try a smaller photo.');
+    }
+    const base64 = stripDataUrlPrefix(dataUrl);
+    if (!base64) {
+      throw new Error('Could not process this image. Try a different photo.');
+    }
+
+    return {
+      base64,
+      width: target.width,
+      height: target.height,
+      mimeType: 'image/jpeg',
+    };
+  } finally {
+    decoded.release();
+    if (canvas) {
+      // Drop the canvas backing store as soon as the encoded bytes are captured.
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
 }
