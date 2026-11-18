@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useCore } from '@/components/providers/CoreProvider';
 import type { CoreClient } from '@/lib/core/client';
+import { restoreMemoryMessage } from '@/lib/core/memory-restore';
 import type { MemoryItem, MemoryStatus } from '@/lib/core/types';
 
 type FilterTab = 'all' | MemoryStatus;
@@ -81,9 +82,9 @@ export function MemoryGovernance({ client: providedClient }: MemoryGovernancePro
     setActionLoadingId(id);
     setStatusMessage(null);
     try {
-      await client.restoreMemory(id);
+      const restored = await client.restoreMemory(id);
       await loadMemories();
-      setStatusMessage('Memory is in use again.');
+      setStatusMessage(restoreMemoryMessage(restored));
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Failed to restore memory');
     } finally {

@@ -208,7 +208,7 @@ def test_restore_endpoint(client, paired_device, api_db):
 
     res = client.post(f"/v1/memory/{m.id}/restore", headers=headers)
     assert res.status_code == 200
-    assert res.json() == {"status": "active", "id": m.id}
+    assert res.json() == {"status": "active", "id": m.id, "valid_to": None}
     assert MemoryService(api_db).recall(m.id).status == "active"
 
 
@@ -227,8 +227,53 @@ def test_restore_endpoint_preserves_expired_state(client, paired_device, api_db)
     res = client.post(f"/v1/memory/{m.id}/restore", headers=headers)
     assert res.status_code == 200
     assert res.json()["status"] == "active"
+    assert res.json()["valid_to"] == "2000-01-01 00:00:00"
     restored = MemoryService(api_db).recall(m.id)
     assert restored.valid_to == "2000-01-01 00:00:00"
+
+
+def test_restore_endpoint_rejects_another_users_memory(client, paired_device, api_db):
+    """Restore is scoped to the authenticated user and does not leak existence."""
+    from app.db.repositories.users import UserRepo
+    from app.memory.service import MemoryService
+
+    UserRepo(api_db).create("u2", user_id="u2")
+    other = _add_memory(api_db, "u2", content="Another user's private fact")
+    MemoryService(api_db).retract(other.id)
+
+    headers = _memory_auth_headers(paired_device)
+    res = client.post(f"/v1/memory/{other.id}/restore", headers=headers)
+
+    assert res.status_code == 404
+    assert res.json()["detail"] == "memory not found"
+    assert MemoryService(api_db).recall(other.id).status == "retracted"
+
+
+def test_memory_search_excludes_an_expired_restored_memory(client, paired_device, api_db):
+    """`/v1/memory/search` must not return an active-but-expired restored memory."""
+    from app.memory.service import MemoryService
+
+    service = MemoryService(api_db)
+    expired = service.add(
+        user_id=paired_device.user_id,
+        content="Alex used Provider C",
+        source="user",
+        valid_to="2000-01-01 00:00:00",
+    )
+    current = service.add(
+        user_id=paired_device.user_id,
+        content="Alex uses Provider D",
+        source="user",
+        valid_to="2999-01-01 00:00:00",
+    )
+    service.retract(expired.id)
+    service.restore(expired.id)
+
+    res = client.get("/v1/memory/search?q=Provider", headers=_memory_auth_headers(paired_device))
+    assert res.status_code == 200
+    ids = [item["id"] for item in res.json()["memories"]]
+    assert current.id in ids
+    assert expired.id not in ids
 
 
 def test_restore_endpoint_conflicts_when_not_retracted(client, paired_device, api_db):

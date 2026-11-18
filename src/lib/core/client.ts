@@ -31,6 +31,7 @@ import type {
   PushOperation,
   PushResult,
   PushStatus,
+  RestoreMemoryResult,
   ScheduledTimerItem,
   SwarmStatus,
   SyncResponse,
@@ -359,10 +360,15 @@ export class CoreClient {
   }
 
   /** Put a retracted memory back into use. */
-  async restoreMemory(memoryId: string): Promise<void> {
-    await this.requestJson<unknown>(`/v1/memory/${encodeURIComponent(memoryId)}/restore`, {
+  async restoreMemory(memoryId: string): Promise<RestoreMemoryResult> {
+    const res = await this.requestJson<{
+      status: MemoryStatus;
+      id: string;
+      valid_to?: string | null;
+    }>(`/v1/memory/${encodeURIComponent(memoryId)}/restore`, {
       method: 'POST',
     });
+    return { status: res.status, id: res.id, validTo: res.valid_to ?? null };
   }
 
   /** Supersede an older memory with new content. */

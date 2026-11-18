@@ -154,6 +154,13 @@ export type MessageRole = 'user' | 'assistant';
 
 export type MemoryStatus = 'active' | 'superseded' | 'retracted';
 
+/** Result of a restore call; `validTo` tells the UI whether the memory is live again. */
+export interface RestoreMemoryResult {
+  status: MemoryStatus;
+  id: string;
+  validTo: string | null;
+}
+
 export interface MemoryItem {
   id: string;
   userId: string;

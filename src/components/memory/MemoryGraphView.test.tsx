@@ -76,7 +76,7 @@ beforeEach(() => {
 
   mocks.getMemoryGraph.mockResolvedValue({ ...mockGraphData });
   mocks.retractMemory.mockResolvedValue(undefined);
-  mocks.restoreMemory.mockResolvedValue(undefined);
+  mocks.restoreMemory.mockResolvedValue({ status: 'active', id: 'mem_1', validTo: null });
 
   vi.stubGlobal('confirm', vi.fn().mockReturnValue(true));
 

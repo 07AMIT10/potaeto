@@ -180,7 +180,7 @@ def test_catalog_reports_fetched_at_and_stale(client, paired_device):
 
 
 def test_models_refresh_invalidates_provider_and_cache(client, paired_device, api_db):
-    """`?refresh=true` clears the provider cache and the persisted catalog first."""
+    """`?refresh=true` refetches the provider and replaces the persisted catalog."""
     from app.providers.registry import ProviderRegistry
 
     class RefreshProvider:
@@ -218,6 +218,42 @@ def test_models_refresh_invalidates_provider_and_cache(client, paired_device, ap
         for row in api_db.execute("SELECT model_id FROM model_catalog").fetchall()
     ]
     assert cached_ids == ["fresh"]
+
+
+def test_models_refresh_failure_keeps_stale_catalog(client, paired_device, api_db):
+    """A failed `?refresh=true` must not delete the persisted catalog."""
+    from app.providers.registry import ProviderRegistry
+
+    class FailingRefreshProvider:
+        name = "stale_refresh"
+
+        def invalidate_cache(self) -> None:
+            pass
+
+        async def list_models(self):
+            raise ConnectionError("503 Upstream Provider Down")
+
+    cache = CatalogCache(db=api_db)
+    cache.set(
+        "stale_refresh",
+        [ModelInfo(provider="stale_refresh", id="cached_model_1", name="Cached Model")],
+        ttl_sec=3600,
+    )
+
+    registry = ProviderRegistry()
+    registry.register(FailingRefreshProvider())
+    client.app.state.providers = registry
+    headers = {"Authorization": f"Bearer {paired_device.token}"}
+
+    body = client.get("/v1/models?refresh=true", headers=headers).json()
+
+    assert [m["id"] for m in body["models"]] == ["cached_model_1"]
+    assert body["stale"] is True
+    persisted = [
+        row["model_id"]
+        for row in api_db.execute("SELECT model_id FROM model_catalog").fetchall()
+    ]
+    assert persisted == ["cached_model_1"]
 
 
 def test_catalog_snapshot_exposes_fetched_at_and_staleness(db):
