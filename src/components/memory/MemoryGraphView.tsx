@@ -56,6 +56,53 @@ function checkWebGLSupport(): boolean {
   }
 }
 
+type GraphObject = THREE.Object3D & {
+  geometry?: THREE.BufferGeometry;
+  material?: THREE.Material | THREE.Material[];
+};
+
+function disposeMaterial(material: THREE.Material): void {
+  // Textures hang off materials (map, emissiveMap, ...), not the scene graph.
+  for (const value of Object.values(material as unknown as Record<string, unknown>)) {
+    const texture = value as THREE.Texture | null;
+    if (
+      texture &&
+      typeof texture === 'object' &&
+      (texture as THREE.Texture).isTexture &&
+      typeof texture.dispose === 'function'
+    ) {
+      texture.dispose();
+    }
+  }
+  material.dispose();
+}
+
+/**
+ * Release every GPU resource the 3D graph owns. `WebGLRenderer.dispose()` alone
+ * leaves geometries, materials, and textures allocated, so repeated graph
+ * rebuilds leak memory until the Android WebView renderer is killed.
+ */
+export function disposeSceneGraph(scene: THREE.Scene | null): void {
+  if (!scene) return;
+  scene.traverse((object) => {
+    const node = object as GraphObject;
+    node.geometry?.dispose();
+    const material = node.material;
+    if (Array.isArray(material)) material.forEach(disposeMaterial);
+    else if (material) disposeMaterial(material);
+  });
+  scene.clear();
+}
+
+/** Drop the WebGL context and canvas; a renderer that never existed is a no-op. */
+export function disposeGraphRenderer(renderer: THREE.WebGLRenderer | null): void {
+  if (!renderer) return;
+  renderer.forceContextLoss?.();
+  renderer.dispose();
+  const canvas = renderer.domElement;
+  if (canvas?.parentNode) canvas.parentNode.removeChild(canvas);
+}
+
 export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {}) {
   const { client, online } = useCore();
   const providedDataRef = useRef(providedData);
@@ -256,11 +303,17 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
       renderer.setSize(width, height);
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-      container.innerHTML = '';
+      // Phones pay for every extra device pixel; 1.5 keeps the graph sharp
+      // without tripling the fragment work on a 1.875 dpr WebView.
+      const maxPixelRatio = width < 640 ? 1.5 : 2;
+      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPixelRatio));
+      container.replaceChildren();
       container.appendChild(renderer.domElement);
       rendererRef.current = renderer;
     } catch {
+      disposeSceneGraph(scene);
+      sceneRef.current = null;
+      cameraRef.current = null;
       setMode('2d');
       return;
     }
@@ -414,14 +467,24 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
 
     return () => {
       isRunning = false;
-      if (animFrameIdRef.current) cancelAnimationFrame(animFrameIdRef.current);
+      if (animFrameIdRef.current !== null) {
+        cancelAnimationFrame(animFrameIdRef.current);
+        animFrameIdRef.current = null;
+      }
       window.removeEventListener('resize', handleResize);
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
       renderer.domElement.removeEventListener('pointercancel', handlePointerCancel);
       controls.dispose();
-      renderer.dispose();
-      container.innerHTML = '';
+      controlsRef.current = null;
+      isFlyingRef.current = false;
+      nodeMeshesRef.current.clear();
+      disposeSceneGraph(scene);
+      sceneRef.current = null;
+      cameraRef.current = null;
+      rendererRef.current = null;
+      disposeGraphRenderer(renderer);
+      container.replaceChildren();
     };
   }, [mode, data.links]);
 
@@ -688,8 +751,11 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
   return (
     <div className="relative w-full rounded-2xl border border-[var(--card-border)] bg-[#0a0f1d] overflow-hidden text-slate-200">
       {/* Control Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 bg-[#0d1424] border-b border-slate-800/80">
-        <div className="flex items-center gap-2">
+      <div
+        data-testid="graph-header"
+        className="flex flex-col flex-wrap items-stretch justify-between gap-3 px-4 py-3 bg-[#0d1424] border-b border-slate-800/80 sm:flex-row sm:items-center"
+      >
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <span className="text-sm font-semibold tracking-wide text-potato-400">
             3D Knowledge Graph
           </span>
@@ -699,29 +765,31 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
           </span>
         </div>
 
-        {/* Search input */}
-        <div className="flex items-center gap-2">
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-2 sm:w-auto">
+          {/* Search input */}
           <input
             type="text"
             placeholder="Search nodes or IDs..."
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            className="text-xs px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700/70 focus:outline-none focus:border-potato-500 w-44 sm:w-56"
+            className="text-xs px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-700/70 focus:outline-none focus:border-potato-500 w-full min-w-0 sm:w-56"
           />
 
           {/* Mode Switcher */}
-          <div className="flex items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800">
+          <div className="flex shrink-0 items-center rounded-lg bg-slate-900 p-0.5 border border-slate-800">
             <button
+              type="button"
               onClick={() => setMode('3d')}
-              className={`px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
+              className={`shrink-0 px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
                 mode === '3d' ? 'bg-potato-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
               3D WebGL
             </button>
             <button
+              type="button"
               onClick={() => setMode('2d')}
-              className={`px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
+              className={`shrink-0 px-2.5 py-1 text-xs rounded-md font-medium transition-colors ${
                 mode === '2d' ? 'bg-potato-600 text-white shadow-sm' : 'text-slate-400 hover:text-slate-200'
               }`}
             >
@@ -736,15 +804,18 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
             aria-controls="graph-node-list"
             onClick={() => setNodeListOpen((open) => !open)}
             title="Browse and select nodes"
-            className="px-2 py-1.5 text-xs rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-slate-100 transition-colors"
+            className="shrink-0 px-2 py-1.5 text-xs rounded-lg bg-slate-900 border border-slate-800 text-slate-300 hover:text-slate-100 transition-colors"
           >
             ☰ Nodes
           </button>
 
           <button
-            onClick={loadGraph}
+            type="button"
+            data-testid="graph-reload"
+            aria-label="Reload graph"
             title="Reload graph"
-            className="p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
+            onClick={loadGraph}
+            className="shrink-0 p-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-400 hover:text-slate-200 transition-colors"
           >
             ↻
           </button>

@@ -1,6 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryGraphView } from './MemoryGraphView';
+import * as THREE from 'three';
+import {
+  MemoryGraphView,
+  disposeGraphRenderer,
+  disposeSceneGraph,
+} from './MemoryGraphView';
 import type { MemoryGraphData } from '@/lib/core/types';
 
 const mockGraphData: MemoryGraphData = {
@@ -113,6 +118,33 @@ describe('MemoryGraphView', () => {
     });
   });
 
+  it('keeps the header controls reachable on a 384px phone', async () => {
+    render(<MemoryGraphView />);
+
+    await waitFor(() => {
+      expect(screen.getByText('3D Knowledge Graph')).toBeInTheDocument();
+    });
+
+    // jsdom has no layout engine, so this asserts the structural classes that
+    // make the bar stack on phones rather than measured geometry.
+    const header = screen.getByTestId('graph-header');
+    expect(header).toHaveClass('flex-col', 'flex-wrap', 'sm:flex-row');
+
+    const search = screen.getByPlaceholderText('Search nodes or IDs...');
+    expect(search).toHaveClass('w-full', 'min-w-0', 'sm:w-56');
+
+    const nodeList = screen.getByTestId('toggle-node-list');
+    const reload = screen.getByTestId('graph-reload');
+    expect(nodeList).not.toHaveClass('hidden');
+    expect(reload).not.toHaveClass('hidden');
+    expect(nodeList).toHaveClass('shrink-0');
+    expect(reload).toHaveClass('shrink-0');
+    expect(screen.getByRole('button', { name: '3D WebGL' })).toHaveClass('shrink-0');
+    expect(screen.getByRole('button', { name: '2D Canvas' })).toHaveClass('shrink-0');
+
+    expect(screen.getByRole('button', { name: '☰ Nodes' })).toBeInTheDocument();
+  });
+
   it('switches between 3D WebGL and 2D Canvas views', async () => {
     render(<MemoryGraphView />);
 
@@ -150,7 +182,7 @@ describe('MemoryGraphView', () => {
       expect(screen.getByText('3D Knowledge Graph')).toBeInTheDocument();
     });
 
-    const reloadBtn = screen.getByTitle('Reload graph');
+    const reloadBtn = screen.getByTestId('graph-reload');
     fireEvent.click(reloadBtn);
 
     expect(mocks.getMemoryGraph).toHaveBeenCalledTimes(2);
@@ -280,5 +312,59 @@ describe('MemoryGraphView', () => {
     expect(drawer).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /stop using this memory/i })).toBeInTheDocument();
     expect(screen.getByText(/stays saved/i)).toBeInTheDocument();
+  });
+
+  // jsdom cannot create a WebGL context, so the renderer itself is faked while
+  // the scene objects are real THREE objects. This exercises the disposal helper
+  // without pretending to cover GPU behavior.
+  it('disposes every scene geometry, material, and material texture', () => {
+    const scene = new THREE.Scene();
+    const geometry = new THREE.SphereGeometry(1, 4, 4);
+    const material = new THREE.MeshStandardMaterial();
+    const texture = new THREE.Texture();
+    material.map = texture;
+    scene.add(new THREE.Mesh(geometry, material));
+
+    const lineGeometry = new THREE.BufferGeometry();
+    const lineMaterial = new THREE.LineBasicMaterial();
+    scene.add(new THREE.LineSegments(lineGeometry, lineMaterial));
+
+    const disposeGeometry = vi.spyOn(geometry, 'dispose');
+    const disposeMaterial = vi.spyOn(material, 'dispose');
+    const disposeTexture = vi.spyOn(texture, 'dispose');
+    const disposeLineGeometry = vi.spyOn(lineGeometry, 'dispose');
+    const disposeLineMaterial = vi.spyOn(lineMaterial, 'dispose');
+
+    disposeSceneGraph(scene);
+
+    expect(disposeGeometry).toHaveBeenCalledTimes(1);
+    expect(disposeMaterial).toHaveBeenCalledTimes(1);
+    expect(disposeTexture).toHaveBeenCalledTimes(1);
+    expect(disposeLineGeometry).toHaveBeenCalledTimes(1);
+    expect(disposeLineMaterial).toHaveBeenCalledTimes(1);
+    expect(scene.children).toHaveLength(0);
+
+    // A renderer that was never created (or an empty scene) must be a no-op.
+    expect(() => disposeSceneGraph(null)).not.toThrow();
+  });
+
+  it('force-releases an existing renderer and removes its canvas', () => {
+    const container = document.createElement('div');
+    const canvas = document.createElement('canvas');
+    container.appendChild(canvas);
+
+    const renderer = {
+      domElement: canvas,
+      forceContextLoss: vi.fn(),
+      dispose: vi.fn(),
+    } as unknown as THREE.WebGLRenderer;
+
+    expect(() => disposeGraphRenderer(null)).not.toThrow();
+    disposeGraphRenderer(renderer);
+
+    expect(renderer.forceContextLoss).toHaveBeenCalledTimes(1);
+    expect(renderer.dispose).toHaveBeenCalledTimes(1);
+    expect(canvas.parentNode).toBeNull();
+    expect(container).toBeEmptyDOMElement();
   });
 });

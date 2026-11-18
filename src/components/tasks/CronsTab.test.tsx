@@ -1,4 +1,12 @@
-import { cleanup, createEvent, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import {
+  cleanup,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CronsTab } from './tabs/CronsTab';
 import type { JobInfo, JobRunInfo } from '@/lib/core/types';
@@ -54,7 +62,7 @@ describe('CronsTab', () => {
   it('toggles, runs, and opens history for a job', async () => {
     const props = renderTab();
 
-    fireEvent.click(screen.getByRole('switch', { name: /enabled/i }));
+    fireEvent.click(screen.getByRole('switch', { name: /morning digest/i }));
     expect(props.onUpdate).toHaveBeenCalledWith('j1', { enabled: false });
 
     fireEvent.click(screen.getByText('Run now'));
@@ -70,9 +78,12 @@ describe('CronsTab', () => {
     expect(screen.getByText(/0 8 \* \* \*/)).toBeInTheDocument();
     expect(screen.getByText(/UTC/)).toBeInTheDocument();
     expect(screen.getByText('Disabled')).toBeInTheDocument();
-    expect(screen.getByRole('switch', { name: /enabled/i })).toHaveAttribute(
+    expect(screen.getByRole('switch', { name: /morning digest/i })).toHaveAttribute(
       'aria-checked',
       'false'
+    );
+    expect(screen.getByRole('switch', { name: /morning digest/i })).toHaveAccessibleName(
+      /disabled/i
     );
     expect(screen.getByText(/boom/)).toBeInTheDocument();
   });
@@ -184,7 +195,7 @@ describe('CronsTab', () => {
   it('shows action failures without hiding the job', async () => {
     const onUpdate = vi.fn().mockRejectedValue(new Error('lease busy'));
     renderTab({ onUpdate });
-    fireEvent.click(screen.getByRole('switch', { name: /enabled/i }));
+    fireEvent.click(screen.getByRole('switch', { name: /morning digest/i }));
     expect(await screen.findByTestId('crons-action-error')).toHaveTextContent(/lease busy/i);
     expect(screen.getByText('Morning digest')).toBeInTheDocument();
   });
@@ -204,5 +215,84 @@ describe('CronsTab', () => {
     fireEvent.click(screen.getByRole('button', { name: /preview next runs/i }));
     expect(await screen.findByTestId('cron-preview')).toHaveTextContent('a');
     expect(onPreview).toHaveBeenCalledWith('0 8 * * *', 'UTC');
+  });
+
+  it('gives the switch a 44px tap target around a 40x20 visual track', () => {
+    renderTab();
+    const toggle = screen.getByTestId('job-toggle-j1');
+    const track = within(toggle).getByTestId('job-toggle-track-j1');
+
+    expect(toggle.tagName).toBe('BUTTON');
+    expect(toggle).toHaveAttribute('type', 'button');
+    expect(toggle).toHaveAttribute('role', 'switch');
+    // The whole 44x44 area is tappable; the visual track stays 40x20.
+    expect(toggle).toHaveClass('h-11', 'w-11', 'touch-manipulation');
+    expect(track).toHaveClass('w-10', 'h-5');
+    expect(toggle).not.toHaveClass('overflow-hidden');
+  });
+
+  it('calls onUpdate from the switch and the text action', async () => {
+    const props = renderTab();
+
+    fireEvent.click(screen.getByTestId('job-toggle-j1'));
+    await waitFor(() => {
+      expect(props.onUpdate).toHaveBeenCalledWith('j1', { enabled: false });
+    });
+
+    const textAction = screen.getByRole('button', { name: /^disable$/i });
+    expect(textAction).toHaveAttribute('type', 'button');
+    fireEvent.click(textAction);
+    await waitFor(() => {
+      expect(props.onUpdate).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it('offers Enable for a disabled job and calls the same handler', async () => {
+    const props = renderTab({ jobs: [{ ...job, enabled: false }] });
+    expect(screen.queryByRole('button', { name: /^disable$/i })).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /^enable$/i }));
+    await waitFor(() => {
+      expect(props.onUpdate).toHaveBeenCalledWith('j1', { enabled: true });
+    });
+  });
+
+  it('blocks a second toggle while the first update is pending', async () => {
+    let resolveUpdate: (() => void) | undefined;
+    const onUpdate = vi.fn().mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveUpdate = resolve;
+        })
+    );
+    renderTab({ onUpdate });
+
+    fireEvent.click(screen.getByTestId('job-toggle-j1'));
+    fireEvent.click(screen.getByRole('button', { name: /^disable$/i }));
+
+    expect(onUpdate).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('job-toggle-j1')).toBeDisabled();
+    expect(screen.getByRole('button', { name: /^disable$/i })).toBeDisabled();
+
+    resolveUpdate?.();
+    await waitFor(() => {
+      expect(screen.getByTestId('job-toggle-j1')).not.toBeDisabled();
+    });
+    expect(onUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  it('never submits the dialog form from a card toggle', async () => {
+    const props = renderTab();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.querySelector('form')).toBeNull();
+
+    fireEvent.click(screen.getByTestId('job-toggle-j1'));
+
+    await waitFor(() => {
+      expect(props.onUpdate).toHaveBeenCalledTimes(1);
+    });
+    expect(props.onCreate).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(document.querySelector('form')).toBeNull();
   });
 });
