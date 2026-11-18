@@ -131,6 +131,33 @@ def test_build_memory_graph_from_sqlite(db):
     assert supersedes_links[0]["target"] == m1.id
 
 
+def test_graph_includes_memory_status(db):
+    svc = MemoryService(db)
+    m = svc.add(
+        "u1", "e1", "fact", "Alex likes tea", "user", None, 0.9, "global", "normal", True
+    )
+    svc.retract(m.id)
+    graph = build_memory_graph(db=db)
+    node = next(n for n in graph["nodes"] if n["id"] == m.id)
+    assert node["status"] == "retracted"
+
+
+def test_graph_defaults_json_and_synthetic_nodes_to_active(tmp_path: Path):
+    links_file = tmp_path / "links.json"
+    links_file.write_text(
+        json.dumps(
+            {
+                "nodes": [{"id": "node_1", "title": "Node 1", "type": "decision"}],
+                "edges": [{"source": "node_1", "target": "node_missing"}],
+            }
+        )
+    )
+    graph = build_memory_graph(db=None, links_path=links_file)
+    nodes = {n["id"]: n for n in graph["nodes"]}
+    assert nodes["node_1"]["status"] == "active"
+    assert nodes["node_missing"]["status"] == "active"
+
+
 def test_memory_graph_api_auth(client):
     res = client.get("/v1/memory/graph")
     assert res.status_code == 401

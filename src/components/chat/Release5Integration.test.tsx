@@ -25,6 +25,7 @@ const mockGraphData: MemoryGraphData = {
       confidence: 1.0,
       degree: 2,
       project: 'projects/Anveshak',
+      status: 'active',
     },
     {
       id: 'node_vision',
@@ -34,6 +35,7 @@ const mockGraphData: MemoryGraphData = {
       confidence: 0.95,
       degree: 1,
       project: 'projects/Anveshak',
+      status: 'active',
     },
     {
       id: 'node_dag',
@@ -43,6 +45,7 @@ const mockGraphData: MemoryGraphData = {
       confidence: 0.9,
       degree: 1,
       project: 'projects/Anveshak',
+      status: 'active',
     },
   ],
   links: [

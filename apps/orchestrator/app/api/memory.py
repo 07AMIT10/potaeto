@@ -72,6 +72,7 @@ class GraphNodeResponse(BaseModel):
     confidence: float
     degree: int
     project: str
+    status: str
 
 
 class GraphLinkResponse(BaseModel):
