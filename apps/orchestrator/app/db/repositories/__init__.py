@@ -8,6 +8,7 @@ from app.db.repositories.base import BaseRepo, new_id
 from app.db.repositories.conversations import Conversation, ConversationRepo
 from app.db.repositories.devices import Device, DeviceRepo
 from app.db.repositories.entities import Entity, EntityRepo
+from app.db.repositories.job_runs import JobRun, JobRunRepo
 from app.db.repositories.jobs import Job, JobRepo
 from app.db.repositories.memories import Memory, MemoryRepo
 from app.db.repositories.messages import Message, MessageRepo
@@ -37,6 +38,8 @@ __all__ = [
     "EntityRepo",
     "Job",
     "JobRepo",
+    "JobRun",
+    "JobRunRepo",
     "Memory",
     "MemoryRepo",
     "Message",
