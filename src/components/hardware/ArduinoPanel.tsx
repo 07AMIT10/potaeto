@@ -2,15 +2,38 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { CoreClient } from '@/lib/core/client';
-import type { HardwareStatus, TelemetryData } from '@/lib/core/types';
+import type {
+  HardwareStatus,
+  TelemetryAlert,
+  TelemetryData,
+  TelemetryHistory,
+  TelemetryWindow,
+} from '@/lib/core/types';
 import { coreBaseUrl, useCore } from '@/components/providers/CoreProvider';
 import { ColorPicker } from './ColorPicker';
+import { TelemetryChart } from './TelemetryChart';
 
 export interface ArduinoPanelProps {
   client?: CoreClient;
   pollIntervalMs?: number;
   className?: string;
 }
+
+const HISTORY_FIELDS = ['temp', 'hum', 'press', 'light', 'sound', 'prox'];
+
+const WINDOW_SECONDS: Record<TelemetryWindow, number> = {
+  '5m': 5 * 60,
+  '1h': 60 * 60,
+  '24h': 24 * 60 * 60,
+  '7d': 7 * 24 * 60 * 60,
+};
+
+const WINDOW_BUCKETS: Record<TelemetryWindow, number> = {
+  '5m': 5,
+  '1h': 10,
+  '24h': 60,
+  '7d': 600,
+};
 
 type ConnectionPhase = 'connected' | 'handshaking' | 'error' | 'disconnected';
 
@@ -78,6 +101,11 @@ export function ArduinoPanel({
 
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [status, setStatus] = useState<HardwareStatus | null>(null);
+  const [history, setHistory] = useState<TelemetryHistory | null>(null);
+  const [alerts, setAlerts] = useState<TelemetryAlert[]>([]);
+  const [window, setWindow] = useState<TelemetryWindow>('1h');
+  const [historyLoading, setHistoryLoading] = useState<boolean>(true);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
   const [lastRefreshed, setLastRefreshed] = useState<Date | null>(null);
@@ -119,6 +147,45 @@ export function ArduinoPanel({
     }, pollIntervalMs);
     return () => clearInterval(interval);
   }, [fetchTelemetry, pollIntervalMs]);
+
+  const fetchHistory = useCallback(async () => {
+    if (typeof client.getTelemetryHistory !== 'function') {
+      setHistoryLoading(false);
+      return;
+    }
+    setHistoryLoading(true);
+    try {
+      const until = Math.floor(Date.now() / 1000);
+      const next = await client.getTelemetryHistory({
+        since: until - WINDOW_SECONDS[window],
+        until,
+        fields: HISTORY_FIELDS,
+        bucket: WINDOW_BUCKETS[window],
+      });
+      setHistory(next);
+      setHistoryError(null);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : 'Failed to fetch telemetry history');
+    } finally {
+      setHistoryLoading(false);
+    }
+
+    if (typeof client.getAlertHistory === 'function') {
+      try {
+        setAlerts(await client.getAlertHistory());
+      } catch {
+        // Alerts are supplementary; never fail the chart because of them.
+      }
+    }
+  }, [client, window]);
+
+  useEffect(() => {
+    void fetchHistory();
+    const interval = setInterval(() => {
+      void fetchHistory();
+    }, 30000);
+    return () => clearInterval(interval);
+  }, [fetchHistory]);
 
   const isConnected = status?.connected ?? telemetry?.connected ?? false;
   const phase = connectionPhase(status, telemetry);
@@ -193,6 +260,16 @@ export function ArduinoPanel({
           ⚠️ {error}
         </div>
       )}
+
+      <TelemetryChart
+        points={history?.points ?? []}
+        fields={history?.fields?.length ? history.fields : HISTORY_FIELDS}
+        window={window}
+        onWindowChange={setWindow}
+        alerts={alerts}
+        loading={historyLoading}
+        error={historyError}
+      />
 
       {/* Telemetry Sensor Cards Grid */}
       <div>

@@ -60,6 +60,8 @@ const mockStatusFirmwareError: HardwareStatus = {
 const mocks = vi.hoisted(() => ({
   getTelemetry: vi.fn(),
   getHardwareStatus: vi.fn(),
+  getTelemetryHistory: vi.fn(),
+  getAlertHistory: vi.fn(),
   setLedColor: vi.fn(),
 }));
 
@@ -68,6 +70,8 @@ vi.mock('@/components/providers/CoreProvider', () => ({
     client: {
       getTelemetry: mocks.getTelemetry,
       getHardwareStatus: mocks.getHardwareStatus,
+      getTelemetryHistory: mocks.getTelemetryHistory,
+      getAlertHistory: mocks.getAlertHistory,
       setLedColor: mocks.setLedColor,
     },
     online: true,
@@ -78,10 +82,21 @@ vi.mock('@/components/providers/CoreProvider', () => ({
 beforeEach(() => {
   mocks.getTelemetry.mockReset();
   mocks.getHardwareStatus.mockReset();
+  mocks.getTelemetryHistory.mockReset();
+  mocks.getAlertHistory.mockReset();
   mocks.setLedColor.mockReset();
 
   mocks.getTelemetry.mockResolvedValue(mockTelemetryConnected);
   mocks.getHardwareStatus.mockResolvedValue(mockStatusConnected);
+  mocks.getTelemetryHistory.mockResolvedValue({
+    points: [],
+    fields: ['temp'],
+    bucket: 10,
+    since: 0,
+    until: 0,
+    ok: true,
+  });
+  mocks.getAlertHistory.mockResolvedValue([]);
   mocks.setLedColor.mockResolvedValue({ ok: true, acked: true });
 });
 
@@ -144,6 +159,26 @@ describe('ArduinoPanel', () => {
       );
     });
     expect(screen.getByTestId('hardware-last-error')).toHaveTextContent(/handshake failed/i);
+  });
+
+  it('renders telemetry history from the core', async () => {
+    mocks.getTelemetryHistory.mockResolvedValue({
+      points: [
+        { t: 1760000000, values: { temp: 24.1 } },
+        { t: 1760000010, values: { temp: 24.6 } },
+      ],
+      fields: ['temp'],
+      bucket: 10,
+      since: 1759996400,
+      until: 1760000000,
+      ok: true,
+    });
+    render(<ArduinoPanel pollIntervalMs={60000} />);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('telemetry-chart-line-temp')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('telemetry-window-1h')).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('disables LED apply when disconnected', async () => {
