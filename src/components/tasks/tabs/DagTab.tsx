@@ -125,7 +125,7 @@ export function DagTab({
         </div>
       )}
 
-      {!loading && definitions.length === 0 && (
+      {!loading && !error && definitions.length === 0 && (
         <div
           className="card p-4 space-y-3 text-center text-xs text-[var(--muted)]"
           data-testid="dag-empty"

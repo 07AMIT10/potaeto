@@ -95,6 +95,44 @@ describe('TelemetryChart', () => {
     expect(screen.getByTestId('telemetry-alert-marker-temp-0')).toBeInTheDocument();
   });
 
+  it('maps raw alert metrics onto canonical chart fields', () => {
+    render(
+      <TelemetryChart
+        points={points}
+        fields={['temp']}
+        window="1h"
+        onWindowChange={vi.fn()}
+        alerts={[
+          { field: 'temperature', t: 1760000020, message: 'High ambient temperature' },
+          { field: 'cpu_temp', t: 1760000010, message: 'Critical host CPU temperature' },
+        ]}
+      />,
+    );
+
+    expect(screen.getByTestId('telemetry-alert-marker-temp-0')).toBeInTheDocument();
+    expect(screen.getByTestId('telemetry-alert-marker-temp-1')).toBeInTheDocument();
+  });
+
+  it('drops alerts outside the visible window instead of clamping them to an edge', () => {
+    render(
+      <TelemetryChart
+        points={points}
+        fields={['temp']}
+        window="1h"
+        onWindowChange={vi.fn()}
+        alerts={[
+          { field: 'temp', t: 1760000020, message: 'Inside window' },
+          { field: 'temperature', t: 1, message: 'Ancient alert' },
+          { field: 'temp', t: 1760099999, message: 'Future alert' },
+        ]}
+      />,
+    );
+
+    expect(screen.getByTestId('telemetry-alert-marker-temp-0')).toBeInTheDocument();
+    expect(screen.queryByTestId('telemetry-alert-marker-temp-1')).toBeNull();
+    expect(screen.queryByTestId('telemetry-alert-marker-temp-2')).toBeNull();
+  });
+
   it('exposes an accessible summary', () => {
     render(
       <TelemetryChart points={points} fields={['temp']} window="1h" onWindowChange={vi.fn()} />,

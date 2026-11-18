@@ -636,6 +636,16 @@ export class CoreClient {
     return this.requestJson<TaskSummary[]>(`/v1/tasks${qs ? `?${qs}` : ''}`);
   }
 
+  /**
+   * Fetch a single background task run.
+   *
+   * Used as the polling fallback when the task SSE stream drops before a
+   * terminal event, so the UI never stays "running" forever.
+   */
+  async getTask(taskId: string): Promise<TaskSummary> {
+    return this.requestJson<TaskSummary>(`/v1/tasks/${encodeURIComponent(taskId)}`);
+  }
+
   /** List stored visual DAG workflow definitions. */
   async listDagWorkflows(): Promise<DagWorkflowDefinition[]> {
     return this.requestJson<DagWorkflowDefinition[]>('/v1/workflows/dag');

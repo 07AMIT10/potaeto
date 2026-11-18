@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CoreClient } from '@/lib/core/client';
 import type {
   ApprovalRequest,
@@ -43,6 +43,15 @@ const TABS: Array<{ key: TabKey; label: string }> = [
   { key: 'crons', label: '⏰ Crons & Timers' },
 ];
 
+/** Poll interval for the DAG run fallback when the SSE stream drops. */
+const DAG_POLL_INTERVAL_MS = 5000;
+
+const TERMINAL_DAG_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error']);
+
+function isTerminalDagStatus(status: string | null | undefined): boolean {
+  return typeof status === 'string' && TERMINAL_DAG_STATUSES.has(status.toLowerCase());
+}
+
 export function TaskWorkflowDrawer({
   isOpen,
   onClose,
@@ -56,7 +65,12 @@ export function TaskWorkflowDrawer({
   } catch {
     fallbackClient = null;
   }
-  const client = propClient || fallbackClient || new CoreClient({ baseUrl: coreBaseUrl() });
+  // A stable client identity keeps polling/stream effects from restarting on
+  // every render when the provider is absent (e.g. isolated tests).
+  const client = useMemo(
+    () => propClient || fallbackClient || new CoreClient({ baseUrl: coreBaseUrl() }),
+    [propClient, fallbackClient]
+  );
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const sheetRef = useRef<HTMLElement | null>(null);
@@ -88,6 +102,16 @@ export function TaskWorkflowDrawer({
   const [dagError, setDagError] = useState<string | null>(null);
   const [dagTask, setDagTask] = useState<TaskRun | null>(null);
   const dagUnsubscribeRef = useRef<(() => void) | null>(null);
+  /** Task id the current SSE subscription belongs to (used to relink). */
+  const dagSubscribedTaskRef = useRef<string | null>(null);
+  /** Set as soon as a terminal event arrives so polling stops chasing it. */
+  const dagTerminalRef = useRef(false);
+  /** Render-free mirror of `dagRunning` for effects that must not restart. */
+  const dagRunningRef = useRef(false);
+  /** Latest selected definition id, readable from async fetch callbacks. */
+  const activeDagIdRef = useRef<string | null>(null);
+  /** True while a nested crons dialog owns Escape/focus. */
+  const nestedDialogOpenRef = useRef(false);
 
   // Swarm coordinator status
   const [swarmStatus, setSwarmStatus] = useState<SwarmStatus | null>(null);
@@ -105,6 +129,33 @@ export function TaskWorkflowDrawer({
       prev.map((n) => (n.id === nodeId ? { ...n, position: newPos } : n))
     );
   };
+
+  const resetDagRunState = useCallback(() => {
+    dagUnsubscribeRef.current?.();
+    dagUnsubscribeRef.current = null;
+    dagSubscribedTaskRef.current = null;
+    dagTerminalRef.current = false;
+    setSelectedNode(null);
+    setDagTask(null);
+    setDagRunning(false);
+  }, []);
+
+  const applyDagDefinition = useCallback((definition: DagWorkflowDefinition | null) => {
+    setDagNodes(definition?.dag?.nodes ?? []);
+    setDagEdges(definition?.dag?.edges ?? []);
+  }, []);
+
+  /** Explicit definition switch: reset the previous run and load its canvas. */
+  const selectDag = useCallback(
+    (id: string) => {
+      if (id === activeDagId) return;
+      resetDagRunState();
+      setActiveDagId(id);
+      activeDagIdRef.current = id;
+      applyDagDefinition(dagDefinitions.find((item) => item.id === id) ?? null);
+    },
+    [activeDagId, dagDefinitions, resetDagRunState, applyDagDefinition]
+  );
 
   // 1. Fetch monitor status, telemetry, and the real background task list
   const fetchStatus = useCallback(async () => {
@@ -165,6 +216,8 @@ export function TaskWorkflowDrawer({
           dialog.setAttribute('open', '');
         }
       }
+      // Always start at the header/tabs, never at a stale scroll position.
+      sheetRef.current?.scrollTo?.({ top: 0, left: 0 });
     } else {
       if (dialog.open) {
         if (typeof dialog.close === 'function') {
@@ -183,17 +236,27 @@ export function TaskWorkflowDrawer({
     }
   };
 
-  // 4. Close on Escape
+  // 4. Close on Escape, unless a nested dialog (cron create/edit) is open.
+  const handleNestedDialogChange = useCallback((open: boolean) => {
+    nestedDialogOpenRef.current = open;
+  }, []);
+
   const handleDialogCancel = (e: React.SyntheticEvent) => {
     e.preventDefault();
+    if (nestedDialogOpenRef.current) return;
     onClose();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
+    if (e.key !== 'Escape') return;
+    if (nestedDialogOpenRef.current) {
+      // The nested dialog handles its own Escape; never let it bubble out.
       e.preventDefault();
-      onClose();
+      e.stopPropagation();
+      return;
     }
+    e.preventDefault();
+    onClose();
   };
 
   // 5. Load the real workflow catalog from the core
@@ -223,24 +286,33 @@ export function TaskWorkflowDrawer({
     setDagLoading(true);
     try {
       const definitions = await client.listDagWorkflows();
+      const currentId = activeDagIdRef.current;
+      const nextId =
+        currentId && definitions.some((definition) => definition.id === currentId)
+          ? currentId
+          : definitions[0]?.id ?? null;
+
       setDagDefinitions(definitions);
       setDagError(null);
-      setActiveDagId((current) => {
-        if (current && definitions.some((definition) => definition.id === current)) {
-          return current;
-        }
-        return definitions[0]?.id ?? null;
-      });
+
+      // Only a real selection change resets run state; a same-DAG refetch
+      // leaves a live `dagRunning`/`dagTask` and its stream alone.
+      if (nextId !== currentId) {
+        resetDagRunState();
+        setActiveDagId(nextId);
+        activeDagIdRef.current = nextId;
+        applyDagDefinition(definitions.find((definition) => definition.id === nextId) ?? null);
+      }
     } catch (err) {
-      setDagDefinitions([]);
-      setActiveDagId(null);
+      // Keep the last known definitions/selection (and any live run) on a
+      // failed refresh; surface the error instead of pretending it is empty.
       setDagError(
         err instanceof Error ? err.message : 'Failed to load DAG workflow definitions'
       );
     } finally {
       setDagLoading(false);
     }
-  }, [client]);
+  }, [client, resetDagRunState, applyDagDefinition]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -331,87 +403,175 @@ export function TaskWorkflowDrawer({
   const handlePreviewSchedule = (schedule: string, timezone: string) =>
     client.previewSchedule(schedule, timezone);
 
-  // Keep the editable canvas in sync with the selected stored definition.
   useEffect(() => {
-    const definition = dagDefinitions.find((item) => item.id === activeDagId) ?? null;
+    dagRunningRef.current = dagRunning;
+  }, [dagRunning]);
+
+  useEffect(() => {
+    activeDagIdRef.current = activeDagId;
+  }, [activeDagId]);
+
+  // A definition refetch must never reset a live run: only a real selection
+  // change (handled in `selectDag`/`fetchDags`) or a new run clears the run
+  // state. While idle, adopt the refreshed canonical nodes/edges.
+  useEffect(() => {
+    if (dagRunningRef.current) return;
+    const definition = dagDefinitions.find((item) => item.id === activeDagIdRef.current) ?? null;
     setDagNodes(definition?.dag?.nodes ?? []);
     setDagEdges(definition?.dag?.edges ?? []);
-    setSelectedNode(null);
-    setDagTask(null);
-    setDagRunning(false);
-  }, [activeDagId, dagDefinitions]);
+  }, [dagDefinitions]);
+
+  // Once a run reaches a terminal state, drop its stream.
+  useEffect(() => {
+    if (dagRunning) return;
+    dagUnsubscribeRef.current?.();
+    dagUnsubscribeRef.current = null;
+    dagSubscribedTaskRef.current = null;
+  }, [dagRunning]);
 
   useEffect(
     () => () => {
       dagUnsubscribeRef.current?.();
       dagUnsubscribeRef.current = null;
+      dagSubscribedTaskRef.current = null;
     },
     []
   );
 
-  const handleTaskEvent = (event: unknown) => {
-    const payload = event as {
-      type?: string;
-      step_key?: string;
-      data?: Record<string, unknown>;
-    };
-    const stepKey = payload.step_key ?? (payload.data?.step_key as string | undefined);
+  const markDagTerminal = useCallback(() => {
+    dagTerminalRef.current = true;
+    setDagRunning(false);
+  }, []);
 
-    if (payload.type === 'step_progress' && stepKey) {
-      setDagNodes((prev) =>
-        prev.map((node) => {
-          if (node.id === stepKey || node.label === stepKey) {
-            return { ...node, status: 'running' };
-          }
-          if (node.status === 'running') {
-            return { ...node, status: 'completed' };
-          }
-          return node;
-        })
-      );
-      setDagTask((prev) => (prev ? { ...prev, status: 'running' } : prev));
-      return;
-    }
+  const handleTaskEvent = useCallback(
+    (event: unknown) => {
+      const payload = event as {
+        type?: string;
+        step_key?: string;
+        data?: Record<string, unknown>;
+      };
+      const stepKey = payload.step_key ?? (payload.data?.step_key as string | undefined);
 
-    if (payload.type === 'task_completed') {
-      setDagNodes((prev) => prev.map((node) => ({ ...node, status: 'completed' })));
-      setDagTask((prev) => (prev ? { ...prev, status: 'completed', progress: 100 } : prev));
-      setDagRunning(false);
-      return;
-    }
+      if (payload.type === 'step_progress' && stepKey) {
+        setDagNodes((prev) =>
+          prev.map((node) => {
+            if (node.id === stepKey || node.label === stepKey) {
+              return { ...node, status: 'running' };
+            }
+            if (node.status === 'running') {
+              return { ...node, status: 'completed' };
+            }
+            return node;
+          })
+        );
+        setDagTask((prev) => (prev ? { ...prev, status: 'running' } : prev));
+        return;
+      }
 
-    if (payload.type === 'task_failed') {
-      setDagNodes((prev) =>
-        prev.map((node) => (node.status === 'running' ? { ...node, status: 'failed' } : node))
-      );
-      setDagTask((prev) => (prev ? { ...prev, status: 'failed' } : prev));
-      setDagRunning(false);
-      return;
-    }
+      if (payload.type === 'task_completed') {
+        setDagNodes((prev) => prev.map((node) => ({ ...node, status: 'completed' })));
+        setDagTask((prev) => (prev ? { ...prev, status: 'completed', progress: 100 } : prev));
+        markDagTerminal();
+        return;
+      }
 
-    if (payload.type === 'task_cancelled') {
-      setDagTask((prev) => (prev ? { ...prev, status: 'cancelled' } : prev));
-      setDagRunning(false);
-    }
-  };
+      if (payload.type === 'task_failed') {
+        setDagNodes((prev) =>
+          prev.map((node) => (node.status === 'running' ? { ...node, status: 'failed' } : node))
+        );
+        setDagTask((prev) => (prev ? { ...prev, status: 'failed' } : prev));
+        markDagTerminal();
+        return;
+      }
+
+      if (payload.type === 'task_cancelled') {
+        setDagTask((prev) => (prev ? { ...prev, status: 'cancelled' } : prev));
+        markDagTerminal();
+      }
+    },
+    [markDagTerminal]
+  );
+
+  const subscribeToDag = useCallback(
+    (taskId: string) => {
+      dagUnsubscribeRef.current?.();
+      dagSubscribedTaskRef.current = taskId;
+      dagUnsubscribeRef.current = client.subscribeTask(taskId, handleTaskEvent);
+    },
+    [client, handleTaskEvent]
+  );
 
   const runDag = async () => {
     if (!activeDagId) return;
     dagUnsubscribeRef.current?.();
     dagUnsubscribeRef.current = null;
+    dagSubscribedTaskRef.current = null;
+    dagTerminalRef.current = false;
     setDagRunning(true);
     setDagTask(null);
     setDagError(null);
     try {
       const task = await client.executeDagWorkflow(activeDagId);
       setDagTask(task);
-      dagUnsubscribeRef.current = client.subscribeTask(task.id, handleTaskEvent);
+      subscribeToDag(task.id);
       void fetchStatus();
     } catch (err) {
       setDagRunning(false);
       setDagError(err instanceof Error ? err.message : 'Failed to execute the DAG workflow');
     }
   };
+
+  // Relink the event stream if the task survived a definition refetch (or the
+  // initial subscribe raced the task row).
+  useEffect(() => {
+    if (!isOpen || !dagRunning || !dagTask) return;
+    if (dagSubscribedTaskRef.current === dagTask.id && dagUnsubscribeRef.current) return;
+    subscribeToDag(dagTask.id);
+  }, [isOpen, dagRunning, dagTask, subscribeToDag]);
+
+  const dagPollTaskId = dagTask?.id ?? null;
+
+  // Poll fallback: a dropped SSE stream must not leave the Run button disabled
+  // forever with dagRunning stuck true.
+  useEffect(() => {
+    if (!isOpen || !dagRunning || !dagPollTaskId) return;
+    if (typeof client.getTask !== 'function') return;
+    let cancelled = false;
+
+    const poll = async () => {
+      if (cancelled || dagTerminalRef.current) return;
+      try {
+        const latest = await client.getTask(dagPollTaskId);
+        if (cancelled || dagTerminalRef.current) return;
+        setDagTask((prev) =>
+          prev && prev.id === dagPollTaskId
+            ? { ...prev, status: latest.status, progress: latest.progress ?? prev.progress }
+            : prev
+        );
+        if (!isTerminalDagStatus(latest.status)) return;
+        const completed = latest.status.toLowerCase() === 'completed';
+        setDagNodes((prev) =>
+          prev.map((node) =>
+            completed
+              ? { ...node, status: 'completed' }
+              : node.status === 'running'
+                ? { ...node, status: 'failed' }
+                : node
+          )
+        );
+        markDagTerminal();
+      } catch {
+        // The stream may still deliver; retry on the next tick.
+      }
+    };
+
+    void poll();
+    const interval = setInterval(() => void poll(), DAG_POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, [isOpen, dagRunning, dagPollTaskId, client, markDagTerminal]);
 
   const createStarterDag = async () => {
     try {
@@ -425,7 +585,10 @@ export function TaskWorkflowDrawer({
         edges: [{ id: 'e1', source: 'start', target: 'finish' }],
       });
       setDagDefinitions((prev) => [created, ...prev]);
+      resetDagRunState();
       setActiveDagId(created.id);
+      activeDagIdRef.current = created.id;
+      applyDagDefinition(created);
       setDagError(null);
     } catch (err) {
       setDagError(
@@ -525,8 +688,17 @@ export function TaskWorkflowDrawer({
         data-testid="drawer-sheet"
         aria-label="Executive Center Sheet"
       >
+          {/*
+            Header + tabs share one sticky block: on a phone the sheet is the
+            only scroll container, so both rows must stay pinned or a reopened
+            drawer can start scrolled past the tab bar.
+          */}
+          <div
+            data-testid="drawer-sticky-header"
+            className="sticky top-0 z-20 shrink-0 bg-[var(--card)]/95 backdrop-blur-md"
+          >
           {/* Header with Safe Area Padding */}
-          <div className="pt-[max(2.5rem,env(safe-area-inset-top,2.5rem))] pb-3.5 px-4 sm:px-6 border-b border-[var(--card-border)] bg-[var(--card)]/95 backdrop-blur-md sticky top-0 z-10 flex items-center justify-between gap-3">
+          <div className="pt-[max(2.5rem,env(safe-area-inset-top,2.5rem))] pb-3.5 px-4 sm:px-6 border-b border-[var(--card-border)] flex items-center justify-between gap-3">
             <div className="space-y-0.5">
               <div className="flex items-center gap-2">
                 <span className="text-xl">🥔</span>
@@ -584,6 +756,7 @@ export function TaskWorkflowDrawer({
               </button>
             ))}
           </div>
+          </div>
 
           {/* Single vertical scroll body with safe-area bottom padding */}
           <div className="flex-1 p-4 sm:p-5 pb-[max(2.5rem,env(safe-area-inset-bottom,2rem))] space-y-6">
@@ -624,7 +797,7 @@ export function TaskWorkflowDrawer({
                 loading={dagLoading}
                 error={dagError}
                 running={dagRunning}
-                onSelect={setActiveDagId}
+                onSelect={selectDag}
                 onNodeClick={setSelectedNode}
                 onNodeMove={handleNodeMove}
                 onExecute={() => void runDag()}
@@ -655,6 +828,7 @@ export function TaskWorkflowDrawer({
                 onLoadRuns={handleLoadJobRuns}
                 onRefresh={() => void fetchJobs()}
                 onPreview={handlePreviewSchedule}
+                onNestedDialogChange={handleNestedDialogChange}
               />
             )}
           </div>

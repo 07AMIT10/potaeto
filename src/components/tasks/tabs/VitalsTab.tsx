@@ -3,6 +3,35 @@
 import { useState } from 'react';
 import type { MonitorStatus, TaskSummary, TelemetryData } from '@/lib/core/types';
 
+/** Mirrors the core's CPU temperature alert thresholds (alerts.py). */
+export const CORE_TEMP_CRITICAL_C = 82;
+export const CORE_TEMP_WARM_C = 75;
+
+type TempStatus = 'critical' | 'warm' | 'normal' | 'unavailable';
+
+/**
+ * Derive the core temperature label from the reading instead of assuming a
+ * healthy host. A missing reading is unavailable, not "Normal".
+ */
+export function coreTempStatus(temperatureC: number | null | undefined): {
+  status: TempStatus;
+  label: string;
+} {
+  if (temperatureC === null || temperatureC === undefined || !Number.isFinite(temperatureC)) {
+    return { status: 'unavailable', label: 'Unavailable' };
+  }
+  if (temperatureC >= CORE_TEMP_CRITICAL_C) return { status: 'critical', label: 'Critical' };
+  if (temperatureC >= CORE_TEMP_WARM_C) return { status: 'warm', label: 'Warm' };
+  return { status: 'normal', label: 'Normal' };
+}
+
+const TEMP_STATUS_CLASS: Record<TempStatus, string> = {
+  critical: 'text-rose-600 dark:text-rose-400',
+  warm: 'text-amber-600 dark:text-amber-400',
+  normal: 'text-emerald-600 dark:text-emerald-400',
+  unavailable: 'text-[var(--muted)]',
+};
+
 export interface VitalsTabProps {
   monitorStatus: MonitorStatus | null;
   tasks: TaskSummary[];
@@ -29,6 +58,8 @@ export function VitalsTab({
   onResolveApproval,
 }: VitalsTabProps) {
   const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const tempStatus = coreTempStatus(monitorStatus?.temperature_c);
+  const showTasksEmpty = !tasksLoading && tasks.length === 0 && !tasksError;
 
   return (
     <div className="space-y-6 animate-fade-in" data-testid="vitals-tab-content">
@@ -110,8 +141,11 @@ export function VitalsTab({
                 ? `${monitorStatus.temperature_c}°C`
                 : '—'}
             </div>
-            <div className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400 mt-1">
-              {monitorStatus ? 'Normal' : 'Unavailable'}
+            <div
+              data-testid="temp-status"
+              className={`text-[10px] font-semibold mt-1 ${TEMP_STATUS_CLASS[tempStatus.status]}`}
+            >
+              {tempStatus.label}
             </div>
           </div>
         </div>
@@ -201,11 +235,11 @@ export function VitalsTab({
                 </div>
               );
             })
-          ) : (
+          ) : showTasksEmpty ? (
             <div className="card p-4 text-center text-xs text-[var(--muted)]">
               No active background tasks.
             </div>
-          )}
+          ) : null}
         </div>
       </div>
 
@@ -222,31 +256,41 @@ export function VitalsTab({
 
         <div className="space-y-2">
           {monitorStatus?.scheduled_timers && monitorStatus.scheduled_timers.length > 0 ? (
-            monitorStatus.scheduled_timers.map((timer) => (
-              <div
-                key={timer.id}
-                className="card p-3 flex items-center justify-between text-xs"
-                data-testid={`timer-${timer.id}`}
-              >
-                <div>
-                  <div className="font-medium text-[var(--foreground)]">{timer.name}</div>
-                  <div className="text-[11px] font-mono text-[var(--muted)]">
-                    Schedule: {timer.schedule}
+            monitorStatus.scheduled_timers.map((timer) => {
+              const timerEnabled = timer.enabled === true;
+              return (
+                <div
+                  key={timer.id}
+                  className="card p-3 flex items-center justify-between text-xs"
+                  data-testid={`timer-${timer.id}`}
+                >
+                  <div>
+                    <div className="font-medium text-[var(--foreground)]">{timer.name}</div>
+                    <div className="text-[11px] font-mono text-[var(--muted)]">
+                      Schedule: {timer.schedule}
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <span
+                      data-testid={`timer-state-${timer.id}`}
+                      className={`inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold ${
+                        timerEnabled
+                          ? 'bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300'
+                          : 'bg-black/5 text-[var(--muted)] dark:bg-white/10'
+                      }`}
+                    >
+                      {timerEnabled ? 'Active' : 'Disabled'}
+                    </span>
+                    {timer.next_run && timerEnabled && (
+                      <div className="text-[10px] text-[var(--muted)] mt-0.5">
+                        Next: {timer.next_run}
+                      </div>
+                    )}
                   </div>
                 </div>
-                <div className="text-right">
-                  <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-800 dark:bg-blue-950 dark:text-blue-300">
-                    Active
-                  </span>
-                  {timer.next_run && (
-                    <div className="text-[10px] text-[var(--muted)] mt-0.5">
-                      Next: {timer.next_run}
-                    </div>
-                  )}
-                </div>
-              </div>
-            ))
-          ) : (
+              );
+            })
+          ) : error && !monitorStatus ? null : (
             <div className="card p-4 text-center text-xs text-[var(--muted)]">
               No cron timers scheduled.
             </div>
@@ -307,7 +351,7 @@ export function VitalsTab({
                 </div>
               );
             })
-          ) : (
+          ) : error && !monitorStatus ? null : (
             <div className="card p-4 text-center text-xs text-[var(--muted)]">
               No approvals currently pending. Autonomous agent running cleanly.
             </div>
