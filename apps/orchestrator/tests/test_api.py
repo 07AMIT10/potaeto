@@ -49,6 +49,8 @@ class _CatalogProvider:
                 supports_tools=True,
                 pricing={"input": 0.1},
                 retention="zero",
+                released_at="2026-10-01",
+                featured=True,
             )
         ]
 
@@ -84,6 +86,8 @@ def test_model_catalog_exposes_capabilities_without_keys(client, paired_device):
     assert model["supports_tools"] is True
     assert model["retention"] == "zero"
     assert model["pricing"] == {"input": 0.1}
+    assert model["released_at"] == "2026-10-01"
+    assert model["featured"] is True
     assert "api_key" not in response.text
 
 

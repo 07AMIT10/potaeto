@@ -12,6 +12,7 @@ entry carrying a ``base_url``. The per-model fields are ``limit.context``,
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 from app.providers.base import ModelInfo
@@ -60,6 +61,22 @@ def _coerce_int(value: Any) -> int | None:
         return None
 
 
+def _released_at(value: Any) -> str | None:
+    """Normalize a provider release timestamp to an ISO-8601 string.
+
+    Dates pass through verbatim; Unix seconds are converted to UTC ISO-8601.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(value, UTC).isoformat()
+        except (OverflowError, OSError, ValueError):
+            return None
+    text = str(value).strip()
+    return text or None
+
+
 def opencode_model_to_info(model: dict[str, Any]) -> ModelInfo | None:
     model_id = model.get("id")
     if not model_id:
@@ -96,6 +113,9 @@ def opencode_model_to_info(model: dict[str, Any]) -> ModelInfo | None:
 
     retention = model.get("retention") or model.get("data_retention")
 
+    go = model.get("go")
+    go = go if isinstance(go, dict) else {}
+
     return ModelInfo(
         provider="opencode_go",
         id=str(model_id),
@@ -107,6 +127,8 @@ def opencode_model_to_info(model: dict[str, Any]) -> ModelInfo | None:
         pricing=pricing,
         retention=str(retention) if retention else None,
         base_url=api_base_url(api),
+        released_at=_released_at(model.get("release_date") or model.get("created")),
+        featured=bool(go.get("featured")),
     )
 
 
@@ -150,6 +172,8 @@ def openrouter_model_to_info(model: dict[str, Any]) -> ModelInfo | None:
         protocol="openai",
         pricing=pricing or None,
         retention=None,
+        released_at=_released_at(model.get("created")),
+        featured=False,
     )
 
 
@@ -206,6 +230,9 @@ def _models_dev_models(models: dict[str, Any]) -> list[ModelInfo]:
                 protocol="openai",
                 pricing=cost if isinstance(cost, dict) else None,
                 retention=None,
+                released_at=_released_at(
+                    entry.get("release_date") or entry.get("last_updated")
+                ),
             )
         )
     return out

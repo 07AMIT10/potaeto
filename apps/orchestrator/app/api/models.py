@@ -48,6 +48,8 @@ class ModelInfoResponse(BaseModel):
     protocol: str = "openai"
     pricing: dict[str, Any] | None = None
     retention: str | None = None
+    released_at: str | None = None
+    featured: bool = False
 
     @classmethod
     def from_info(cls, info: ModelInfo) -> ModelInfoResponse:
@@ -61,6 +63,8 @@ class ModelInfoResponse(BaseModel):
             protocol=info.protocol,
             pricing=info.pricing,
             retention=info.retention,
+            released_at=info.released_at,
+            featured=info.featured,
         )
 
 
