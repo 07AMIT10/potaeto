@@ -25,6 +25,21 @@ export interface StreamingSpeechOptions extends SpeechOptions {
   fallback?: SpeechPlayer;
   /** Maximum simultaneous sentence requests. Defaults to 2. */
   maxPrefetch?: number;
+  /** Called when the server reports which engine produced the audio. */
+  onEngine?: (engine: string) => void;
+}
+
+const ENGINE_LABELS: Record<string, string> = {
+  kokoro: 'Kokoro',
+  piper: 'Piper',
+  supertonic: 'SuperTonic',
+  fallback: 'fallback tone',
+  'wav-fallback': 'WAV fallback',
+};
+
+/** Human-readable label for an `X-TTS-Engine` value. */
+export function describeTtsEngine(engine: string): string {
+  return ENGINE_LABELS[engine] ?? engine;
 }
 
 const DEFAULT_SAMPLE_RATE = 24000;
@@ -62,6 +77,7 @@ export class StreamingSpeechPlayer {
   private usingFallback = false;
   private playedAny = false;
   private collectedText = '';
+  private detectedEngine: string | null = null;
 
   constructor(options: StreamingSpeechOptions = {}) {
     this.options = options;
@@ -70,6 +86,11 @@ export class StreamingSpeechPlayer {
 
   getPlayer(): GaplessAudioPlayer | null {
     return this.player;
+  }
+
+  /** Engine reported by the last response (`X-TTS-Engine`), if any. */
+  getLastEngine(): string | null {
+    return this.detectedEngine;
   }
 
   /** Begin a new stream, discarding any queued or playing audio. */
@@ -89,6 +110,7 @@ export class StreamingSpeechPlayer {
     this.usingFallback = false;
     this.playedAny = false;
     this.collectedText = '';
+    this.detectedEngine = null;
     this.abortController = new AbortController();
     this.player =
       this.options.player ??
@@ -271,6 +293,7 @@ export class StreamingSpeechPlayer {
           return;
         }
 
+        this.noteEngine(response.headers.get('x-tts-engine'));
         await this.pipeResponse(response, streamId);
         this.fillPrefetch();
       }
@@ -336,6 +359,12 @@ export class StreamingSpeechPlayer {
     }
   }
 
+  private noteEngine(engine: string | null): void {
+    if (!engine || engine === this.detectedEngine) return;
+    this.detectedEngine = engine;
+    this.options.onEngine?.(engine);
+  }
+
   private activateFallback(reason: string): void {
     if (this.usingFallback) return;
     this.usingFallback = true;
@@ -343,6 +372,7 @@ export class StreamingSpeechPlayer {
     this.abortController = null;
     this.fetchPromises.clear();
     this.resolveDrain();
+    this.noteEngine('wav-fallback');
 
     if (typeof console !== 'undefined') {
       console.info(`[speech] streaming unavailable (${reason}); using WAV fallback`);

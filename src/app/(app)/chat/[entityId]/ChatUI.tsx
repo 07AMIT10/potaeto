@@ -14,7 +14,7 @@ import { ModelPicker } from '@/components/ModelPicker';
 import { ApprovalModal } from '@/components/chat/ApprovalModal';
 import { playMessageSend, playMessageReceive, playReaction, isSoundEnabled, setSoundEnabled } from '@/lib/chat/sounds';
 import { speechPlayer } from '@/lib/voice/speech';
-import { StreamingSpeechPlayer } from '@/lib/voice/streaming-speech';
+import { StreamingSpeechPlayer, describeTtsEngine } from '@/lib/voice/streaming-speech';
 import { sendNotification } from '@/lib/native/notifications';
 import type { AvatarTemplateId } from '@/lib/avatar/template';
 import { Potato3DCanvas, type Potato3DCanvasHandle } from '@/components/avatar/Potato3DCanvas';
@@ -210,6 +210,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const [handsFreeState, setHandsFreeState] = useState<HandsFreeState>('idle');
   const [selectedVoice, setSelectedVoice] = useState<string>('kokoro:af_bella+af_heart');
   const [speechSpeed, setSpeechSpeed] = useState<number>(1.0);
+  const [speechEngine, setSpeechEngine] = useState<string | null>(null);
   const [isVoiceStudioOpen, setIsVoiceStudioOpen] = useState<boolean>(false);
   const [isServerSettingsOpen, setIsServerSettingsOpen] = useState<boolean>(false);
   const [isVisionHUDOpen, setIsVisionHUDOpen] = useState<boolean>(false);
@@ -458,7 +459,11 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       setStreaming(true);
 
       const speechStream = isSoundEnabled()
-        ? new StreamingSpeechPlayer({ voice: selectedVoice, rate: speechSpeed })
+        ? new StreamingSpeechPlayer({
+            voice: selectedVoice,
+            rate: speechSpeed,
+            onEngine: setSpeechEngine,
+          })
         : null;
       if (speechStream) {
         speechStream.startStream();
@@ -974,6 +979,15 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
                 duplexMode={true}
                 onOpenChat={() => handleToggleMode('classic')}
               />
+              {speechEngine && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="mt-1 text-center text-[10px] uppercase tracking-[0.15em] text-[var(--muted)]/80"
+                >
+                  Voice: {describeTtsEngine(speechEngine)}
+                </div>
+              )}
             </div>
 
             {/* Recent User Prompt Chip */}

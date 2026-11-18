@@ -76,15 +76,17 @@ describe('StreamingSpeechPlayer', () => {
       vi.fn().mockResolvedValue({
         ok: true,
         status: 200,
-        headers: new Headers({ 'X-Audio-Rate': '24000' }),
+        headers: new Headers({ 'X-Audio-Rate': '24000', 'X-TTS-Engine': 'fallback' }),
         body: stream.body,
       })
     );
 
     const player = mockPlayer();
+    const onEngine = vi.fn();
     const playerUnderTest = new StreamingSpeechPlayer({
       coreBaseUrl: 'http://127.0.0.1:8010',
       player,
+      onEngine,
     });
 
     playerUnderTest.startStream();
@@ -95,6 +97,7 @@ describe('StreamingSpeechPlayer', () => {
 
     // First chunk is already scheduled although the response is still open.
     expect(player.enqueueChunk).toHaveBeenCalledTimes(1);
+    expect(onEngine).toHaveBeenCalledWith('fallback');
 
     stream.push(pcmBytes([5, 6]));
     stream.close();
