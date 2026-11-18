@@ -11,9 +11,11 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.config import Settings
+from app.db.repositories.job_runs import JobRunRepo
 from app.db.repositories.jobs import JobRepo
 from app.main import create_app
 from app.scheduler.runner import JobRunner, Scheduler
@@ -128,6 +130,119 @@ def test_create_job_rejects_invalid_schedule_and_timezone(client, paired_device)
         response = client.post("/v1/jobs", headers=headers, json=payload)
         assert response.status_code == 422
         assert response.json()["error"]["code"] == "validation_error"
+
+
+# -- Scheduler edits, deletes, and single-job leases -----------------------
+
+
+def test_disable_clears_next_run_and_enable_recomputes(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    s.update_job(job.id, enabled=False)
+    assert JobRepo(db).get(job.id).enabled == 0
+    assert JobRepo(db).get(job.id).next_run is None
+    reenabled = s.update_job(job.id, enabled=True)
+    assert reenabled.next_run is not None
+    assert reenabled.next_run > _utc_now_string()
+
+
+def test_delete_removes_runs_first(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    JobRunRepo(db).create(
+        job_id=job.id,
+        status="success",
+        started_at=None,
+        finished_at=None,
+        output=None,
+        error=None,
+    )
+    s.delete_job(job.id)
+    assert JobRepo(db).get(job.id) is None
+    assert JobRunRepo(db).list_for_job(job.id) == []
+
+
+def test_update_recomputes_next_run_when_the_schedule_changes(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    updated = s.update_job(job.id, schedule="*/5 * * * *")
+    assert updated.schedule == "*/5 * * * *"
+    assert updated.next_run != job.next_run
+    assert updated.next_run > _utc_now_string()
+
+
+def test_update_rejects_invalid_schedule_and_timezone(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    for patch in (
+        {"schedule": "not a cron"},
+        {"schedule": "0 0 8 * * *"},
+        {"schedule": "61 8 * * *"},
+        {"timezone": "Mars/Olympus"},
+    ):
+        with pytest.raises(ValueError):
+            s.update_job(job.id, **patch)
+    stored = JobRepo(db).get(job.id)
+    assert (stored.schedule, stored.timezone) == ("0 8 * * *", "UTC")
+
+
+def test_update_missing_job_raises_lookup_error(db):
+    with pytest.raises(LookupError):
+        Scheduler(db).update_job("missing", name="nope")
+
+
+def test_delete_missing_job_raises_lookup_error(db):
+    with pytest.raises(LookupError):
+        Scheduler(db).delete_job("missing")
+
+
+def test_update_clears_a_live_lease(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    [leased] = s.lease_due(now=job.next_run)
+    assert leased.lease_owner is not None
+    updated = s.update_job(job.id, name="renamed")
+    assert updated.lease_owner is None
+    assert updated.lease_until is None
+
+
+def test_disabled_job_is_never_leased(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    # Make it due, then disable it: neither the worker nor run-now may claim it.
+    JobRepo(db).update(job.id, next_run="2000-01-01 00:00:00")
+    s.update_job(job.id, enabled=False)
+    assert s.lease_due() == []
+    assert s.lease_job(job.id) is None
+    assert s.claim_job(job.id) is None
+
+
+def test_lease_job_claims_only_that_job(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    other = s.create_job("other", "0 8 * * *", "UTC", {"steps": []})
+    JobRepo(db).update(other.id, next_run="2999-01-01 00:00:00")
+    assert s.lease_job(other.id, now=job.next_run) is None
+    claimed = s.lease_job(job.id, now=job.next_run)
+    assert claimed is not None
+    assert claimed.id == job.id
+    # Single-flight: a second claim before expiry loses.
+    assert s.lease_job(job.id, now=job.next_run) is None
+
+
+def test_claim_job_ignores_due_time_but_respects_the_lease(db):
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    now = _utc_now_string()
+    assert s.lease_job(job.id, now=now) is None  # not due yet
+    claimed = s.claim_job(job.id, now=now)
+    assert claimed is not None
+    assert claimed.id == job.id
+    # A claimed job cannot be claimed again while the lease is live.
+    assert s.claim_job(job.id, now=now) is None
+    # Even once it falls due, the live lease still blocks the worker.
+    JobRepo(db).update(job.id, next_run=now)
+    assert s.lease_job(job.id, now=now) is None
 
 
 # -- JobRunner ------------------------------------------------------------

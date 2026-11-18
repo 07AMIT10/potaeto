@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from croniter import croniter  # type: ignore
 
 from app.db.repositories.base import dump_json, new_id
+from app.db.repositories.job_runs import JobRunRepo
 from app.db.repositories.jobs import Job, JobRepo
 from app.workflows.engine import WorkflowEngine
 
@@ -73,6 +74,14 @@ def _load_zone(name: str) -> ZoneInfo:
         raise ValueError(f"unknown timezone: {name!r}") from exc
 
 
+def _clean_schedule(schedule: str) -> str:
+    """Strip a cron expression and require the 5-field form used everywhere."""
+    schedule = schedule.strip()
+    if len(schedule.split()) != 5:
+        raise ValueError(f"invalid cron schedule: {schedule!r} (expected 5 fields)")
+    return schedule
+
+
 def _next_after(moment: datetime, schedule: str, zone: ZoneInfo) -> datetime:
     """Return the first cron occurrence strictly after `moment`, in UTC."""
     local = moment.astimezone(zone)
@@ -112,11 +121,11 @@ class Scheduler:
         schedule: str,
         timezone: str,
         workflow_json: dict[str, Any],
+        *,
+        enabled: bool = True,
     ) -> Job:
         """Persist a job and compute its first timezone-aware `next_run`."""
-        schedule = schedule.strip()
-        if len(schedule.split()) != 5:
-            raise ValueError(f"invalid cron schedule: {schedule!r} (expected 5 fields)")
+        schedule = _clean_schedule(schedule)
         zone = _load_zone(timezone)
         next_run = _next_after(datetime.now(UTC), schedule, zone)
         return self.jobs.create(
@@ -124,9 +133,77 @@ class Scheduler:
             schedule=schedule,
             timezone=timezone,
             workflow=workflow_json,
-            next_run=_to_db(next_run),
+            enabled=enabled,
+            next_run=_to_db(next_run) if enabled else None,
             misfire_policy="run_once",
         )
+
+    def update_job(
+        self,
+        job_id: str,
+        *,
+        name: str | None = None,
+        schedule: str | None = None,
+        timezone: str | None = None,
+        workflow_json: dict[str, Any] | None = None,
+        enabled: bool | None = None,
+    ) -> Job:
+        """Edit a job, revalidating its schedule and resetting the lease.
+
+        A disabled job keeps `next_run` empty, and re-enabling recomputes it from
+        the current time rather than the last stored occurrence, so an old window
+        never fires on enable. A schedule or timezone change also recomputes.
+        """
+        job = self.jobs.require(self.jobs.get(job_id), "job", job_id)
+        fields: dict[str, Any] = {"lease_owner": None, "lease_until": None}
+        if name is not None:
+            fields["name"] = name
+        if workflow_json is not None:
+            fields["workflow_json"] = workflow_json
+
+        effective_schedule = job.schedule
+        effective_timezone = job.timezone
+        if schedule is not None:
+            effective_schedule = _clean_schedule(schedule)
+            fields["schedule"] = effective_schedule
+        if timezone is not None:
+            effective_timezone = timezone
+            fields["timezone"] = effective_timezone
+
+        was_enabled = bool(job.enabled)
+        will_be_enabled = was_enabled if enabled is None else bool(enabled)
+        if enabled is not None:
+            fields["enabled"] = 1 if will_be_enabled else 0
+
+        # Validate eagerly: a disabled job's edited cron must still be rejected
+        # before it is stored, even though no `next_run` is written for it.
+        upcoming: str | None = None
+        if effective_schedule:
+            zone = _load_zone(effective_timezone) if effective_timezone else ZoneInfo("UTC")
+            upcoming = _to_db(_next_after(datetime.now(UTC), effective_schedule, zone))
+
+        reschedule = (
+            schedule is not None or timezone is not None or was_enabled != will_be_enabled
+        )
+        if not will_be_enabled:
+            fields["next_run"] = None
+        elif reschedule:
+            if upcoming is None or not effective_timezone:
+                raise ValueError("cannot schedule a job without a cron schedule and timezone")
+            fields["next_run"] = upcoming
+
+        return self.jobs.update(job_id, **fields)
+
+    def delete_job(self, job_id: str) -> None:
+        """Delete a job and its run history in one transaction.
+
+        `job_runs.job_id` is a plain foreign key (no cascade), so the runs must
+        be removed first or the delete fails.
+        """
+        with self.jobs.write_transaction():
+            self.jobs.require(self.jobs.get(job_id), "job", job_id)
+            JobRunRepo(self.db).delete_for_job(job_id)
+            self.db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
     def lease_due(self, now: datetime | str | None = None) -> list[Job]:
         """Claim every enabled job due at `now`, returning only won claims."""
@@ -161,6 +238,50 @@ class Scheduler:
                 if job is not None:
                     leased.append(job)
         return leased
+
+    def lease_job(self, job_id: str, now: datetime | str | None = None) -> Job | None:
+        """Claim one due job; `None` means not due, disabled, or already leased."""
+        now_text = _normalize_now(now)
+        lease_until = _to_db(
+            _parse_db(now_text) + timedelta(seconds=self.lease_seconds)
+        )
+        with self.jobs.write_transaction():
+            claimed = self.db.execute(
+                """
+                UPDATE jobs SET lease_owner = ?, lease_until = ?
+                WHERE id = ? AND enabled = 1 AND next_run IS NOT NULL
+                  AND next_run <= ?
+                  AND (lease_until IS NULL OR lease_until < ?)
+                """,
+                (self.owner, lease_until, job_id, now_text, now_text),
+            )
+            if claimed.rowcount != 1:
+                return None
+            return self.jobs.get(job_id)
+
+    def claim_job(self, job_id: str, now: datetime | str | None = None) -> Job | None:
+        """Claim an enabled job for a manual run, even before it is due.
+
+        The lease guard is identical to :meth:`lease_due`; only the due-time
+        predicate is dropped, so "run now" still cannot double-run a job the
+        worker already holds (and never claims a disabled job).
+        """
+        now_text = _normalize_now(now)
+        lease_until = _to_db(
+            _parse_db(now_text) + timedelta(seconds=self.lease_seconds)
+        )
+        with self.jobs.write_transaction():
+            claimed = self.db.execute(
+                """
+                UPDATE jobs SET lease_owner = ?, lease_until = ?
+                WHERE id = ? AND enabled = 1
+                  AND (lease_until IS NULL OR lease_until < ?)
+                """,
+                (self.owner, lease_until, job_id, now_text),
+            )
+            if claimed.rowcount != 1:
+                return None
+            return self.jobs.get(job_id)
 
     def complete(self, job_id: str, status: str, output: Any) -> Job:
         """Record a run, release the lease, and move `next_run` into the future."""
