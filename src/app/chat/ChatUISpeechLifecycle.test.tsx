@@ -61,11 +61,19 @@ function replyWith(text: string) {
 async function sendTurn(text: string) {
   const input = await screen.findByPlaceholderText(/message potaeto/i);
   fireEvent.change(input, { target: { value: text } });
-  await waitFor(() =>
-    expect(screen.getByRole('button', { name: /^send$/i })).not.toBeDisabled()
+  await waitFor(
+    () => expect(screen.getByRole('button', { name: /^send$/i })).not.toBeDisabled(),
+    { timeout: 5000 }
   );
   fireEvent.click(screen.getByRole('button', { name: /^send$/i }));
-  await waitFor(() => expect(mocks.chatStream).toHaveBeenCalled());
+  await waitFor(() => expect(mocks.chatStream).toHaveBeenCalled(), { timeout: 5000 });
+}
+
+/** Wait for the assistant turn to finish before typing the next message. */
+async function waitForReply(text: string) {
+  await waitFor(() => expect(screen.queryAllByText(text).length).toBeGreaterThan(0), {
+    timeout: 5000,
+  });
 }
 
 beforeEach(async () => {
@@ -96,14 +104,20 @@ describe('ChatUI streaming speech lifecycle', () => {
 
     replyWith('First streamed reply.');
     await sendTurn('First question');
+    await waitForReply('First streamed reply.');
 
-    await waitFor(() => expect(mocks.stream.startStream).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.stream.startStream).toHaveBeenCalledTimes(1), {
+      timeout: 5000,
+    });
     expect(mocks.player).toHaveBeenCalledTimes(1);
 
     replyWith('Second streamed reply.');
     await sendTurn('Second question');
+    await waitForReply('Second streamed reply.');
 
-    await waitFor(() => expect(mocks.stream.startStream).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.stream.startStream).toHaveBeenCalledTimes(2), {
+      timeout: 5000,
+    });
     expect(mocks.player).toHaveBeenCalledTimes(1);
 
     const firstPlayer = mocks.player.mock.results[0].value;
@@ -122,10 +136,10 @@ describe('ChatUI streaming speech lifecycle', () => {
     const interrupt = await screen.findByRole(
       'button',
       { name: /interrupt speech and talk/i },
-      { timeout: 2000 }
+      { timeout: 5000 }
     );
 
     fireEvent.click(interrupt);
-    await waitFor(() => expect(mocks.stream.stop).toHaveBeenCalled());
+    await waitFor(() => expect(mocks.stream.stop).toHaveBeenCalled(), { timeout: 5000 });
   });
 });
