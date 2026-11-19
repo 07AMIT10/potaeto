@@ -1,14 +1,13 @@
 """Tests for the Disconnect-Resilient SQLite TaskEngine, DAG runner, and SSE stream."""
 
 import asyncio
-import time
 import pytest
 
 from app.agent.swarm import SwarmCoordinator
 from app.agent.tasks import TaskEngine
 from app.db.connection import connect_db, run_migrations
 from app.db.repositories.approvals import ApprovalRepo
-from app.db.repositories.tasks import TaskRepo, TaskStepRepo, WorkflowDefinitionRepo
+from app.db.repositories.tasks import TaskRepo
 from app.tools.registry import ToolRegistry
 
 
@@ -68,7 +67,6 @@ async def test_task_without_goal_or_dag_fails(task_db):
 async def test_recover_orphans_on_startup(task_db):
     """Verify orphaned tasks whose worker crashed are recovered or failed on boot."""
     repo = TaskRepo(task_db)
-    now = time.time()
 
     # Create task 1: retry_count = 0 -> should be requeued
     t1 = repo.create_task("Crash task 1")

@@ -23,8 +23,8 @@ from fastapi import (
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.agent.swarm import ContextCompactor, DelegationArtifact, SwarmCoordinator
-from app.agent.tasks import TaskEngine, TaskEvent
+from app.agent.swarm import SwarmCoordinator
+from app.agent.tasks import TaskEngine
 from app.auth.dependencies import AuthContext, get_db, require_device
 from app.db.repositories.tasks import (
     TaskArtifactRepo,
