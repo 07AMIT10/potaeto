@@ -315,8 +315,14 @@ the wire). Each state was held 5 s and ACKed:
 | Off | `0,0,0` | `22:17:53` | `{"ok":true,"error":null,"acked":true,"transport":"usb"}` |
 
 An identical first round (red/green/off) was ACKed at `22:14:34`, `22:14:39`
-and `22:14:44`. **Physical confirmation is the owner's observation; this record
-does not claim it.**
+and `22:14:44`.
+
+**Owner physical confirmation (2026-11-19, after a repeat diagnostic).** The
+owner confirmed the LED is working. The earlier “red doesn't really look red”
+impression was the always-on green power LED beside the much dimmer RGB LED
+(1 kΩ series resistors); the repeat red/green/blue/white/off sequence was
+observed as working. PIR/servo/display were not separately confirmed in this
+pass; the v2 code paths are preserved and the telemetry field set is intact.
 
 **Telemetry.** Sampled through `/v1/hardware/status` at 20 Hz for 45.0 s:
 166 frames, **3.688 Hz** (inside the 3.6–4.4 Hz tolerance), median inter-frame

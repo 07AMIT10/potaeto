@@ -1,8 +1,11 @@
 # Flash runbook — v2 + Potaeto Protocol v1 compatibility image
 
-Status: the **read-only** identity scan (§3–§4) is approved. The **flash write**
-is **not** approved until the owner replies with the exact approval text in §5.
-Nothing in this document is executed automatically. Never write the
+Status: **flash performed and verified on 2026-11-19** under explicit owner
+approval (“do it all” while physically present), with a clean retry after an
+interrupted first write. See `VERIFICATION.md` §J for the 97/97 landing scan,
+protocol v1 handshake, LED/PIR/telemetry results, and the rollback record.
+This runbook remains the procedure for any future reflash: §5 still requires
+explicit owner approval, and nothing is executed automatically. Never write the
 `with_bootloader` image.
 
 Every command before §6 is read-only on the board (`-i`, `Z` checksum scan,
