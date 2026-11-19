@@ -11,6 +11,7 @@
  */
 
 import { resolveCoreBaseUrl } from '@/lib/core/config';
+import { surfaceVoiceAuthError, voiceRequestInit } from './auth';
 
 export interface SpeechOptions {
   voice?: string;
@@ -19,6 +20,8 @@ export interface SpeechOptions {
   volume?: number;
   coreBaseUrl?: string;
   authToken?: string;
+  /** Called once with a re-pair message when a voice route returns 401. */
+  onAuthError?: (message: string) => void;
 }
 
 export interface SpeechStream {
@@ -403,6 +406,7 @@ export class SpeechPlayer {
     const queue: AudioQueueItem[] = [];
     let streamEnded = false;
     let isProcessing = false;
+    let authFailed = false;
     let notifyQueueUpdate: (() => void) | null = null;
 
     let streamResolve: (val: boolean) => void;
@@ -419,28 +423,32 @@ export class SpeechPlayer {
 
       const baseUrl = resolveCoreBaseUrl(options.coreBaseUrl);
       const url = `${baseUrl}/v1/voice/synthesize`;
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-      };
-      const token =
-        options.authToken ||
-        (typeof window !== 'undefined' ? localStorage.getItem('potaeto_device_token') : null);
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-      }
 
       try {
-        const res = await fetch(url, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            text,
-            voice: options.voice || 'kokoro:af_bella+af_heart',
-            speed: options.rate || 1.0,
-            parallel: true,
-          }),
-          signal: abortController.signal,
-        });
+        const res = await fetch(
+          url,
+          voiceRequestInit(
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                text,
+                voice: options.voice || 'kokoro:af_bella+af_heart',
+                speed: options.rate || 1.0,
+                parallel: true,
+              }),
+              signal: abortController.signal,
+            },
+            options.authToken
+          )
+        );
+
+        if (res.status === 401) {
+          const alreadyFailed = authFailed;
+          authFailed = true;
+          if (!alreadyFailed) surfaceVoiceAuthError(options.onAuthError);
+          return null;
+        }
 
         if (!res.ok || this.playId !== streamId) {
           return null;
@@ -462,7 +470,7 @@ export class SpeechPlayer {
       isProcessing = true;
 
       try {
-        while (this.playId === streamId) {
+        while (this.playId === streamId && !authFailed) {
           if (queue.length === 0) {
             if (streamEnded) {
               break;
@@ -483,6 +491,9 @@ export class SpeechPlayer {
             }
             break;
           }
+
+          // A 401 means this device must re-pair; never substitute device TTS.
+          if (authFailed) break;
 
           if (!audioResult) {
             // Fallback to Web Speech API for this sentence if server audio fetch failed
@@ -523,7 +534,7 @@ export class SpeechPlayer {
     };
 
     const enqueue = (sentence: string) => {
-      if (this.playId !== streamId || !sentence) return;
+      if (this.playId !== streamId || !sentence || authFailed) return;
       const fetchPromise = prefetchSentence(sentence);
       queue.push({ text: sentence, fetchPromise });
       if (notifyQueueUpdate) {
@@ -550,6 +561,10 @@ export class SpeechPlayer {
           enqueue(s);
         }
         streamEnded = true;
+        if (authFailed) {
+          this.speaking = false;
+          return true;
+        }
         if (queue.length === 0 && !isProcessing) {
           this.speaking = false;
           return true;
@@ -666,27 +681,29 @@ export class SpeechPlayer {
 
     const baseUrl = resolveCoreBaseUrl(options.coreBaseUrl);
     const url = `${baseUrl}/v1/voice/synthesize`;
-    const headers: Record<string, string> = {
-      'Content-Type': 'application/json',
-    };
-    const token =
-      options.authToken ||
-      (typeof window !== 'undefined' ? localStorage.getItem('potaeto_device_token') : null);
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
 
     try {
-      const res = await fetch(url, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          text,
-          voice: options.voice || 'kokoro:af_bella+af_heart',
-          speed: options.rate || 1.0,
-          parallel: true,
-        }),
-      });
+      const res = await fetch(
+        url,
+        voiceRequestInit(
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text,
+              voice: options.voice || 'kokoro:af_bella+af_heart',
+              speed: options.rate || 1.0,
+              parallel: true,
+            }),
+          },
+          options.authToken
+        )
+      );
+
+      if (res.status === 401) {
+        surfaceVoiceAuthError(options.onAuthError);
+        return false;
+      }
 
       if (!res.ok || this.playId !== currentId) {
         return false;

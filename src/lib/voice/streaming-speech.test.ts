@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { StreamingSpeechPlayer } from './streaming-speech';
+import { VOICE_AUTH_REQUIRED_MESSAGE } from './auth';
 import type { GaplessAudioPlayer } from './gapless-audio';
 import type { SpeechPlayer } from './speech';
 
@@ -225,6 +226,90 @@ describe('StreamingSpeechPlayer', () => {
 
     expect(signals[0]?.aborted).toBe(true);
     expect(player.interrupt).toHaveBeenCalled();
+  });
+
+  it('sends bearer and credentials on every sentence request', async () => {
+    localStorage.setItem('potaeto_device_token', 'device-token');
+    const emptyStream = () =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.close();
+        },
+      });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(() =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers(),
+          body: emptyStream(),
+        })
+      )
+    );
+
+    const playerUnderTest = new StreamingSpeechPlayer({
+      player: mockPlayer(),
+      coreBaseUrl: 'http://127.0.0.1:8010',
+    });
+    playerUnderTest.startStream();
+    playerUnderTest.push('One. Two.');
+    await playerUnderTest.flush();
+
+    const calls = vi.mocked(fetch).mock.calls;
+    expect(calls.length).toBeGreaterThanOrEqual(2);
+    for (const [, init] of calls) {
+      expect(init?.credentials).toBe('include');
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer device-token');
+    }
+  });
+
+  it('stops without WAV fallback when the second sentence returns 401', async () => {
+    localStorage.setItem('potaeto_device_token', 'device-token');
+    let calls = 0;
+    const firstStream = makePcmStream();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockImplementation(() => {
+        const call = calls++;
+        if (call === 0) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            headers: new Headers(),
+            body: firstStream.body,
+          });
+        }
+        return Promise.resolve({
+          ok: false,
+          status: 401,
+          headers: new Headers(),
+          body: null,
+        });
+      })
+    );
+
+    const player = mockPlayer();
+    const { player: fallback, stream: fallbackStream } = mockFallback();
+    const onAuthError = vi.fn();
+    const playerUnderTest = new StreamingSpeechPlayer({
+      player,
+      fallback,
+      maxPrefetch: 1,
+    });
+
+    playerUnderTest.startStream({ onAuthError });
+    playerUnderTest.push('First sentence. Second sentence.');
+    await flushTicks();
+
+    firstStream.push(pcmBytes([1, 2]));
+    firstStream.close();
+    await playerUnderTest.flush();
+
+    expect(fallback.startStream).not.toHaveBeenCalled();
+    expect(fallbackStream.push).not.toHaveBeenCalled();
+    expect(onAuthError).toHaveBeenCalledTimes(1);
+    expect(onAuthError).toHaveBeenCalledWith(VOICE_AUTH_REQUIRED_MESSAGE);
   });
 });
 

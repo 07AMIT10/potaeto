@@ -12,7 +12,8 @@
  * - Seamless automatic transcription dispatch and turn initiation.
  */
 
-import { DEFAULT_REMOTE_CORE_URL, resolveCoreBaseUrl } from '@/lib/core/config';
+import { postVoiceTranscribe } from './transcribe';
+import { surfaceVoiceAuthError, VoiceAuthError } from './auth';
 
 export type HandsFreeState = 'idle' | 'listening' | 'speaking' | 'committing';
 
@@ -31,6 +32,8 @@ export interface HandsFreeVoiceControllerOptions {
   onSpeechCommit?: (wavBlob: Blob) => Promise<void> | void;
   onBargeIn?: (elapsedMs: number) => void;
   onError?: (err: Error) => void;
+  /** Called once with a re-pair message when the device token is rejected. */
+  onAuthError?: (message: string) => void;
   // Dependency injection for unit tests and headless environments
   customAudioContext?: AudioContext;
   customMediaStream?: MediaStream;
@@ -403,50 +406,27 @@ export class HandsFreeVoiceController {
    * Upload recorded WAV audio to /v1/voice/transcribe and emit transcript.
    */
   private async transcribeAudio(wavBlob: Blob): Promise<void> {
-    const fetchFn = this.options.customFetch || (typeof fetch !== 'undefined' ? fetch : null);
-    if (!fetchFn) {
-      if (this.state === 'committing') {
-        this.setState('listening');
-      }
-      return;
-    }
-
-    let baseUrl = resolveCoreBaseUrl(this.options.baseUrl);
-    if (!baseUrl && typeof window !== 'undefined') {
-      baseUrl = window.location.origin;
-    }
-    baseUrl = (baseUrl || DEFAULT_REMOTE_CORE_URL).replace(/\/+$/, '');
-
     try {
-      const formData = new FormData();
-      formData.append('file', wavBlob, 'speech.wav');
-
-      const headers: Record<string, string> = {};
-      const token =
-        this.options.authToken ||
-        (typeof window !== 'undefined' ? localStorage.getItem('potaeto_device_token') : null);
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-      }
-
-      const res = await fetchFn(`${baseUrl}/v1/voice/transcribe`, {
-        method: 'POST',
-        headers,
-        body: formData,
+      const rawText = await postVoiceTranscribe(wavBlob, {
+        baseUrl: this.options.baseUrl,
+        token: this.options.authToken,
+        fetchImpl: this.options.customFetch,
+        filename: 'speech.wav',
       });
-
-      if (res.ok) {
-        const data = (await res.json()) as { text?: string };
-        const rawText = data.text?.trim() || '';
-        // Discard empty text and Whisper non-speech hallucination tokens (e.g. [Music], (applause), ♪)
-        const cleanText = rawText.replace(/\[.*?\]|\(.*?\)|♪|🎵/g, '').trim();
-        if (cleanText.length > 0) {
-          this.options.onTranscript?.(cleanText);
-          return;
-        }
+      // Discard empty text and Whisper non-speech hallucination tokens (e.g. [Music], (applause), ♪)
+      const cleanText = rawText.replace(/\[.*?\]|\(.*?\)|♪|🎵/g, '').trim();
+      if (cleanText.length > 0) {
+        this.options.onTranscript?.(cleanText);
+        return;
       }
     } catch (err) {
-      this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      if (err instanceof VoiceAuthError) {
+        // A 401 is a pairing problem, not a transient failure: surface one
+        // re-pair message and never try to speak a fallback.
+        surfaceVoiceAuthError(this.options.onAuthError);
+      } else {
+        this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
     } finally {
       // Re-arm active listening if still committing and not yet transitioned by assistant speech
       if (this.state === 'committing') {
