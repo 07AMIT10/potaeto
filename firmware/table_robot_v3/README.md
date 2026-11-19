@@ -1,5 +1,9 @@
 # Table Robot Firmware v3 (Arduino Nano 33 BLE Sense Rev2)
 
+> **Deployed Legacy v2 robot:** do not flash this sketch on that robot. Use
+> [`../table_robot_v2_potaeto/`](../table_robot_v2_potaeto/) for a v2-compatible
+> image that ACKs `ping`/`led` and preserves the deployed telemetry.
+
 This sketch implements Potaeto's Protocol v1 command channel and the
 Legacy-compatible telemetry stream. It is the firmware the core expects: a
 board running only telemetry firmware accepts serial writes but never ACKs
