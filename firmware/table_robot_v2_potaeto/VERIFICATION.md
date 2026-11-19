@@ -13,9 +13,12 @@ g++ -std=c++17 -Wall -Wextra -Werror -I firmware/table_robot_v2_potaeto \
   -o /tmp/opencode/test_protocol -lm
 /tmp/opencode/test_protocol
 python3 -m pytest firmware/table_robot_v2_potaeto/test/test_sketch_static.py -q
+python3 -m pytest firmware/table_robot_v2_potaeto/test/test_verify_flash_image.py -q
+python3 -m py_compile scripts/verify-flash-image.py
 ```
 
-Expected: `OK 0 failures`; all static tests pass.
+Expected: `OK 0 failures`; all static tests pass; all scanner tests pass; the
+scanner compiles on the host (no board needed).
 
 ## B. Build and artifact
 
@@ -25,21 +28,32 @@ ARDUINO_CLI_CONFIG=<arduino-cli.yaml> ./scripts/build-led-compat.sh
 
 Expected: `SIZE < 983040`, `SHA256` matches `dist/manifest.txt`.
 
-## C. Pre-flash readback (read-only, allowed before the gate)
+## C. Pre-flash identity attestation (read-only, allowed before the gate)
 
-Follow `FLASH_RUNBOOK.md` §3–§4. Expected: app header at `0x10000` is
-`00 00 04 20 e1 64 05 00`; full readback SHA-256 is `dba42a66…`.
+Follow `FLASH_RUNBOOK.md` §3–§4. Expected: a `Z` CRC-16 scan of
+`table_robot_v2.ino.bin` reports every chunk `OK`, chunk 0 `exp=2141`, chunk 1
+`exp=6572`, last chunk `exp=8695`, and:
 
-Record the port, `bossac -i` output, probe bytes, and readback hash in the
-maintenance log.
+```text
+SUMMARY chunks=90 ok=90 mismatch=0 error=0 result=OK
+```
+
+Record the port, `bossac -i` output, and the scan summary in the maintenance
+log. Also record the expected new-image anchors (393944 bytes, 97 chunks,
+first `0x82d5`, last `0x8cb3`) for the post-write landing check.
 
 **Verified limitation (2026-11-19):** the deployed Arduino SAM-BA extended 2.0
-bootloader rejects `--read` at `0x0` and `0x10000` with `SAM-BA operation
-failed` (partial and page-sized reads, both CLI syntaxes). `-i` and `-R` work.
-The readback therefore cannot be produced on this board; the flash gate stays
-closed until image identity is established another way (for example a physical
-SWD read) or the owner decides otherwise. An unavailable readback is not a
-matching readback.
+bootloader implements `Z` (CRC-16 over a flash range) but not `R` (byte read),
+so every `bossac --read` fails with `SAM-BA operation failed`; `-i` and `-R`
+work. The `Z` scan is used instead. A full match is an identity attestation at
+4-KiB CRC-16 granularity — **not** a byte-for-byte backup and not a
+cryptographic proof. Any mismatch or error means the restore is unverified: do
+not flash. SWD is the only true byte-read path and is not available.
+
+**Recorded result (2026-11-19):** the 90-chunk scan over USB returned
+`SUMMARY chunks=90 ok=90 mismatch=0 error=0 result=OK` (chunk 0 `0x2141`,
+chunk 1 `0x6572`, last `0x8695`). The deployed app matches the known v2 image at
+4-KiB CRC-16 granularity, and the core restarted healthy afterwards.
 
 ## D. Raw serial capture (core stopped, board in app mode)
 
@@ -144,6 +158,11 @@ Expected status: `connected:true`, `protocol_version:1`, `last_error:null`,
 `last_command_at` fresh, `last_telemetry_at` fresh. Expected LED: `ok:true`,
 `acked:true`, `error:null`.
 
+Landing proof (runbook §6, before the reset): the `Z` scan of the new image
+reports `SUMMARY chunks=97 ok=97 mismatch=0 error=0 result=OK`, chunk 0
+`exp=82d5`, last chunk `exp=8cb3`. The rollback path is the same scan against
+`table_robot_v2.ino.bin`, which must report `90/90 OK`.
+
 Send app red `(255,0,0)`, green `(0,255,0)`, off `(0,0,0)` and observe the
 physical LED each time.
 
@@ -189,5 +208,5 @@ present; `protocol_version:1`.
 - Wake-from-`SLEEPING`, hold expiry, and physical LED output.
 - 4 Hz cadence, telemetry field presence, and `t` monotonicity on hardware.
 - BLE/actuator/PIR/display/watchdog regressions.
-- Bootloader enumeration, readback, and the flash itself.
+- Bootloader enumeration, the `Z` identity scan, and the flash itself.
 - The core's end-to-end ACK correlation and `protocol_version:1`.
