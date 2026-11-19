@@ -10,6 +10,20 @@ from typing import Any
 
 from app.db.repositories.base import BaseRepo, transaction
 
+#: v1 artifact policy: text/markdown only, capped so one report cannot bloat the DB.
+MAX_ARTIFACT_BYTES = 200 * 1024
+_TRUNCATION_MARKER = "\n\n… (truncated)"
+
+
+def _cap_artifact(content: str, limit: int = MAX_ARTIFACT_BYTES) -> str:
+    """Trim artifact text so its UTF-8 encoding fits ``limit`` bytes."""
+    encoded = content.encode("utf-8")
+    if len(encoded) <= limit:
+        return content
+    budget = max(0, limit - len(_TRUNCATION_MARKER.encode("utf-8")))
+    return encoded[:budget].decode("utf-8", errors="ignore") + _TRUNCATION_MARKER
+
+
 
 class TaskRepo(BaseRepo):
     """Stores and coordinates asynchronous, lease-backed background task runs."""
@@ -398,7 +412,8 @@ class TaskArtifactRepo(BaseRepo):
         """Insert one artifact and return its metadata (without the body)."""
         aid = artifact_id or f"art_{uuid.uuid4().hex[:12]}"
         safe_name = (name or "artifact.md").strip() or "artifact.md"
-        size = len(content.encode("utf-8"))
+        stored = _cap_artifact(content)
+        size = len(stored.encode("utf-8"))
         now = time.time()
         with transaction(self.conn):
             self.conn.execute(
@@ -407,7 +422,7 @@ class TaskArtifactRepo(BaseRepo):
                     id, task_id, name, mime_type, size_bytes, content, created_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (aid, task_id, safe_name, mime_type, size, content, now),
+                (aid, task_id, safe_name, mime_type, size, stored, now),
             )
         return {
             "id": aid,
@@ -552,6 +567,22 @@ class TaskStepRepo(BaseRepo):
                 WHERE id = ?
                 """,
                 (error, now, elapsed, step_id),
+            )
+
+    def cancel_step(self, step_id: str, reason: str = "Task cancelled") -> None:
+        """Mark a still-running step cancelled (e.g. the task was cancelled)."""
+        now = time.time()
+        step = self.get_step(step_id)
+        started = step.get("started_at") if step else None
+        elapsed = (now - started) if started else None
+        with transaction(self.conn):
+            self.conn.execute(
+                """
+                UPDATE task_steps
+                SET status = 'cancelled', error = ?, completed_at = ?, elapsed_sec = ?
+                WHERE id = ?
+                """,
+                (reason, now, elapsed, step_id),
             )
 
     @staticmethod

@@ -11,7 +11,11 @@ from starlette.testclient import TestClient
 from app.agent.tasks import TaskEngine
 from app.config import Settings
 from app.db.connection import connect_db, run_migrations
-from app.db.repositories.tasks import TaskArtifactRepo, TaskRepo
+from app.db.repositories.tasks import (
+    MAX_ARTIFACT_BYTES,
+    TaskArtifactRepo,
+    TaskRepo,
+)
 from app.providers.base import StreamEvent
 
 
@@ -68,6 +72,17 @@ def test_artifact_repository_roundtrip(task_db):
     assert fetched["content"] == "# hello\n"
 
     assert repo.get_artifact(task["id"], "art_missing") is None
+
+
+def test_artifact_content_is_capped_at_the_v1_limit(task_db):
+    task = TaskRepo(task_db).create_task("Huge", goal="g", profile="ops")
+    repo = TaskArtifactRepo(task_db)
+    created = repo.create_artifact(task["id"], "report.md", "x" * (MAX_ARTIFACT_BYTES + 500))
+    assert created["size_bytes"] <= MAX_ARTIFACT_BYTES
+
+    fetched = repo.get_artifact(task["id"], created["id"])
+    assert fetched["content"].endswith("(truncated)")
+    assert len(fetched["content"].encode("utf-8")) <= MAX_ARTIFACT_BYTES
 
 
 def test_artifacts_cascade_with_the_task(task_db):

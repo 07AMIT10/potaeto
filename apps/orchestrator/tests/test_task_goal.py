@@ -167,8 +167,11 @@ async def test_goal_task_cancel(task_db):
     await asyncio.sleep(0.1)
 
     assert await engine.cancel_task(created["id"]) is True
+    await asyncio.sleep(0.05)
     task = engine.task_repo.get_task(created["id"])
     assert task["status"] == "cancelled"
+    steps = engine.step_repo.list_steps(created["id"])
+    assert steps[0]["status"] == "cancelled"
 
 
 @pytest.mark.asyncio

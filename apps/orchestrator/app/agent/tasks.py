@@ -528,6 +528,9 @@ class TaskEngine:
                 f"{result.summary}\n\n"
                 f"Artifact: {artifact['name']} ({artifact['size_bytes']} bytes)"
             )
+        except asyncio.CancelledError:
+            self.step_repo.cancel_step(step_id, "Task cancelled by user")
+            raise
         except Exception as exc:
             self.step_repo.fail_step(step_id, str(exc))
             raise
