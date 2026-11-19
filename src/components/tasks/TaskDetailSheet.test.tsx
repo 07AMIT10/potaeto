@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { CoreClient } from '@/lib/core/client';
 import type { TaskDetail, TaskSummary } from '@/lib/core/types';
 import { TaskDetailSheet } from './TaskDetailSheet';
@@ -76,6 +76,29 @@ function makeClient() {
 
 afterEach(cleanup);
 
+let createObjectURL: ReturnType<typeof vi.fn>;
+let revokeObjectURL: ReturnType<typeof vi.fn>;
+
+beforeEach(() => {
+  createObjectURL = vi.fn(() => 'blob:artifact-preview');
+  revokeObjectURL = vi.fn();
+  Object.defineProperty(URL, 'createObjectURL', {
+    configurable: true,
+    writable: true,
+    value: createObjectURL,
+  });
+  Object.defineProperty(URL, 'revokeObjectURL', {
+    configurable: true,
+    writable: true,
+    value: revokeObjectURL,
+  });
+});
+
+afterEach(() => {
+  delete (URL as { createObjectURL?: unknown }).createObjectURL;
+  delete (URL as { revokeObjectURL?: unknown }).revokeObjectURL;
+});
+
 describe('TaskDetailSheet', () => {
   it('renders the stored result summary and truthful status', async () => {
     const client = makeClient();
@@ -105,7 +128,7 @@ describe('TaskDetailSheet', () => {
     expect(screen.getByTestId('task-step-status-s2')).toHaveTextContent('Running');
   });
 
-  it('lists artifacts and shows markdown content in a pre with a download link', async () => {
+  it('previews markdown and downloads it from an authenticated blob URL', async () => {
     const client = makeClient();
     render(<TaskDetailSheet isOpen taskId="t1" client={client} onClose={vi.fn()} />);
 
@@ -117,10 +140,60 @@ describe('TaskDetailSheet', () => {
     expect(await screen.findByTestId('artifact-content')).toHaveTextContent(
       'All systems nominal.'
     );
+
+    // The Secure cookie is not sent over http, so the plain artifact URL would
+    // 401; download must use bytes fetched through the authenticated client.
+    expect(client.artifactUrl).not.toHaveBeenCalled();
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+    const blob = createObjectURL.mock.calls[0][0] as Blob;
+    expect(blob).toBeInstanceOf(Blob);
+    expect(blob.type).toBe('text/markdown');
+    expect(await blob.text()).toContain('All systems nominal.');
+
     const download = screen.getByTestId('artifact-download');
-    expect(download).toHaveAttribute('href', 'http://core/v1/tasks/t1/artifacts/a1');
+    expect(download).toHaveAttribute('href', 'blob:artifact-preview');
     expect(download).toHaveAttribute('download', 'report.md');
     expect(screen.getByTestId('task-artifact-a2')).toHaveTextContent('notes.md');
+  });
+
+  it('revokes the artifact blob URL when the sheet closes', async () => {
+    const client = makeClient();
+    const onClose = vi.fn();
+    const { rerender } = render(
+      <TaskDetailSheet isOpen taskId="t1" client={client} onClose={onClose} />
+    );
+
+    fireEvent.click(await screen.findByTestId('task-artifact-a1'));
+    await screen.findByTestId('artifact-content');
+    expect(createObjectURL).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByTestId('task-detail-footer-close'));
+    expect(onClose).toHaveBeenCalled();
+
+    rerender(<TaskDetailSheet isOpen={false} taskId="t1" client={client} onClose={onClose} />);
+    expect(revokeObjectURL).toHaveBeenCalledWith('blob:artifact-preview');
+  });
+
+  it('shows a compact usage line from the stored detail usage', async () => {
+    const client = makeClient();
+    (client.getTask as ReturnType<typeof vi.fn>).mockResolvedValue(
+      taskDetail({
+        usage: {
+          prompt_tokens: 1383,
+          completion_tokens: 384,
+          cost: 0.0012,
+          turns: 2,
+          tool_calls: 2,
+        },
+      })
+    );
+    render(<TaskDetailSheet isOpen taskId="t1" client={client} onClose={vi.fn()} />);
+
+    const usage = await screen.findByTestId('task-detail-usage');
+    expect(usage).toHaveTextContent('1,383 in');
+    expect(usage).toHaveTextContent('384 out');
+    expect(usage).toHaveTextContent('2 turns');
+    expect(usage).toHaveTextContent('$0.0012');
   });
 
   it('cancels queued or running work, then refreshes the list and detail', async () => {

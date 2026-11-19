@@ -21,6 +21,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 describe('CoreClient', () => {
@@ -211,6 +212,57 @@ describe('CoreClient', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks/t1/artifacts/a1');
     expect(artifact.content).toBe('# Report\n\nAll good.');
     expect(artifact.mimeType).toBe('text/markdown');
+  });
+
+  it('authenticates approval and artifact requests with the device bearer', async () => {
+    localStorage.setItem('potaeto_device_token', 'device-token');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse([]))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 'appr_1',
+          tool_name: 'run_command',
+          arguments: { command: 'pwd' },
+          status: 'rejected',
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response('# Report', {
+          status: 200,
+          headers: { 'Content-Type': 'text/markdown' },
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    await client.getPendingApprovals();
+    await client.resolveApproval('appr_1', 'rejected');
+    const artifact = await client.getTaskArtifact('t1', 'a1');
+
+    for (const [url, init] of fetchMock.mock.calls as Array<[string, RequestInit]>) {
+      expect(url.startsWith('http://core/v1/')).toBe(true);
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>).Authorization).toBe(
+        'Bearer device-token'
+      );
+    }
+    expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)).toEqual({
+      decision: 'rejected',
+    });
+    expect(artifact.content).toBe('# Report');
+  });
+
+  it('does not invent a bearer when the device is not paired', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([]));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    await client.getPendingApprovals();
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((init.headers as Record<string, string>).Authorization).toBeUndefined();
+    expect(init.credentials).toBe('include');
   });
 
   it('cancels a queued or running task', async () => {

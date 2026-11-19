@@ -2,6 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
   MAX_UPLOAD_BYTES,
   MAX_UPLOAD_DIMENSION,
+  MAX_UPLOAD_PIXELS,
   UPLOAD_JPEG_QUALITY,
   UPLOAD_PREVIEW_JPEG_QUALITY,
   UPLOAD_PREVIEW_MAX_BYTES,
@@ -10,8 +11,10 @@ import {
   fitWithinDimension,
   formatFileSize,
   isSupportedImageFile,
+  parseImageDimensions,
   prepareImageForUpload,
   readFileAsDataUrl,
+  readImageDimensions,
   stripDataUrlPrefix,
 } from './image';
 
@@ -47,6 +50,42 @@ function makeImageFile(name = 'photo.jpg') {
   return new File([new Uint8Array([1, 2, 3, 4])], name, { type: 'image/jpeg' });
 }
 
+function pngBytes(width: number, height: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(33);
+  bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+  // IHDR chunk: length 13, type, width, height, bit depth, color type.
+  bytes.set([0x00, 0x00, 0x00, 0x0d], 8);
+  bytes.set([0x49, 0x48, 0x44, 0x52], 12);
+  bytes.set([(width >>> 24) & 0xff, (width >>> 16) & 0xff, (width >>> 8) & 0xff, width & 0xff], 16);
+  bytes.set(
+    [(height >>> 24) & 0xff, (height >>> 16) & 0xff, (height >>> 8) & 0xff, height & 0xff],
+    20,
+  );
+  bytes[24] = 8;
+  bytes[25] = 6;
+  return bytes;
+}
+
+function pngFile(width: number, height: number, name = 'image.png'): File {
+  return new File([pngBytes(width, height)], name, { type: 'image/png' });
+}
+
+function jpegBytes(width: number, height: number): Uint8Array<ArrayBuffer> {
+  // SOI, APP0-free SOF0 directly, then EOI.
+  return new Uint8Array([
+    0xff, 0xd8,
+    0xff, 0xc0, 0x00, 0x11, 0x08,
+    (height >> 8) & 0xff, height & 0xff,
+    (width >> 8) & 0xff, width & 0xff,
+    0x03, 0x01, 0x11, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+    0xff, 0xd9,
+  ]);
+}
+
+function jpegFile(width: number, height: number, name = 'image.jpg'): File {
+  return new File([jpegBytes(width, height)], name, { type: 'image/jpeg' });
+}
+
 afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -78,6 +117,18 @@ describe('vision image helpers', () => {
     expect(MAX_UPLOAD_BYTES).toBe(8 * 1024 * 1024);
     expect(MAX_UPLOAD_DIMENSION).toBe(1600);
     expect(UPLOAD_JPEG_QUALITY).toBeCloseTo(0.85);
+    expect(MAX_UPLOAD_PIXELS).toBe(24 * 1024 * 1024);
+  });
+
+  it('reads PNG and JPEG dimensions from the file header', async () => {
+    expect(parseImageDimensions(pngBytes(480, 320))).toEqual({ width: 480, height: 320 });
+    expect(parseImageDimensions(jpegBytes(640, 480))).toEqual({ width: 640, height: 480 });
+    expect(parseImageDimensions(new Uint8Array([1, 2, 3, 4]))).toBeNull();
+
+    await expect(readImageDimensions(pngFile(480, 320))).resolves.toEqual({
+      width: 480,
+      height: 320,
+    });
   });
 
   it('fits dimensions within a square bound without upscaling', () => {
@@ -177,6 +228,49 @@ describe('prepareImageForUpload', () => {
     });
     const bitmap = await (createImageBitmap.mock.results[0]!.value as Promise<ImageBitmap>);
     expect((bitmap as unknown as { close: ReturnType<typeof vi.fn> }).close).toHaveBeenCalled();
+  });
+
+  it('retries a plain decode when the resize hint fails on a small PNG', async () => {
+    const file = pngFile(480, 320);
+    const createImageBitmap = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('resize unsupported'))
+      .mockResolvedValueOnce(makeBitmap(480, 320));
+    vi.stubGlobal('createImageBitmap', createImageBitmap);
+    const canvas = installCanvasMock();
+
+    const prepared = await prepareImageForUpload(file);
+
+    expect(createImageBitmap).toHaveBeenNthCalledWith(1, file, {
+      resizeWidth: MAX_UPLOAD_DIMENSION,
+      resizeQuality: 'high',
+    });
+    expect(createImageBitmap).toHaveBeenNthCalledWith(2, file);
+    expect(prepared).toEqual({
+      base64: 'U0NBTEVE',
+      width: 480,
+      height: 320,
+      mimeType: 'image/jpeg',
+    });
+    expect(canvas.calls).toEqual([
+      expect.objectContaining({ width: 480, height: 320 }),
+    ]);
+  });
+
+  it('refuses a full decode when the header reports too many pixels', async () => {
+    const file = pngFile(8000, 4000);
+    expect(8000 * 4000).toBeGreaterThan(MAX_UPLOAD_PIXELS);
+    const createImageBitmap = vi.fn().mockRejectedValue(new Error('resize unsupported'));
+    vi.stubGlobal('createImageBitmap', createImageBitmap);
+    const ImageMock = vi.fn();
+    vi.stubGlobal('Image', ImageMock);
+
+    await expect(prepareImageForUpload(file)).rejects.toThrow(
+      /could not decode this image/i,
+    );
+    // The unbounded plain decode and the <img> fallback must not be attempted.
+    expect(createImageBitmap).toHaveBeenCalledTimes(1);
+    expect(ImageMock).not.toHaveBeenCalled();
   });
 
   it('clamps a portrait decode to the max dimension', async () => {

@@ -451,12 +451,16 @@ export class CoreClient {
     });
   }
 
+  /**
+   * Raw authenticated request.
+   *
+   * Delegates to the same header path as every typed JSON call: the
+   * HttpOnly device cookie is `Secure` and is not sent over plain http, so the
+   * `potaeto_device_token` bearer is what authenticates approvals and artifact
+   * fetches on a LAN/WebView origin.
+   */
   async fetch(path: string, init?: RequestInit): Promise<Response> {
-    return fetch(`${this.baseUrl}${path}`, {
-      ...init,
-      credentials: 'include',
-      headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
-    });
+    return this.request(path, init);
   }
 
   /** Resolve a pending tool-call approval. */

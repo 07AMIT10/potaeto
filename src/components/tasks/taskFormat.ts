@@ -205,6 +205,48 @@ export function artifactCountLabel(count: number | null | undefined): string {
   return `${safe} ${safe === 1 ? 'artifact' : 'artifacts'}`;
 }
 
+function usageNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
+/**
+ * Compact `1,383 in · 384 out · 2 turns · $0.0012` from the stored usage map.
+ *
+ * Usage keys come straight from the agent loop (`prompt_tokens`,
+ * `completion_tokens`, `cost`, `turns`); anything missing is simply omitted so
+ * the line never invents a zero. Returns null when nothing is usable.
+ */
+export function formatTaskUsage(
+  usage: Record<string, unknown> | null | undefined
+): string | null {
+  if (!usage) return null;
+  const parts: string[] = [];
+
+  const prompt = usageNumber(usage.prompt_tokens);
+  if (prompt !== null && prompt > 0) parts.push(`${prompt.toLocaleString('en-US')} in`);
+
+  const completion = usageNumber(usage.completion_tokens);
+  if (completion !== null && completion > 0) {
+    parts.push(`${completion.toLocaleString('en-US')} out`);
+  }
+
+  const turns = usageNumber(usage.turns);
+  if (turns !== null && turns > 0) {
+    const count = Math.trunc(turns);
+    parts.push(`${count} ${count === 1 ? 'turn' : 'turns'}`);
+  }
+
+  const cost = usageNumber(usage.cost);
+  if (cost !== null && cost > 0) parts.push(`$${cost.toFixed(4)}`);
+
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
 /** The core only accepts cancellation before a task reaches a terminal state. */
 export function canCancelTask(status: string | null | undefined): boolean {
   const normalized = normalizeStatus(status);

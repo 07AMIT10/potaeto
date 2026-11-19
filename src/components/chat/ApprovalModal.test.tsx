@@ -61,4 +61,54 @@ describe('ApprovalModal component', () => {
     expect(screen.getByRole('button', { name: /approving\.\.\./i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /rejecting\.\.\./i })).toBeDisabled();
   });
+
+  it('offers Later and dismisses without resolving the approval', () => {
+    const onResolve = vi.fn();
+    const onDismiss = vi.fn();
+    render(
+      <ApprovalModal
+        approval={defaultApproval}
+        onResolve={onResolve}
+        onDismiss={onDismiss}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /^later$/i }));
+
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onResolve).not.toHaveBeenCalled();
+  });
+
+  it('dismisses on Escape without resolving the approval', () => {
+    const onResolve = vi.fn();
+    const onDismiss = vi.fn();
+    render(
+      <ApprovalModal
+        approval={defaultApproval}
+        onResolve={onResolve}
+        onDismiss={onDismiss}
+      />
+    );
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onResolve).not.toHaveBeenCalled();
+  });
+
+  it('does not dismiss on Escape while a decision is in flight', () => {
+    const onDismiss = vi.fn();
+    render(
+      <ApprovalModal
+        approval={defaultApproval}
+        onResolve={vi.fn()}
+        onDismiss={onDismiss}
+        loading={true}
+      />
+    );
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
 });
