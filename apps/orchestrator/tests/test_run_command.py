@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
+
 import pytest
 
 from app.tools.run_command import (
@@ -99,6 +102,80 @@ def test_run_command_stderr_truncation(tmp_path):
     )
     assert res["exit_code"] == 0
     assert len(res["stderr"]) == MAX_OUTPUT_LENGTH
+
+
+def test_run_command_retries_with_shared_net_when_loopback_fails(
+    tmp_path, monkeypatch
+):
+    """A host that cannot set up the netns loopback must still run the command.
+
+    ``--unshare-all`` creates a network namespace; bwrap then needs
+    CAP_NET_ADMIN in that namespace to bring up loopback. Some hosts deny that
+    with ``RTM_NEWADDR: Operation not permitted``. The safe fallback keeps the
+    mount/PID/IPC isolation and shares only the network namespace.
+    """
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(
+                cmd,
+                1,
+                stdout="",
+                stderr="bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n",
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="shared-net\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    res = run_sandboxed_command("pwd", sandbox_dir=str(tmp_path / "sandbox"))
+
+    assert res["exit_code"] == 0
+    assert res["stdout"] == "shared-net\n"
+    assert res["network_isolated"] is False
+    assert res["network_fallback"] is True
+    assert len(calls) == 2
+    assert "--share-net" not in calls[0]
+    assert calls[1].index("--share-net") == calls[1].index("--unshare-all") + 1
+    # The approval gate is a property of the tool, not of the fallback.
+    assert getattr(run_command, "requires_approval", False) is True
+
+
+def test_run_command_does_not_retry_unrelated_failures(tmp_path, monkeypatch):
+    """A command that genuinely fails must not be run twice."""
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(
+            cmd, 1, stdout="", stderr="bash: nope: command not found\n"
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    res = run_sandboxed_command("nope", sandbox_dir=str(tmp_path / "sandbox"))
+
+    assert res["exit_code"] == 1
+    assert res["network_isolated"] is True
+    assert res["network_fallback"] is False
+    assert len(calls) == 1
+    assert "--share-net" not in calls[0]
+
+
+def test_run_command_real_pwd_on_this_host(tmp_path):
+    """If bwrap works on this host, ``pwd`` runs inside /workspace."""
+    import os
+
+    bwrap = shutil.which("bwrap") or "/usr/bin/bwrap"
+    if not shutil.which("bwrap") and not os.path.exists(bwrap):
+        pytest.skip("bwrap is not installed")
+
+    res = run_sandboxed_command("pwd", sandbox_dir=str(tmp_path / "sandbox"))
+
+    assert res["exit_code"] == 0
+    assert res["stdout"].strip() == "/workspace"
+    assert res["network_isolated"] in (True, False)
 
 
 def test_run_command_missing_bwrap(tmp_path, monkeypatch):

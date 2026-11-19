@@ -301,6 +301,152 @@ async def test_status_reports_protocol_error_for_telemetry_only_firmware():
     assert "handshake failed" in body["last_error"].lower()
 
 
+class PressureMockUnifiedBridge(MockUnifiedBridge):
+    """Mock bridge that reports pressure in the firmware's kPa-era fields."""
+
+    def __init__(self, telemetry: dict) -> None:
+        super().__init__(connected=True)
+        self._telemetry = telemetry
+
+    @property
+    def latest_telemetry(self) -> dict:
+        return dict(self._telemetry)
+
+
+@pytest.mark.asyncio
+async def test_status_normalizes_kpa_pressure_to_hpa():
+    """Status telemetry uses the same <200 -> x10 rule as arduino_read/telemetry."""
+    mock = PressureMockUnifiedBridge(
+        {"press": 91.7, "pressHpa": 91.7, "temp": 28.4, "transport": "usb"}
+    )
+    set_unified_bridge(mock)  # type: ignore[arg-type]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        body = (await client.get("/v1/hardware/status")).json()
+
+    assert body["telemetry"]["press"] == 917.0
+    assert body["telemetry"]["pressHpa"] == 917.0
+    assert body["telemetry"]["temp"] == 28.4
+
+
+@pytest.mark.asyncio
+async def test_status_does_not_double_normalize_hpa_pressure():
+    """A 917.0 hPa frame stays 917.0; the heuristic is not applied twice."""
+    mock = PressureMockUnifiedBridge(
+        {"press": 917.0, "pressHpa": 917.0, "pressure": 1013.2, "transport": "usb"}
+    )
+    set_unified_bridge(mock)  # type: ignore[arg-type]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        body = (await client.get("/v1/hardware/status")).json()
+
+    assert body["telemetry"]["press"] == 917.0
+    assert body["telemetry"]["pressHpa"] == 917.0
+    assert body["telemetry"]["pressure"] == 1013.2
+
+
+class RejectingFirmwareBridge(MockUnifiedBridge):
+    """Mock compat firmware: only ping/led exist, every motion/chime is unknown."""
+
+    async def nod(self, count: int = 1, angle: int = 25, duration_ms: int = 400) -> dict:
+        return self._reject("nod")
+
+    async def wave(self, count: int = 3, duration_ms: int = 800) -> dict:
+        return self._reject("wave")
+
+    async def look_at(self, pan: float, tilt: float, duration_ms: int = 500) -> dict:
+        return self._reject("look_at")
+
+    async def express(self, state: str, duration_ms: int | None = None) -> dict:
+        return self._reject("express")
+
+    async def play_chime(self, melody: str = "ping") -> dict:
+        return self._reject("chime")
+
+    def _reject(self, command: str) -> dict:
+        self.dispatched_actions.append((command, {}))
+        return {
+            "id": f"cmd_{command}",
+            "v": 1,
+            "ok": False,
+            "error": f"Unknown command: {command}",
+            "transport": self.active_transport,
+        }
+
+
+@pytest.mark.asyncio
+async def test_robot_express_reports_firmware_rejection():
+    """The compat firmware has no express command; the tool must say so."""
+    bridge = RejectingFirmwareBridge(connected=True)
+
+    result = await robot_express("curious", bridge=bridge)  # type: ignore[arg-type]
+
+    assert result["ok"] is False
+    assert "Unknown command: express" in result["error"]
+    assert result["firmware_supported_commands"] == ["ping", "led"]
+    assert "not available" in result["firmware_limitation"]
+    assert bridge.dispatched_actions == [("express", {})]
+
+
+@pytest.mark.asyncio
+async def test_robot_chime_reports_firmware_rejection():
+    """The compat firmware has no chime command; the tool must say so."""
+    bridge = RejectingFirmwareBridge(connected=True)
+
+    result = await robot_chime("happy", bridge=bridge)  # type: ignore[arg-type]
+
+    assert result["ok"] is False
+    assert "Unknown command: chime" in result["error"]
+    assert result["firmware_supported_commands"] == ["ping", "led"]
+
+
+@pytest.mark.asyncio
+async def test_motion_actions_do_not_claim_success_on_rejection():
+    """nod/wave/look_at are also outside the ping+led protocol subset."""
+    bridge = RejectingFirmwareBridge(connected=True)
+    tools = RobotTools(bridge=bridge)  # type: ignore[arg-type]
+
+    results = [
+        await tools.robot_nod(),
+        await tools.robot_wave(),
+        await tools.robot_look_at(),
+    ]
+
+    for result in results:
+        assert result["ok"] is False
+        assert result["error"].startswith("Unknown command:")
+        assert result["firmware_supported_commands"] == ["ping", "led"]
+
+
+@pytest.mark.asyncio
+async def test_robot_api_reports_firmware_rejection_for_express():
+    """The REST endpoint must not turn a firmware rejection into success."""
+    bridge = RejectingFirmwareBridge(connected=True)
+    set_unified_bridge(bridge)  # type: ignore[arg-type]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/v1/hardware/express", json={"state": "curious"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is False
+    assert "Unknown command: express" in body["error"]
+
+
+@pytest.mark.asyncio
+async def test_supported_robot_action_stays_successful():
+    """A mock firmware that supports an action still reports ok:true unchanged."""
+    bridge = MockUnifiedBridge(connected=True)
+
+    result = await robot_express("curious", bridge=bridge)  # type: ignore[arg-type]
+
+    assert result["ok"] is True
+    assert "firmware_limitation" not in result
+
+
 @pytest.mark.asyncio
 async def test_telemetry_includes_last_seen_and_protocol_fields():
     """Telemetry response carries last_telemetry_at, last_error, and protocol_version."""

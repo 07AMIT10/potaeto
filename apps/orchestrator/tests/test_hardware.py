@@ -121,6 +121,94 @@ def test_set_led_timeout_is_not_reported_as_success(client):
     assert "timed out" in data["error"].lower()
 
 
+@pytest.mark.asyncio
+async def test_set_led_retries_once_after_ack_timeout():
+    """A lost LED ACK is retried exactly once; the colour write is idempotent."""
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.connected = True
+    calls: list[tuple[str, dict]] = []
+
+    async def mock_send(command, params=None, **kwargs):
+        calls.append((command, dict(params or {})))
+        if len(calls) == 1:
+            return {"ok": False, "error": "Command cmd_1 timed out after 3.0s"}
+        return {"ok": True, "action": "led", "id": "cmd_2", "v": 1}
+
+    bridge.send_command = mock_send
+
+    result = await bridge.set_led(255, 0, 0)
+
+    assert result["ok"] is True
+    assert result["retried_after_timeout"] is True
+    assert result["attempts"] == 2
+    assert "timed out" in result["first_error"].lower()
+    assert len(calls) == 2
+    assert calls[0] == calls[1]
+    assert calls[0][0] == "led"
+
+
+@pytest.mark.asyncio
+async def test_set_led_does_not_retry_non_timeout_errors():
+    """A firmware rejection is not a transient timeout and must not be retried."""
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.connected = True
+    calls: list[str] = []
+
+    async def mock_send(command, params=None, **kwargs):
+        calls.append(command)
+        return {"ok": False, "error": "Unknown pattern: pulse"}
+
+    bridge.send_command = mock_send
+
+    result = await bridge.set_led(255, 0, 0, pattern="pulse")
+
+    assert result["ok"] is False
+    assert "Unknown pattern" in result["error"]
+    assert len(calls) == 1
+    assert "retried_after_timeout" not in result
+
+
+@pytest.mark.asyncio
+async def test_set_led_stops_after_one_retry_when_both_time_out():
+    """One retry only: a second timeout is reported as a failure, not looped."""
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.connected = True
+    calls: list[str] = []
+
+    async def mock_send(command, params=None, **kwargs):
+        calls.append(command)
+        return {"ok": False, "error": "Command cmd_x timed out after 3.0s"}
+
+    bridge.send_command = mock_send
+
+    result = await bridge.set_led(0, 0, 0)
+
+    assert result["ok"] is False
+    assert result["attempts"] == 2
+    assert result["retried_after_timeout"] is True
+    assert "timed out" in result["error"].lower()
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_set_led_success_is_not_retried():
+    bridge = ArduinoBridge(port="/dev/null")
+    bridge.connected = True
+    calls: list[str] = []
+
+    async def mock_send(command, params=None, **kwargs):
+        calls.append(command)
+        return {"ok": True, "action": "led", "v": 1}
+
+    bridge.send_command = mock_send
+
+    result = await bridge.set_led(0, 255, 0)
+
+    assert result["ok"] is True
+    assert len(calls) == 1
+    assert "retried_after_timeout" not in result
+
+
 def test_set_led_validation_errors(client):
     """POST /v1/hardware/led returns 422 for out-of-range RGB values."""
     res = client.post("/v1/hardware/led", json={"r": 300, "g": 0, "b": 0})

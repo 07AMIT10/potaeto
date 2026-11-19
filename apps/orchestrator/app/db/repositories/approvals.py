@@ -98,6 +98,8 @@ class ApprovalRepo(BaseRepo):
             row = cur.fetchone()
             if not row:
                 return None
+            if decision == "rejected":
+                self._reconcile_rejected_tool_calls(approval_id, resolved_by)
             return {
                 "id": row["id"],
                 "action_hash": row["action_hash"],
@@ -110,6 +112,38 @@ class ApprovalRepo(BaseRepo):
                 "created_at": float(row["created_at"]),
                 "resolved_at": float(row["resolved_at"]) if row["resolved_at"] is not None else None,
             }
+
+    def _reconcile_rejected_tool_calls(
+        self, approval_id: str, resolved_by: str
+    ) -> None:
+        """Make the tool-call row terminal when its approval is denied.
+
+        A denial means the tool never ran, so the row must stop advertising
+        ``pending_approval``. The decision and resolver are persisted in
+        ``result_json`` so an operator can explain the terminal state later.
+        """
+        payload = json.dumps(
+            {
+                "ok": False,
+                "error": f"Approval {approval_id} was rejected by {resolved_by}",
+                "decision": "rejected",
+                "approval_id": approval_id,
+                "resolved_by": resolved_by,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        self.conn.execute(
+            """
+            UPDATE tool_calls
+            SET status = 'rejected',
+                error_code = 'approval_rejected',
+                result_json = ?,
+                finished_at = datetime('now')
+            WHERE approval_id = ? AND status = 'pending_approval'
+            """,
+            (payload, approval_id),
+        )
 
     def is_approved(self, action_hash: str) -> bool:
         """Return True if an unexpired approved record exists for the exact action_hash."""
