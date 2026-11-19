@@ -1224,6 +1224,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
           approval={activeApproval}
           loading={approvalLoading}
           onResolve={handleResolveApproval}
+          onDismiss={() => setActiveApproval(null)}
         />
       )}
 

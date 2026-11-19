@@ -10,10 +10,25 @@ export interface ApprovalModalProps {
     expires_at?: number;
   };
   onResolve: (decision: 'approved' | 'rejected') => Promise<void> | void;
+  /**
+   * Leave the approval pending and hide the modal.
+   *
+   * Dismiss never resolves the request: the core keeps it pending until the
+   * user approves/rejects it or it expires. The modal is rendered as a fixed
+   * overlay without a history entry, so Android's BACK button still navigates
+   * the app rather than dismissing it; the explicit Later button is the safe
+   * escape hatch. Escape is handled here as an equivalent shortcut.
+   */
+  onDismiss?: () => void;
   loading?: boolean;
 }
 
-export function ApprovalModal({ approval, onResolve, loading: externalLoading = false }: ApprovalModalProps) {
+export function ApprovalModal({
+  approval,
+  onResolve,
+  onDismiss,
+  loading: externalLoading = false,
+}: ApprovalModalProps) {
   const [internalLoading, setInternalLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -48,6 +63,19 @@ export function ApprovalModal({ approval, onResolve, loading: externalLoading = 
       setInternalLoading(false);
     }
   };
+
+  // Escape dismisses; while a decision is in flight the request must settle
+  // first so the modal cannot disappear with an optimistic empty state.
+  useEffect(() => {
+    if (!onDismiss) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || isResolving) return;
+      event.preventDefault();
+      onDismiss();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [isResolving, onDismiss]);
 
   const formattedArgs = JSON.stringify(approval.arguments ?? {}, null, 2);
   const isExpired = secondsRemaining !== null && secondsRemaining <= 0;
@@ -123,23 +151,37 @@ export function ApprovalModal({ approval, onResolve, loading: externalLoading = 
         )}
 
         {/* Action Buttons */}
-        <div className="flex items-center justify-end gap-3 pt-2">
-          <button
-            type="button"
-            onClick={() => handleDecision('rejected')}
-            disabled={isResolving || isExpired}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-red-700 active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none"
-          >
-            {isResolving ? 'Rejecting...' : 'Reject'}
-          </button>
-          <button
-            type="button"
-            onClick={() => handleDecision('approved')}
-            disabled={isResolving || isExpired}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-emerald-700 active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none"
-          >
-            {isResolving ? 'Approving...' : 'Approve'}
-          </button>
+        <div className="flex items-center justify-between gap-3 pt-2">
+          {onDismiss ? (
+            <button
+              type="button"
+              data-testid="approval-dismiss"
+              onClick={onDismiss}
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-[var(--card-border)] px-4 py-2.5 text-sm font-semibold text-[var(--muted)] transition-colors hover:bg-black/5 hover:text-[var(--foreground)] dark:hover:bg-white/5"
+            >
+              Later
+            </button>
+          ) : (
+            <span aria-hidden="true" />
+          )}
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={() => handleDecision('rejected')}
+              disabled={isResolving || isExpired}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-red-600 px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-red-700 active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none"
+            >
+              {isResolving ? 'Rejecting...' : 'Reject'}
+            </button>
+            <button
+              type="button"
+              onClick={() => handleDecision('approved')}
+              disabled={isResolving || isExpired}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white transition-all hover:bg-emerald-700 active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none"
+            >
+              {isResolving ? 'Approving...' : 'Approve'}
+            </button>
+          </div>
         </div>
       </div>
     </div>
