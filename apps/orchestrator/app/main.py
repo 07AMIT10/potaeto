@@ -76,10 +76,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.telegram.enabled:
             bot_task = _start_telegram_bot(app)
         runner_task = _start_job_runner(app) if settings.scheduler_enabled else None
+        # Recovered/queued tasks are claimed by the same background-worker
+        # switch as cron: production runs it, one-off CLI/tests do not.
+        task_poller = (
+            asyncio.create_task(
+                app.state.task_engine.run_poller(), name="task-poller"
+            )
+            if settings.scheduler_enabled
+            else None
+        )
         robot_bridge, robot_task = _start_robot_bridge(app)
         try:
             yield
         finally:
+            if task_poller is not None:
+                task_poller.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task_poller
             if robot_task is not None:
                 robot_task.cancel()
                 with suppress(asyncio.CancelledError):

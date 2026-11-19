@@ -281,6 +281,35 @@ class TaskEngine:
         self._running_tasks[task_id] = bg_task
         return task
 
+    async def run_queued_once(self, limit: int = 20) -> list[str]:
+        """Claim and start every queued task (including recovered orphans).
+
+        The poller is what makes ``recover_orphans`` durable: a requeued task
+        would otherwise sit in ``queued`` forever because only the enqueue call
+        used to start the lifecycle. Returns the ids started by this sweep.
+        """
+        started: list[str] = []
+        for task in self.task_repo.list_queued(limit=limit):
+            task_id = task["id"]
+            if task_id in self._running_tasks:
+                continue
+            bg_task = asyncio.create_task(
+                self._run_task_lifecycle(task_id),
+                name=f"task-engine-{task_id}",
+            )
+            self._running_tasks[task_id] = bg_task
+            started.append(task_id)
+        return started
+
+    async def run_poller(self, interval: float = 2.0) -> None:
+        """Poll for queued tasks until cancelled; one bad sweep never stops it."""
+        while True:
+            try:
+                await self.run_queued_once()
+            except Exception:
+                logger.exception("task poller sweep failed")
+            await asyncio.sleep(interval)
+
     async def cancel_task(self, task_id: str) -> bool:
         """Cancel an in-flight background task."""
         self.task_repo.cancel_task(task_id)
@@ -325,6 +354,7 @@ class TaskEngine:
         claimed = self.task_repo.claim_task(task_id, self.worker_id, self.lease_duration)
         if not claimed:
             logger.warning("Worker %s failed to claim task %s", self.worker_id, task_id)
+            self._running_tasks.pop(task_id, None)
             return
 
         self.emit_event(
