@@ -34,6 +34,18 @@ describe('DAG layout normalization', () => {
     expect(normalizeDagNodes(apiNodes)).toEqual(nodes);
   });
 
+  it('fills a missing label from the node id so cards never render "undefined"', () => {
+    const nodes = normalizeDagNodes(apiNodes);
+    expect(nodes.map((node) => node.label)).toEqual(['start', 'health']);
+
+    const positionedWithoutLabel = normalizeDagNodes([
+      { id: 'kept', type: 'action', position: { x: 1, y: 2 } },
+      { id: 'labelled', type: 'action', label: 'Real label', position: { x: 3, y: 4 } },
+    ] as unknown as WorkflowNode[]);
+    expect(positionedWithoutLabel[0].label).toBe('kept');
+    expect(positionedWithoutLabel[1].label).toBe('Real label');
+  });
+
   it('wraps to a new row after three columns', () => {
     expect(gridPosition(0)).toEqual({ x: 40, y: 80 });
     expect(gridPosition(2)).toEqual({ x: 560, y: 80 });

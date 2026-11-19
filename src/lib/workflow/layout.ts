@@ -70,9 +70,17 @@ export function normalizeDagNodes(nodes: WorkflowNode[] | null | undefined): Wor
   const normalized: WorkflowNode[] = [];
   for (const node of nodes) {
     if (!node || typeof node !== 'object') continue;
-    normalized.push(
-      isFinitePosition(node.position) ? node : { ...node, position: gridPosition(normalized.length) }
-    );
+    const hasLabel = typeof node.label === 'string' && node.label.trim().length > 0;
+    const hasPosition = isFinitePosition(node.position);
+    if (hasLabel && hasPosition) {
+      normalized.push(node);
+      continue;
+    }
+    normalized.push({
+      ...node,
+      label: hasLabel ? node.label : node.id || node.type || 'Node',
+      position: hasPosition ? node.position : gridPosition(normalized.length),
+    });
   }
   return normalized;
 }
