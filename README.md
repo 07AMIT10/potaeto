@@ -39,7 +39,7 @@ Potaeto is a privacy-first, self-hosted sentient personal agent designed for con
 3. **Durable Governed Memory (SQLite WAL)**:
    SQLite WAL database (`journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`) storing facts, episodic summaries, tool audit records, and proactive scheduler state. Enforces a 7-scenario formal memory lifecycle (restart recall, multi-session aggregation, updates/superseding, temporal validity expiration, retraction, remembered preferences, and scope isolation).
 4. **Tool Approval & Sandboxed Execution**:
-   Deterministic action hashing (`sha256(tool_name + canonical_args)`), expiring one-time approvals via Web UI or Telegram inline buttons, and unshared-namespace Linux sandboxing using Bubblewrap (`bwrap`) locked to `data/sandbox`.
+   Deterministic action hashing (`sha256(tool_name + canonical_args)`), expiring one-time approvals via Web UI or Telegram inline buttons, and unshared-namespace Linux sandboxing using Bubblewrap (`bwrap`) locked to `data/sandbox`. On hosts that block unprivileged user namespaces, `bwrap` cannot start; the runner then still requires approval and executes via `setpriv --no-new-privs` (or plain `bash` if `setpriv` is absent) with a sanitized environment, but **without** filesystem, PID, or network namespaces. Results always report `sandboxed: "bwrap" | "setpriv" | "none"` and a `sandbox_warning` describing the reduced isolation.
 5. **Academic Research Grounding (Lens OS Sidecar)**:
    Stdio JSON-RPC 2.0 integration with native Rust `lens-mcp` sidecar, providing empirical paper discovery, source retrieval, and claim verification across OpenAlex, arXiv, and PubMed with full SSRF protection.
 6. **Hardware Telemetry & LED Bridge**:
@@ -57,7 +57,7 @@ Potaeto is a privacy-first, self-hosted sentient personal agent designed for con
 |------------|----------------|-------------|
 | **Durable Memory** | `app.memory.service.MemoryService` | 7-scenario memory lifecycle, temporal validity, retraction, and 75% context rollup |
 | **Tool Approvals** | `app.db.repositories.approvals.ApprovalRepo` | Exact SHA-256 action hashing, expiring one-time tokens, Web & Telegram resolution |
-| **Sandboxed Execution**| `app.tools.run_command.run_command` | Bubblewrap (`bwrap`) namespace containment with read-only system roots and isolated workspace |
+| **Sandboxed Execution**| `app.tools.run_command.run_command` | Bubblewrap (`bwrap`) namespace containment with read-only system roots and isolated workspace; approval-gated `setpriv` fallback when the host blocks user namespaces |
 | **Scientific Research**| `app.tools.lens_mcp.LensMcpClient` | Literature search, PDF source extraction, and claim verification via `lens-mcp` |
 | **Hardware Actuation** | `app.hardware.arduino.ArduinoBridge` | Protocol v1 JSON framing over serial, active-low RGB inversion, and bounded telemetry retention |
 | **Local Voice** | `app.voice.tts.PiperTts`, `app.voice.stt.WhisperStt` | Low-latency Piper TTS with disk caching and Whisper.cpp voice note transcription |
