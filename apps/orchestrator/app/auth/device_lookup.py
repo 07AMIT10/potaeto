@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from pathlib import Path
 
 from app.auth.tokens import hash_token
 
@@ -49,3 +50,35 @@ class SharedConnectionLookup:
 
     def resolve(self, token: str) -> DeviceIdentity | None:
         return resolve_device(self.conn, token)
+
+
+class ReadOnlyDeviceLookup:
+    """Resolve tokens by opening the SQLite file read-only once per request.
+
+    A fresh connection per call means a database replaced by a backup/restore
+    (new inode) is observed on the next request instead of pinning the old
+    file. Any failure to open or read the database raises
+    :class:`VoiceAuthUnavailable`, so callers fail closed with ``503``.
+    """
+
+    def __init__(self, db_path: str | Path, *, busy_timeout_ms: int = 2000) -> None:
+        self.db_path = db_path
+        self.busy_timeout_ms = busy_timeout_ms
+
+    def resolve(self, token: str) -> DeviceIdentity | None:
+        # ``as_uri()`` percent-encodes spaces, ``?``, and ``#`` so a path is never
+        # mistaken for URI query or fragment syntax.
+        uri = f"{Path(self.db_path).expanduser().resolve().as_uri()}?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True)
+        except (sqlite3.Error, OSError) as exc:
+            raise VoiceAuthUnavailable("device database unavailable") from exc
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute(f"PRAGMA busy_timeout={int(self.busy_timeout_ms)}")
+            return resolve_device(conn, token)
+        except (sqlite3.Error, OSError) as exc:
+            raise VoiceAuthUnavailable("device database unavailable") from exc
+        finally:
+            conn.close()
