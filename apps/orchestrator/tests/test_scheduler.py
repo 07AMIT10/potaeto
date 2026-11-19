@@ -550,6 +550,103 @@ def test_runner_has_tools_and_provider(db):
     runner = JobRunner(Scheduler(db), registry=registry, provider=object())
     assert runner.registry is registry
     assert runner.provider is not None
+    # No active model supplied means None, never a placeholder.
+    assert runner.model is None
+
+
+# -- scheduled LLM steps use the active model -----------------------------
+
+
+class _ScheduledFakeProvider:
+    """Streaming fake that records the model requested for each LLM step."""
+
+    name = "fake"
+
+    def __init__(self) -> None:
+        self.models: list[str] = []
+
+    async def stream_chat(self, request):
+        from app.providers.base import StreamEvent
+
+        self.models.append(request.model)
+        yield StreamEvent.token("scheduled digest")
+        yield StreamEvent.done("stop")
+
+
+async def test_scheduled_llm_step_uses_the_active_model(db):
+    provider = _ScheduledFakeProvider()
+    s = Scheduler(db)
+    job = s.create_job(
+        "digest",
+        "0 8 * * *",
+        "UTC",
+        {"steps": [{"type": "llm", "prompt": "summarize today"}]},
+    )
+
+    [completed] = await JobRunner(
+        s, provider=provider, model="test/active-model"
+    ).run_once(now=job.next_run)
+
+    assert completed.id == job.id
+    run = JobRunRepo(db).latest_for_job(job.id)
+    assert run is not None
+    assert run.status == "success"
+    assert provider.models == ["test/active-model"]
+    assert "scheduled digest" in (run.output or "")
+
+
+async def test_scheduled_llm_step_without_a_model_reports_no_model_configured(db):
+    provider = _ScheduledFakeProvider()
+    s = Scheduler(db)
+    job = s.create_job(
+        "digest",
+        "0 8 * * *",
+        "UTC",
+        {"steps": [{"type": "llm", "prompt": "summarize today"}]},
+    )
+
+    await JobRunner(s, provider=provider).run_once(now=job.next_run)
+
+    run = JobRunRepo(db).latest_for_job(job.id)
+    assert run is not None
+    assert run.status == "error"
+    assert "no model configured" in (run.error or "")
+    assert "default is not a valid model" not in (run.error or "")
+    assert provider.models == []
+
+
+async def test_build_job_runner_threads_the_active_model_into_due_jobs(db):
+    from types import SimpleNamespace
+
+    from app import main as main_module
+    from app.providers.registry import ProviderChoice
+
+    provider = _ScheduledFakeProvider()
+    state = SimpleNamespace(
+        db=db,
+        settings=Settings(db_path=":memory:"),
+        scheduler=Scheduler(db),
+        provider_candidates=[ProviderChoice(provider)],
+        providers=None,
+        model="test/active-model",
+    )
+    app = SimpleNamespace(state=state)
+
+    runner = main_module._build_job_runner(app)
+    assert runner.model == "test/active-model"
+
+    job = state.scheduler.create_job(
+        "digest",
+        "0 8 * * *",
+        "UTC",
+        {"steps": [{"type": "llm", "prompt": "summarize today"}]},
+    )
+    await runner.run_once(now=job.next_run)
+
+    run = JobRunRepo(db).latest_for_job(job.id)
+    assert run is not None
+    assert run.status == "success"
+    assert provider.models == ["test/active-model"]
 
 
 async def test_failed_run_persists_error(db):

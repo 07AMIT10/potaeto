@@ -397,6 +397,25 @@ class LlmStep(WorkflowStep):
             else None
         )
 
+        def resolve_model() -> str:
+            """Step override, then the engine's active model, then the default.
+
+            A scheduled job carries no model in its step JSON, so without the
+            active model an ``llm`` step cannot run at all. Refuse loudly
+            instead of sending a placeholder like ``"default"`` to a provider.
+            """
+            model = (
+                self.model
+                or getattr(engine, "model", None)
+                or getattr(provider, "default_model", None)
+            )
+            if not model:
+                raise RuntimeError(
+                    "no model configured: llm step has no 'model', the workflow "
+                    "engine has no active model, and the provider has no default"
+                )
+            return str(model)
+
         # 1. Provider with generate_text
         if callable(getattr(provider, "generate_text", None)):
             from app.providers.base import TextMessage, TextRequest
@@ -406,7 +425,7 @@ class LlmStep(WorkflowStep):
                 messages.append(TextMessage(role="system", content=str(rendered_system)))
             messages.append(TextMessage(role="user", content=str(rendered_prompt)))
             req = TextRequest(
-                model_key=self.model or getattr(provider, "default_model", "default"),
+                model_key=resolve_model(),
                 messages=messages,
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,
@@ -423,7 +442,7 @@ class LlmStep(WorkflowStep):
                 messages.append(ChatMessage(role="system", content=str(rendered_system)))
             messages.append(ChatMessage(role="user", content=str(rendered_prompt)))
             req = ChatRequest(
-                model=self.model or "default",
+                model=resolve_model(),
                 messages=messages,
                 temperature=self.temperature,
                 max_tokens=self.max_tokens,

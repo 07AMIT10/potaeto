@@ -437,6 +437,7 @@ class JobRunner:
         registry: Any = None,
         provider: Any = None,
         telegram_bot: Any = None,
+        model: str | None = None,
         heartbeat_seconds: float | None = None,
     ) -> None:
         self.scheduler = scheduler
@@ -445,6 +446,9 @@ class JobRunner:
         self.registry = registry
         self.provider = provider
         self.telegram_bot = telegram_bot or notify
+        #: Active model handed to the workflow engine so scheduled ``llm``
+        #: steps run on the user's selection instead of a placeholder.
+        self.model = model or None
         self.heartbeat_seconds = heartbeat_seconds
 
     async def run_once(self, now: datetime | str | None = None) -> list[Job]:
@@ -570,6 +574,7 @@ class JobRunner:
             db_conn=self.scheduler.db,
             provider=self.provider,
             telegram_bot=self.telegram_bot or self.notify,
+            model=self.model,
         )
         res = await engine.execute_workflow(steps)
         status = "success" if res["status"] == "completed" else "error"
