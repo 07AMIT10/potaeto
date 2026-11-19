@@ -263,6 +263,8 @@ export function ChatBase({
             return (
               <div
                 key={i}
+                data-role={msg.role}
+                data-testid="chat-message"
                 className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-fade-in group relative`}
                 onMouseEnter={() => setHoveredMessage(i)}
                 onMouseLeave={() => setHoveredMessage(null)}
@@ -295,11 +297,14 @@ export function ChatBase({
                     </span>
                   )}
 
-                  <div className={`${
-                    msg.role === 'user'
-                      ? 'rounded-2xl rounded-br-md bg-potato-500 text-white px-4 py-2.5'
-                      : 'rounded-2xl rounded-bl-md bg-[var(--card)] border border-[var(--card-border)] px-4 py-2.5'
-                  }`}>
+                  <div
+                    data-testid="chat-message-body"
+                    className={`${
+                      msg.role === 'user'
+                        ? 'rounded-2xl rounded-br-md bg-potato-500 text-white px-4 py-2.5'
+                        : 'rounded-2xl rounded-bl-md bg-[var(--card)] border border-[var(--card-border)] px-4 py-2.5'
+                    }`}
+                  >
                     <MessageContent text={msg.parts} isAssistant={isAssistant} />
                   </div>
 

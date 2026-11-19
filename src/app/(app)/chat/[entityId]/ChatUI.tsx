@@ -324,6 +324,11 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
     expires_at?: number;
   } | null>(null);
   const [approvalLoading, setApprovalLoading] = useState(false);
+  const [approvalStatus, setApprovalStatus] = useState<string | null>(null);
+  // The turn that raised the approval modal. Resolving it with "approved"
+  // replays this turn with the same client message id so the core dedupes the
+  // user message and the now-approved tool call executes.
+  const pendingTurnRef = useRef<{ text: string; clientMessageId: string } | null>(null);
   const avatar3DRef = useRef<Potato3DCanvasHandle | null>(null);
   const handsFreeControllerRef = useRef<HandsFreeVoiceController | null>(null);
 
@@ -453,20 +458,6 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
     };
   }, [client, online]);
 
-  const handleResolveApproval = useCallback(
-    async (decision: 'approved' | 'rejected') => {
-      if (!activeApproval) return;
-      setApprovalLoading(true);
-      try {
-        await client.resolveApproval(activeApproval.id, decision);
-        setActiveApproval(null);
-      } finally {
-        setApprovalLoading(false);
-      }
-    },
-    [client, activeApproval]
-  );
-
   // -----------------------------------------------------------------------
   // Load history from the local IndexedDB cache
   // -----------------------------------------------------------------------
@@ -510,6 +501,12 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       // A voice/hands-free turn is spoken by Kokoro, so ask the model for
       // emoji-free, spoken-style output. Classic text chat stays unchanged.
       const voiceMode = viewMode === 'voice' || handsFreeMode;
+
+      // A fresh user turn owns the approval resume state. A stale pending
+      // approval must never replay an older turn's text.
+      if (addUser) {
+        pendingTurnRef.current = null;
+      }
 
       if (addUser) {
         setMessages((m) => [...m, { role: 'user', parts: text }]);
@@ -568,6 +565,11 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
             const toolName = String(event.data.tool_name ?? '');
             const args = (event.data.arguments as Record<string, unknown>) ?? {};
             const expiresAt = typeof event.data.expires_at === 'number' ? event.data.expires_at : undefined;
+            // The stream ends here while the tool waits for a decision. Keep
+            // this turn so an approval can replay it against the resolved
+            // action hash instead of making the user retype the request.
+            pendingTurnRef.current = { text, clientMessageId: messageId };
+            setApprovalStatus(null);
             setActiveApproval({
               id: approvalId,
               tool_name: toolName,
@@ -642,6 +644,55 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   useEffect(() => {
     streamTurnRef.current = streamTurn;
   });
+
+  // Resolve a pending tool approval. Approving replays the interrupted turn
+  // once with the same client message id: the core dedupes the user message
+  // and the approved action hash lets the tool call execute.
+  const handleResolveApproval = useCallback(
+    async (decision: 'approved' | 'rejected') => {
+      if (!activeApproval) return;
+      const approvalId = activeApproval.id;
+      setApprovalLoading(true);
+      try {
+        await client.resolveApproval(approvalId, decision);
+        setActiveApproval(null);
+
+        const turn = pendingTurnRef.current;
+        // One decision consumes one remembered turn; a resumed turn that asks
+        // for another approval stores its own text again.
+        pendingTurnRef.current = null;
+
+        if (decision === 'rejected') {
+          setApprovalStatus('Approval rejected — the tool call was not run.');
+          return;
+        }
+
+        if (!turn) {
+          setApprovalStatus(
+            'Approval recorded, but this turn is no longer available to resume. Send your message again to continue.'
+          );
+          return;
+        }
+
+        // The approval turn ended without reply text; drop its empty
+        // placeholder so the resumed turn owns a single assistant bubble.
+        setMessages((m) => {
+          const next = [...m];
+          const last = next[next.length - 1];
+          if (last && last.role === 'model' && !last.parts) next.pop();
+          return next;
+        });
+        setApprovalStatus(null);
+        void streamTurnRef.current(turn.text, {
+          clientMessageId: turn.clientMessageId,
+          addUser: false,
+        });
+      } finally {
+        setApprovalLoading(false);
+      }
+    },
+    [client, activeApproval]
+  );
 
   // Manage Hands-Free Voice Controller lifecycle
   useEffect(() => {
@@ -1010,19 +1061,39 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
 
   return (
     <>
-      {voiceAuthMessage && (
-        <div
-          role="alert"
-          className="fixed left-1/2 top-2 z-50 -translate-x-1/2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 shadow dark:text-amber-300"
-        >
-          <span>{voiceAuthMessage}</span>
-          <button
-            type="button"
-            className="ml-3 font-semibold"
-            onClick={() => setVoiceAuthMessage(null)}
-          >
-            Dismiss
-          </button>
+      {(voiceAuthMessage || approvalStatus) && (
+        <div className="fixed left-1/2 top-2 z-50 flex w-[min(92vw,32rem)] -translate-x-1/2 flex-col gap-2">
+          {voiceAuthMessage && (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 shadow dark:text-amber-300"
+            >
+              <span>{voiceAuthMessage}</span>
+              <button
+                type="button"
+                className="ml-3 shrink-0 font-semibold"
+                onClick={() => setVoiceAuthMessage(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+          {approvalStatus && (
+            <div
+              role="status"
+              data-testid="approval-status"
+              className="flex items-center justify-between gap-3 rounded-xl border border-[var(--card-border)] bg-[var(--card)] px-3 py-2 text-xs text-[var(--foreground)] shadow"
+            >
+              <span>{approvalStatus}</span>
+              <button
+                type="button"
+                className="ml-3 shrink-0 font-semibold"
+                onClick={() => setApprovalStatus(null)}
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
         </div>
       )}
       {viewMode === 'voice' ? (
