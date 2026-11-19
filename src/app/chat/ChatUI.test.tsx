@@ -370,7 +370,7 @@ describe('ChatUI approval resume', () => {
     expect(modelRows()).toHaveLength(2);
   });
 
-  it('does not resume after Reject', async () => {
+  it('does not resume after Reject and removes the empty placeholder', async () => {
     mocks.chatStream.mockImplementationOnce(async function* () {
       yield approvalEvent('appr-reject');
       yield { type: 'done', data: { message_id: 'asst-pending' } };
@@ -389,6 +389,11 @@ describe('ChatUI approval resume', () => {
 
     expect(mocks.chatStream).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('approval-status')).toHaveTextContent(/not run/i);
+
+    // The rejected turn never produced assistant text, so its placeholder is
+    // dropped instead of lingering as a blank bubble.
+    await waitFor(() => expect(modelRows()).toHaveLength(0));
+    expect(screen.getAllByText('Run whoami')).toHaveLength(1);
   });
 
   it('does not resume when the approval is dismissed with Later', async () => {
@@ -400,12 +405,20 @@ describe('ChatUI approval resume', () => {
     renderClassicChat();
     await sendFirstTurn('Run pwd');
 
+    await waitFor(() => expect(modelRows()).toHaveLength(1));
+    expect(assistantBodies()[0]?.textContent?.replace(/\u200b/g, '')).toBe('');
+
     fireEvent.click(await screen.findByRole('button', { name: /^later$/i }));
 
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     // Later leaves the approval pending in the core; it never resolves or re-streams.
     expect(mocks.resolveApproval).not.toHaveBeenCalled();
     expect(mocks.chatStream).toHaveBeenCalledTimes(1);
+
+    // Dismissing consumes the remembered turn and clears its placeholder, so
+    // no blank bubble or duplicate user row is left in the transcript.
+    await waitFor(() => expect(modelRows()).toHaveLength(0));
+    expect(screen.getAllByText('Run pwd')).toHaveLength(1);
   });
 
   it('closes with a clear status when the approval has no remembered turn', async () => {

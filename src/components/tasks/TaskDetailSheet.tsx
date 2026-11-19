@@ -78,8 +78,10 @@ function TaskDetailSheetContent({
   const [artifactBlobUrl, setArtifactBlobUrl] = useState<string | null>(null);
   const [artifactLoading, setArtifactLoading] = useState(false);
   const [artifactError, setArtifactError] = useState<string | null>(null);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const artifactRequestRef = useRef<string | null>(null);
   const artifactBlobUrlRef = useRef<string | null>(null);
+  const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   /** Revoke the download blob URL; the browser keeps the bytes alive until then. */
   const releaseArtifactBlob = useCallback(() => {
@@ -139,8 +141,40 @@ function TaskDetailSheetContent({
           // Best-effort cleanup.
         }
       }
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
     };
   }, []);
+
+  /**
+   * Copy the previewed markdown to the clipboard.
+   *
+   * In the Tauri Android WebView an `<a download>` on a `blob:` URL is a no-op:
+   * no save dialog and no file lands in Downloads. The authenticated preview
+   * already holds the real bytes, so copying them is the reliable path.
+   */
+  const copyArtifactContent = useCallback(async () => {
+    const text = artifactContent?.content;
+    if (typeof text !== 'string') return;
+    setCopyState('idle');
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        throw new Error('Clipboard is unavailable');
+      }
+      await navigator.clipboard.writeText(text);
+      setCopyState('copied');
+    } catch {
+      setCopyState('error');
+    }
+  }, [artifactContent]);
+
+  useEffect(() => {
+    if (copyState === 'idle') return;
+    if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+    copyTimeoutRef.current = setTimeout(() => setCopyState('idle'), 2000);
+    return () => {
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+    };
+  }, [copyState]);
 
   const load = useCallback(async () => {
     try {
@@ -170,6 +204,7 @@ function TaskDetailSheetContent({
   const openArtifact = async (artifact: TaskArtifact) => {
     setSelectedArtifact(artifact);
     setArtifactError(null);
+    setCopyState('idle');
     releaseArtifactBlob();
     artifactRequestRef.current = artifact.id;
 
@@ -471,18 +506,46 @@ function TaskDetailSheetContent({
                   <span className="min-w-0 break-words text-[11px] font-semibold">
                     {selectedArtifact.name}
                   </span>
-                  <a
-                    data-testid="artifact-download"
-                    href={artifactBlobUrl ?? undefined}
-                    download={selectedArtifact.name}
-                    aria-disabled={artifactBlobUrl ? undefined : true}
-                    className={`shrink-0 text-[11px] font-semibold text-potato-600 hover:underline dark:text-potato-400 ${
-                      artifactBlobUrl ? '' : 'pointer-events-none opacity-50'
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="artifact-copy"
+                      onClick={() => void copyArtifactContent()}
+                      disabled={!artifactContent}
+                      className="rounded-md border border-potato-500/40 bg-potato-500/10 px-2 py-0.5 text-[11px] font-semibold text-potato-700 transition-colors hover:bg-potato-500/20 disabled:opacity-50 dark:text-potato-300"
+                    >
+                      {copyState === 'copied' ? 'Copied' : 'Copy markdown'}
+                    </button>
+                    <a
+                      data-testid="artifact-download"
+                      href={artifactBlobUrl ?? undefined}
+                      download={selectedArtifact.name}
+                      aria-disabled={artifactBlobUrl ? undefined : true}
+                      className={`shrink-0 text-[11px] text-[var(--muted)] underline-offset-2 hover:underline ${
+                        artifactBlobUrl ? '' : 'pointer-events-none opacity-50'
+                      }`}
+                    >
+                      Download
+                    </a>
+                  </div>
+                </div>
+
+                {copyState !== 'idle' && (
+                  <p
+                    role="status"
+                    aria-live="polite"
+                    data-testid="artifact-copy-status"
+                    className={`text-[11px] ${
+                      copyState === 'error'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
                     }`}
                   >
-                    Download
-                  </a>
-                </div>
+                    {copyState === 'copied'
+                      ? 'Copied to clipboard.'
+                      : 'Could not copy — select the text and copy manually.'}
+                  </p>
+                )}
 
                 {artifactError && (
                   <p

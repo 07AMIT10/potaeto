@@ -111,4 +111,32 @@ describe('ApprovalModal component', () => {
 
     expect(onDismiss).not.toHaveBeenCalled();
   });
+
+  it('drops composer focus on mount so the on-screen keyboard closes', () => {
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    expect(document.activeElement).toBe(input);
+
+    render(<ApprovalModal approval={defaultApproval} onResolve={vi.fn()} />);
+
+    // Chrome only hides the IME when the focused field loses focus; without
+    // this the action row sits under the keyboard on Android.
+    expect(document.activeElement).not.toBe(input);
+
+    input.remove();
+  });
+
+  it('top-aligns and scrolls on phones so the actions stay reachable', () => {
+    render(<ApprovalModal approval={defaultApproval} onResolve={vi.fn()} />);
+
+    const overlay = screen.getByTestId('approval-modal-overlay');
+    expect(overlay).toHaveClass('items-start', 'sm:items-center');
+    expect(overlay.className).toMatch(/safe-area-inset-top/);
+
+    const card = screen.getByTestId('approval-modal-card');
+    expect(card).toHaveClass('max-h-[calc(100dvh-1rem)]', 'overflow-y-auto');
+    // The last row must clear the Android gesture bar.
+    expect(card.className).toMatch(/safe-area-inset-bottom/);
+  });
 });
