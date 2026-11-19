@@ -30,7 +30,12 @@ from fastapi.responses import (
 )
 from pydantic import BaseModel, Field
 
-from app.auth.voice import MAX_SYNTH_TEXT_CHARS, require_voice_http_device
+from app.auth.voice import (
+    MAX_SYNTH_TEXT_CHARS,
+    accept_voice_websocket,
+    require_voice_http_device,
+    require_voice_ws_device,
+)
 from app.voice.duplex import DuplexSession
 from app.voice.kokoro_tts import (
     DEFAULT_VOICE,
@@ -430,10 +435,10 @@ async def transcribe(
                 pass
 
 
-@router.websocket("/stream/stt")
+@router.websocket("/stream/stt", dependencies=[Depends(require_voice_ws_device)])
 async def websocket_stt_stream(websocket: WebSocket) -> None:
     """Streaming STT WebSocket endpoint accepting 16kHz 16-bit PCM audio chunks."""
-    await websocket.accept()
+    await accept_voice_websocket(websocket)
     stt_manager = get_streaming_stt_manager()
     session = stt_manager.create_session()
 
@@ -468,10 +473,10 @@ async def websocket_stt_stream(websocket: WebSocket) -> None:
             logger.debug("Could not send STT error frame: %s", send_err)
 
 
-@router.websocket("/stream/tts")
+@router.websocket("/stream/tts", dependencies=[Depends(require_voice_ws_device)])
 async def websocket_tts_stream(websocket: WebSocket) -> None:
     """Streaming TTS WebSocket endpoint with Clause 0 Priority and barge-in support."""
-    await websocket.accept()
+    await accept_voice_websocket(websocket)
     splitter = ClausePrioritySentenceSplitter()
     interrupted_event = asyncio.Event()
     sentence_idx = 0
@@ -646,7 +651,7 @@ async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> 
     )
 
 
-@router.websocket("/duplex")
+@router.websocket("/duplex", dependencies=[Depends(require_voice_ws_device)])
 async def websocket_duplex_stream(websocket: WebSocket) -> None:
     """Full-Duplex Conversational Voice WebSocket endpoint.
 
@@ -658,7 +663,7 @@ async def websocket_duplex_stream(websocket: WebSocket) -> None:
     - Truncated conversation context ledger
     - Downstream parallel sentence-streamed 24kHz Kokoro/SuperTonic TTS PCM chunks
     """
-    await websocket.accept()
+    await accept_voice_websocket(websocket)
     stt_manager = get_streaming_stt_manager()
     tts_manager = get_streaming_tts_manager()
 
