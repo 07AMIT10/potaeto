@@ -35,9 +35,13 @@ The public mirror stays paused. Nothing is published by this work.
 - Replacing the deployed v2 firmware behavior with `table_robot_v3` in this cycle.
 - Losing temperature/humidity, magnetometer, PIR, display, servo, watchdog, or 4 Hz telemetry.
 - Reworking chat history virtualization or graph instancing in this cycle (P1, after a baseline).
-- Native `onTrimMemory` or `onRenderProcessGone` work (P2; requires a Wry extension and a
-  controlled-restart design).
+- Native `onTrimMemory` work (P2; remains deferred).
 - Publishing to the public mirror.
+
+Native `onRenderProcessGone` recovery is now **in scope** after the baseline reproduced eight app
+deaths. It uses Wry's class-extension hook, `Activity.recreate()`, background deferral, a
+two-attempt rate limit, and a native fallback. A controlled renderer recovery is accepted as the
+hard guarantee; the renderer itself may still be reclaimed by the OS.
 
 ### Anti-goals
 
@@ -239,7 +243,8 @@ not implement `onRenderProcessGone`, so an unhandled renderer kill takes the app
 - Chat history windowing (needed before a long-session pass).
 - Graph instancing and layout off the first paint.
 - Mascot DPR/MSAA reduction and dynamic code splitting.
-- Native `onTrimMemory` bridge and renderer-death recovery via Wry's class extension.
+- Native `onTrimMemory` bridge. Renderer-death recovery is implemented separately via Wry's class
+  extension (`RendererRecovery.kt` + `.cargo/config.toml`).
 
 ### Acceptance
 
@@ -259,8 +264,12 @@ cross-run    cold-start baseline within +/-25 MB of run 1; slope < 5 MB/run
   silently.
 - P0 unit/component tests pass.
 - Each post-fix run covers picker x10, 48 MP x5, background x10, 300-message chat, graph, and 15 min
-  endurance; reports host and renderer PIDs/PMF; shows no renderer kill, no tile exhaustion, and no
-  creep beyond the caps.
+  endurance; reports host and renderer PIDs/PMF; shows no **app-process** kill, no tile exhaustion,
+  and no creep beyond the caps. If the OS reclaims a renderer, the run must show
+  `POTAETO_RENDERER_GONE`, a controlled recreate, the same host PID, and the draft preserved;
+  an uncontrolled kill is a failure.
+- `chrome://crash` and `chrome://kill` both recover in place; the loop guard stops after two
+  automatic attempts and shows the native fallback.
 - The 300-message long-session phase is recorded as a known gap until P1 history windowing; it is
   not used to claim a pass.
 - The QA report states host-only vs renderer memory correctly.
