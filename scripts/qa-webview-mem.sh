@@ -133,12 +133,24 @@ host_pid() {
 }
 
 renderer_pid() {
-  local pid
-  pid=$(adb_shell ps -A -o PID,NAME \
-    | awk '/sandboxed_process/ && /webview/ { print $1; exit }')
+  local pid count
+  # Prefer the package-filtered process dump: the global `ps` table can list
+  # another app's WebView renderer, which would silently measure the wrong
+  # process. Only fall back to `ps` when exactly one sandboxed WebView exists.
+  pid=$(adb_shell dumpsys activity processes "$PACKAGE" \
+    | awk '/Isolated/ && /SandboxedProcessService/ {
+        if (match($0, /pid=[0-9]+/)) {
+          print substr($0, RSTART + 4, RLENGTH - 4)
+          exit
+        }
+      }')
   if [[ -z "$pid" ]]; then
-    pid=$(adb_shell dumpsys activity processes "$PACKAGE" \
-      | grep -oE '[0-9]+:[^ ]*sandboxed_process[^ ]*' | head -n1 | cut -d: -f1)
+    count=$(adb_shell ps -A -o PID,NAME \
+      | awk '/sandboxed_process/ && /webview/ { print $1 }' | wc -l)
+    if [[ "$count" == "1" ]]; then
+      pid=$(adb_shell ps -A -o PID,NAME \
+        | awk '/sandboxed_process/ && /webview/ { print $1; exit }')
+    fi
   fi
   printf '%s' "$pid"
 }
