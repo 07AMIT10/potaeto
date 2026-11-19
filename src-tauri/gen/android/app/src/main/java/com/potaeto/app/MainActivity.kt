@@ -24,10 +24,23 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     RendererRecovery.setVisible(this, true)
+    // Visible again: the picker/Home round trip is over, so the host no longer
+    // needs the foreground-service adj.
+    KeepAliveService.stop(this)
   }
 
   override fun onPause() {
     RendererRecovery.setVisible(this, false)
+    // The photo picker and Home both pause (not stop) this Activity. Cached at
+    // oom_score_adj 900 the host gets killed by LMKD, which no renderer-recovery
+    // code can survive, so promote it while it is still visible. Starting here
+    // is allowed because the Activity is still in the foreground; a refusal is
+    // logged and ignored rather than crashing.
+    if (isFinishing) {
+      KeepAliveService.stop(this)
+    } else {
+      KeepAliveService.start(this)
+    }
     super.onPause()
   }
 

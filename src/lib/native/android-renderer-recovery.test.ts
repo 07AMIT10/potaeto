@@ -23,6 +23,14 @@ const mainActivityKt = readFileSync(
   join(repoRoot, 'src-tauri/gen/android/app/src/main/java/com/potaeto/app/MainActivity.kt'),
   'utf8',
 );
+const keepAliveKt = readFileSync(
+  join(repoRoot, 'src-tauri/gen/android/app/src/main/java/com/potaeto/app/KeepAliveService.kt'),
+  'utf8',
+);
+const androidManifest = readFileSync(
+  join(repoRoot, 'src-tauri/gen/android/app/src/main/AndroidManifest.xml'),
+  'utf8',
+);
 
 describe('renderer recovery wiring', () => {
   it('injects onRenderProcessGone through Cargo [env] with force=true', () => {
@@ -97,5 +105,75 @@ describe('renderer recovery wiring', () => {
     expect(mainActivityKt).toContain('RendererRecovery.setVisible(this, false)');
     expect(mainActivityKt).toContain('override fun onWebViewCreate(webView: WebView)');
     expect(mainActivityKt).toContain('super.onWebViewCreate(webView)');
+  });
+});
+
+describe('foreground-service keep-alive', () => {
+  it('declares the foreground-service permissions and a shortService in the manifest', () => {
+    expect(androidManifest).toContain(
+      'android:name="android.permission.FOREGROUND_SERVICE"',
+    );
+    expect(androidManifest).toContain(
+      'android:name="android.permission.FOREGROUND_SERVICE_SHORT_SERVICE"',
+    );
+    expect(androidManifest).toContain('android:name=".KeepAliveService"');
+    expect(androidManifest).toMatch(
+      /<service[^>]*android:name="\.KeepAliveService"[\s\S]*?android:exported="false"[\s\S]*?android:foregroundServiceType="shortService"/,
+    );
+
+    // The existing surface must survive the addition.
+    expect(androidManifest).toContain('android:name="android.permission.INTERNET"');
+    expect(androidManifest).toContain('android:name="android.permission.CAMERA"');
+    expect(androidManifest).toContain('android.software.leanback');
+    expect(androidManifest).toContain('android:name=".MainActivity"');
+    expect(androidManifest).toContain('androidx.core.content.FileProvider');
+  });
+
+  it('promotes the process with the short-service type and stops on timeout', () => {
+    expect(keepAliveKt).toContain('package com.potaeto.app');
+    expect(keepAliveKt).toContain('class KeepAliveService : Service()');
+    expect(keepAliveKt).toContain('"potaeto_keepalive"');
+    expect(keepAliveKt).toContain('NotificationManager.IMPORTANCE_LOW');
+    expect(keepAliveKt).toContain('setSilent(true)');
+    expect(keepAliveKt).toContain('Intent(this, MainActivity::class.java)');
+
+    // Foreground promotion: typed on API 34+, two-arg form below that.
+    expect(keepAliveKt).toContain('startForeground(');
+    expect(keepAliveKt).toContain('ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE');
+    expect(keepAliveKt).toMatch(
+      /Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.UPSIDE_DOWN_CAKE/,
+    );
+
+    // The platform's 3-minute cap must stop the service, not ANR the app.
+    expect(keepAliveKt).toContain('override fun onTimeout(startId: Int)');
+    expect(keepAliveKt).toContain('override fun onTimeout(startId: Int, fgsType: Int)');
+    expect(keepAliveKt).toMatch(
+      /override fun onTimeout\(startId: Int, fgsType: Int\) \{[\s\S]*?stopSelf\(\)/,
+    );
+
+    // No wake locks, no network, no data, no sticky restart.
+    expect(keepAliveKt).toContain('START_NOT_STICKY');
+    expect(keepAliveKt).not.toContain('PARTIAL_WAKE_LOCK');
+    expect(keepAliveKt).not.toContain('WakeLock');
+    expect(keepAliveKt).not.toContain('START_STICKY');
+    expect(keepAliveKt).not.toMatch(/https?:\/\//);
+    expect(keepAliveKt).not.toContain('startActivity(');
+
+    // Cleanup on destroy.
+    expect(keepAliveKt).toMatch(
+      /override fun onDestroy\(\) \{[\s\S]*?stopForeground\(STOP_FOREGROUND_REMOVE\)[\s\S]*?super\.onDestroy\(\)/,
+    );
+  });
+
+  it('starts on pause and stops on resume without disturbing renderer recovery', () => {
+    expect(mainActivityKt).toMatch(
+      /override fun onPause\(\) \{[\s\S]*?RendererRecovery\.setVisible\(this, false\)[\s\S]*?if \(isFinishing\) \{[\s\S]*?KeepAliveService\.stop\(this\)[\s\S]*?else \{[\s\S]*?KeepAliveService\.start\(this\)/,
+    );
+    expect(mainActivityKt).toMatch(
+      /override fun onResume\(\) \{[\s\S]*?RendererRecovery\.setVisible\(this, true\)[\s\S]*?KeepAliveService\.stop\(this\)/,
+    );
+    // The keep-alive must never be able to take the Activity down.
+    expect(keepAliveKt).toMatch(/catch \(t: IllegalStateException\)/);
+    expect(keepAliveKt).toMatch(/catch \(t: SecurityException\)/);
   });
 });
