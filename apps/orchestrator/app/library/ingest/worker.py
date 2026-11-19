@@ -73,7 +73,7 @@ class LibraryIngestWorker:
             elif row["kind"] == "upload":
                 self._run_upload(row)
             elif row["kind"] == "librivox":
-                raise NotImplementedError("LibriVox imports arrive in Task 4")
+                self._run_librivox(row)
             else:
                 raise ValueError(f"unknown import kind: {row['kind']}")
         except Exception as exc:  # noqa: BLE001 - recorded on the import row
@@ -197,5 +197,28 @@ class LibraryIngestWorker:
         self.recordings.update_totals(recording_id, duration, 1)
         self.works.update(work_id, {"total_seconds": duration, "chapter_count": 1})
         counts = {"groups": 1, "chapters": 1}
+        self.imports.finish(import_id, work_id=work_id, counts=counts)
+        self.events.append(import_id, "done", counts)
+
+    def _run_librivox(self, row) -> None:
+        import httpx
+
+        from app.library.ingest.librivox import LibriVoxClient, LibriVoxImportAdapter
+
+        import_id = row["id"]
+        params = load_json(row["params_json"]) or {}
+        remote_id = row["remote_id"] or params.get("remote_id")
+        if not remote_id:
+            raise ValueError("librivox import is missing a remote_id")
+        self.imports.set_stage(import_id, "fetching", progress=10)
+        self.events.append(import_id, "stage", {"stage": "fetching"})
+        with httpx.Client() as http:
+            client = LibriVoxClient(
+                http,
+                base_url=self.settings.librivox_api_base,
+                timeout=self.settings.librivox_timeout_sec,
+            )
+            work_id = LibriVoxImportAdapter(self.db, client).import_book(str(remote_id))
+        counts = {"work_id": work_id}
         self.imports.finish(import_id, work_id=work_id, counts=counts)
         self.events.append(import_id, "done", counts)
