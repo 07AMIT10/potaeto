@@ -659,12 +659,32 @@ describe('VisionCompanionHUD', () => {
     await waitFor(() => expect(video.srcObject).toBe(stream));
 
     const status = screen.getByTestId('hud-camera-status');
+    act(() => video.dispatchEvent(new Event('playing')));
     expect(status).toHaveAttribute('aria-label', 'Camera live');
 
     act(() => track.onended?.(new Event('ended')));
 
     expect(track.stop).toHaveBeenCalled();
     expect(status).toHaveAttribute('aria-label', 'Camera off');
+  });
+
+  it('only reports the camera live once a frame is actually playing', async () => {
+    const { stream } = installCameraMock();
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+    const video = screen.getByTestId('hud-video-element') as HTMLVideoElement;
+    await waitFor(() => expect(video.srcObject).toBe(stream));
+
+    const status = screen.getByTestId('hud-camera-status');
+    // getUserMedia + srcObject alone is not a playing frame: autoplay can be
+    // blocked and the viewfinder then shows a frozen/black surface.
+    expect(status).toHaveAttribute('aria-label', 'Camera off');
+
+    act(() => video.dispatchEvent(new Event('playing')));
+
+    expect(status).toHaveAttribute('aria-label', 'Camera live');
+    expect(markerMocks.memMark).toHaveBeenCalledWith('cam', 'first-frame');
   });
 
   it('resumes the camera on window focus after a cancelled picker', async () => {

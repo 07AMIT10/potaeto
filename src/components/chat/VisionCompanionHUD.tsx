@@ -82,7 +82,7 @@ export function VisionCompanionHUD({
   const [analyzing, setAnalyzing] = useState(false);
   const [preparingUpload, setPreparingUpload] = useState(false);
   const [lastAnalysis, setLastAnalysis] = useState<string | null>(null);
-  const [lastHash, setLastHash] = useState<string | null>(null);
+  const lastHashRef = useRef<string | null>(null);
   const [sceneStatus, setSceneStatus] = useState<'live' | 'static'>('live');
   const [prompt, setPrompt] = useState(initialPrompt);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
@@ -222,13 +222,35 @@ export function VisionCompanionHUD({
           for (const track of stream.getTracks()) {
             track.onended = () => stopCamera();
             track.onmute = () => setIsStreaming(false);
+            // Android WebView can mute the track while the app is covered and
+            // leave the element paused on return; nudge playback when it lifts.
+            track.onunmute = () => {
+              void videoRef.current?.play().catch(() => {});
+            };
           }
           const video = videoRef.current;
           attachedVideo = video;
           video.srcObject = stream;
-          video.play().catch(() => {});
-          setIsStreaming(true);
           memMark('cam', 'start');
+          // A fresh stream gets a fresh activity baseline instead of comparing
+          // against the previous camera session's last frame.
+          lastHashRef.current = null;
+          // `isStreaming` is claimed by the element's `playing` event (or by a
+          // successful play with a decoded frame), never by getUserMedia alone:
+          // a blocked autoplay would otherwise look like a live frozen frame.
+          try {
+            await video.play();
+            if (
+              !isCancelled &&
+              video.readyState >= 2 &&
+              !video.paused
+            ) {
+              setIsStreaming(true);
+              memMark('cam', 'first-frame');
+            }
+          } catch {
+            // Autoplay can be blocked; stay "off" until playback really starts.
+          }
         }
       } catch (err: unknown) {
         if (isCancelled) return;
@@ -314,25 +336,31 @@ export function VisionCompanionHUD({
     };
   }, [isOpen, client]);
 
-  // Periodic perceptual hash check to monitor scene activity
+  // Periodic perceptual hash check to monitor scene activity. STATIC only
+  // means consecutive decoded frames are perceptually identical (dHash), not
+  // that the camera is dead: a fixed phone on a still scene reads STATIC.
   useEffect(() => {
     if (!isOpen || !isStreaming || !videoRef.current) return;
     const interval = setInterval(() => {
-      if (!videoRef.current || videoRef.current.readyState < 2) return;
+      const video = videoRef.current;
+      if (!video || video.paused || video.readyState < 2) return;
+      if (!video.videoWidth || !video.videoHeight) return;
       try {
-        const hash = computeDHash(videoRef.current);
-        if (lastHash) {
-          const dist = hammingDistance(lastHash, hash);
-          setSceneStatus(dist < 8 ? 'static' : 'live');
+        const hash = computeDHash(video);
+        const previous = lastHashRef.current;
+        if (previous) {
+          setSceneStatus(
+            hammingDistance(previous, hash) < 8 ? 'static' : 'live'
+          );
         }
-        setLastHash(hash);
+        lastHashRef.current = hash;
       } catch {
         // Ignore frame read failures
       }
     }, 1500);
 
     return () => clearInterval(interval);
-  }, [isOpen, isStreaming, lastHash]);
+  }, [isOpen, isStreaming]);
 
   /** Send one captured/uploaded frame through the authenticated vision path. */
   const submitAnalysis = useCallback(
@@ -370,10 +398,10 @@ export function VisionCompanionHUD({
     if (!frame) return null;
     try {
       const currentHash = computeDHash(videoRef.current);
-      if (shouldSkipInference(lastHash, currentHash)) {
+      if (shouldSkipInference(lastHashRef.current, currentHash)) {
         setSceneStatus('static');
       }
-      setLastHash(currentHash);
+      lastHashRef.current = currentHash;
     } catch {
       // Hashing is advisory; the frame is still valid.
     }
@@ -550,6 +578,8 @@ export function VisionCompanionHUD({
             Vision HUD
           </span>
           <span
+            data-testid="hud-scene-status"
+            title="Scene activity from perceptual hashing. STATIC means consecutive frames look identical, not that the camera is off."
             className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded-full font-mono uppercase ${
               sceneStatus === 'static'
                 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
@@ -628,6 +658,10 @@ export function VisionCompanionHUD({
             autoPlay
             playsInline
             muted
+            onPlaying={() => {
+              setIsStreaming(true);
+              memMark('cam', 'first-frame');
+            }}
             className="w-full h-full object-cover"
           />
         )}
