@@ -514,6 +514,7 @@ class AgentLoop:
             user_message,
             tools_enabled=self.tools_enabled,
             voice_mode=voice_mode,
+            tool_names=set(self.tools),
         )
         chat_messages = [ChatMessage(role=m.role, content=m.content) for m in context]
 

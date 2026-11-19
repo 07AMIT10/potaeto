@@ -245,6 +245,7 @@ def _start_telegram_bot(app: FastAPI) -> asyncio.Task | None:
             queue=state.turn_queue,
             max_tokens=state.settings.max_output_tokens,
             settings=state.settings,
+            task_engine=getattr(state, "task_engine", None),
         ),
         set(state.settings.telegram.allowed_chat_ids),
     )
