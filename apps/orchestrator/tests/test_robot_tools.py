@@ -301,6 +301,52 @@ async def test_status_reports_protocol_error_for_telemetry_only_firmware():
     assert "handshake failed" in body["last_error"].lower()
 
 
+class PressureMockUnifiedBridge(MockUnifiedBridge):
+    """Mock bridge that reports pressure in the firmware's kPa-era fields."""
+
+    def __init__(self, telemetry: dict) -> None:
+        super().__init__(connected=True)
+        self._telemetry = telemetry
+
+    @property
+    def latest_telemetry(self) -> dict:
+        return dict(self._telemetry)
+
+
+@pytest.mark.asyncio
+async def test_status_normalizes_kpa_pressure_to_hpa():
+    """Status telemetry uses the same <200 -> x10 rule as arduino_read/telemetry."""
+    mock = PressureMockUnifiedBridge(
+        {"press": 91.7, "pressHpa": 91.7, "temp": 28.4, "transport": "usb"}
+    )
+    set_unified_bridge(mock)  # type: ignore[arg-type]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        body = (await client.get("/v1/hardware/status")).json()
+
+    assert body["telemetry"]["press"] == 917.0
+    assert body["telemetry"]["pressHpa"] == 917.0
+    assert body["telemetry"]["temp"] == 28.4
+
+
+@pytest.mark.asyncio
+async def test_status_does_not_double_normalize_hpa_pressure():
+    """A 917.0 hPa frame stays 917.0; the heuristic is not applied twice."""
+    mock = PressureMockUnifiedBridge(
+        {"press": 917.0, "pressHpa": 917.0, "pressure": 1013.2, "transport": "usb"}
+    )
+    set_unified_bridge(mock)  # type: ignore[arg-type]
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        body = (await client.get("/v1/hardware/status")).json()
+
+    assert body["telemetry"]["press"] == 917.0
+    assert body["telemetry"]["pressHpa"] == 917.0
+    assert body["telemetry"]["pressure"] == 1013.2
+
+
 @pytest.mark.asyncio
 async def test_telemetry_includes_last_seen_and_protocol_fields():
     """Telemetry response carries last_telemetry_at, last_error, and protocol_version."""
