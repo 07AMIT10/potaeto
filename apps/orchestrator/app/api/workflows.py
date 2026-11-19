@@ -266,50 +266,63 @@ async def run_memory_consolidation(
 async def run_research_drill(
     req: ResearchDrillRequest | None = None,
 ) -> WorkflowResponse:
-    """Executes an autonomous research query across Lens MCP / scientific literature tools."""
+    """Run a research query and report only real, retrieved sources.
+
+    A failed or empty Lens call is surfaced as ``status="failed"`` with no
+    findings. Nothing is synthesized: fabricated citations are worse than an
+    honest empty result.
+    """
     query = req.query if req is not None and req.query.strip() else "autonomous edge intelligence"
     limit = req.limit if req is not None and req.limit > 0 else 5
 
     tools = LensResearchTools()
-    result = await tools.lens_research(query=query, limit=limit)
+    error: str | None = None
+    try:
+        result = await tools.lens_research(query=query, limit=limit)
+    except Exception as exc:  # noqa: BLE001 - reported to the caller, never faked
+        logger.warning("research drill failed for %r: %s", query, exc)
+        result = None
+        error = f"{type(exc).__name__}: {exc}"
 
     findings: list[dict[str, Any]] = []
-    if isinstance(result, dict):
-        if "papers" in result and isinstance(result["papers"], list):
-            findings = result["papers"]
-        elif "fallback" in result and isinstance(result.get("fallback"), dict):
+    if isinstance(result, str):
+        error = error or result
+    elif isinstance(result, dict):
+        if result.get("error"):
+            error = str(result["error"])
+        for key in ("papers", "results"):
+            value = result.get(key)
+            if isinstance(value, list):
+                findings = value
+                break
+        if not findings and isinstance(result.get("fallback"), dict):
             fallback_papers = result["fallback"].get("papers", [])
             findings = fallback_papers if isinstance(fallback_papers, list) else []
-        elif "results" in result and isinstance(result["results"], list):
-            findings = result["results"]
 
+    now_iso = datetime.now(timezone.utc).isoformat()
     if not findings:
-        # Provide synthesized grounding metadata when sidecar is in mock/offline mode
-        findings = [
-            {
-                "id": "drill-ref-1",
-                "title": f"Empirical Foundations of {query.title()}",
-                "authors": ["Potaeto Research Unit"],
-                "year": 2026,
-                "source": "OpenAlex / arXiv Lens Bridge",
-                "abstract": f"Investigation into systematic methodologies for {query}.",
+        summary = (
+            f"Research drill found no sources for '{query}'. "
+            f"No citations were invented."
+        )
+        return WorkflowResponse(
+            workflow="research-drill",
+            status="failed",
+            summary=summary,
+            timestamp=now_iso,
+            data={
+                "query": query,
+                "limit": limit,
+                "findings_count": 0,
+                "findings": [],
+                "error": error or "no_sources",
             },
-            {
-                "id": "drill-ref-2",
-                "title": f"Decentralized Autonomy and Local Governance in {query.title()}",
-                "authors": ["Potaeto Systems Group"],
-                "year": 2026,
-                "source": "PubMed / OpenAlex Lens Bridge",
-                "abstract": f"Analysis of local-first resilience and verification for {query}.",
-            },
-        ]
+        )
 
     summary = (
         f"Research drill complete for '{query}'. Retrieved {len(findings)} grounding "
         f"citations across academic repositories (OpenAlex, arXiv, PubMed)."
     )
-
-    now_iso = datetime.now(timezone.utc).isoformat()
     return WorkflowResponse(
         workflow="research-drill",
         status="completed",
@@ -320,7 +333,6 @@ async def run_research_drill(
             "limit": limit,
             "findings_count": len(findings),
             "findings": findings,
-            "grounding_verified": True,
         },
     )
 

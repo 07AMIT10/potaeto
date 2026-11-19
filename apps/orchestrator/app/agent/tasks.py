@@ -11,6 +11,7 @@ Features:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
@@ -68,6 +69,9 @@ class TaskEngine:
         worker_id: str | None = None,
         heartbeat_interval: float = 10.0,
         lease_duration: float = 40.0,
+        *,
+        registry: Any = None,
+        subagent_runner: Callable[[Any, Any, dict[str, Any]], Any] | None = None,
     ) -> None:
         self.conn = db_conn
         self.task_repo = TaskRepo(db_conn)
@@ -75,6 +79,12 @@ class TaskEngine:
         self.wf_repo = WorkflowDefinitionRepo(db_conn)
         self.approval_repo = approval_repo or ApprovalRepo(db_conn)
         self.swarm = swarm_coordinator or SwarmCoordinator()
+        #: Registry used by ``action`` DAG nodes. ``None`` means the engine
+        #: refuses to execute an action instead of pretending it succeeded.
+        self.registry = registry
+        #: Executor for ``subagent`` DAG nodes. ``None`` makes those nodes fail
+        #: with ``runner_required`` rather than return canned text.
+        self.subagent_runner = subagent_runner
         self.worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
         self.heartbeat_interval = heartbeat_interval
         self.lease_duration = lease_duration
@@ -288,14 +298,10 @@ class TaskEngine:
             if active_dag:
                 await self._execute_dag(task_id, active_dag, inputs or {})
             else:
-                # Default single-step simulation
-                self.task_repo.update_progress(task_id, 50)
-                await asyncio.sleep(0.5)
-                self.task_repo.complete_task(task_id, metadata={"summary": "Default task finished"})
-                self.emit_event(
-                    task_id,
-                    "task_completed",
-                    {"task_id": task_id, "status": "completed", "progress_pct": 100},
+                # Nothing was requested that can actually run. Never complete a
+                # task with a placeholder summary: that is fake success.
+                raise RuntimeError(
+                    "task has no goal and no DAG/workflow to execute"
                 )
 
         except asyncio.CancelledError:
@@ -427,7 +433,11 @@ class TaskEngine:
                 )
 
             # Execute node logic
-            node_output = await self._execute_node(node, node_outputs, task_id)
+            try:
+                node_output = await self._execute_node(node, node_outputs, task_id)
+            except Exception as exc:
+                self.step_repo.fail_step(step_id, str(exc))
+                raise
             node_outputs[node_id] = node_output
             self.step_repo.complete_step(step_id, outputs=node_output)
 
@@ -471,19 +481,47 @@ class TaskEngine:
                 parent_task_id=task_id,
                 context_variables=self._interpolate(config.get("context_variables", {}), context),
                 timeout_sec=config.get("timeout_sec"),
+                runner_fn=self.subagent_runner,
             )
+            if artifact.status != "completed":
+                raise RuntimeError(
+                    artifact.error
+                    or f"Subagent {role!r} finished with status {artifact.status!r}"
+                )
+            if not artifact.executive_summary.strip() and not artifact.key_findings:
+                raise RuntimeError(
+                    f"Subagent {role!r} returned no evidence; refusing to mark the step complete"
+                )
             return artifact.to_dict()
 
         if node_type == "action":
-            # Tool invocation or simulated action
-            tool_name = config.get("tool_name", "noop")
+            # Real tool invocation through the injected registry. There is no
+            # simulated path: a missing registry or tool fails the step.
+            tool_name = config.get("tool_name")
+            if not tool_name:
+                raise ValueError(f"action node {node.get('id')!r} has no tool_name")
             args = self._interpolate(config.get("arguments", {}), context)
-            return {"action": tool_name, "result": "ok", "inputs": args}
+            if self.registry is None:
+                raise RuntimeError(
+                    f"tool registry is not configured; refusing to simulate action {tool_name!r}"
+                )
+            tool_def = self.registry.get(tool_name)
+            if tool_def is None:
+                raise RuntimeError(f"tool {tool_name!r} is not registered")
+            if inspect.iscoroutinefunction(tool_def.handler):
+                result = await self.registry.execute_async(tool_name, args)
+            else:
+                result = await asyncio.to_thread(
+                    self.registry.execute, tool_name, args
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            return {"action": tool_name, "inputs": args, "result": result}
 
         if node_type == "approval_gate":
             return {"gate": node["id"], "decision": "approved"}
 
-        return {"result": "ok"}
+        raise ValueError(f"unsupported DAG node type: {node_type!r}")
 
     @staticmethod
     def _topological_sort(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -234,17 +234,28 @@ async def tasks_websocket(
 @router.post("/v1/swarms/spawn")
 async def spawn_subagent(
     req: SpawnSubagentRequest,
+    request: Request,
     ctx: Annotated[AuthContext, Depends(require_device)],
     swarm: Annotated[SwarmCoordinator, Depends(get_swarm_coordinator)],
 ) -> dict[str, Any]:
-    """Spawn an ephemeral subagent within host concurrency limits."""
-    artifact = await swarm.spawn_subagent(
-        role=req.subagent_role,
-        instruction=req.instruction,
-        parent_task_id=req.parent_task_id,
-        context_variables=req.context_variables,
-        timeout_sec=req.timeout_sec,
-    )
+    """Spawn an ephemeral subagent within host concurrency limits.
+
+    A real runner must be configured (app state or coordinator default). Without
+    one this returns 503 instead of a canned "completed" artifact.
+    """
+    try:
+        artifact = await swarm.spawn_subagent(
+            role=req.subagent_role,
+            instruction=req.instruction,
+            parent_task_id=req.parent_task_id,
+            context_variables=req.context_variables,
+            timeout_sec=req.timeout_sec,
+            runner_fn=getattr(request.app.state, "swarm_runner", None),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     return artifact.to_dict()
 
 

@@ -9,6 +9,18 @@ from app.agent.tasks import TaskEngine
 from app.db.connection import connect_db, run_migrations
 from app.db.repositories.approvals import ApprovalRepo
 from app.db.repositories.tasks import TaskRepo, TaskStepRepo, WorkflowDefinitionRepo
+from app.tools.registry import ToolRegistry
+
+
+def _fake_runner(profile, scratch_dir, context_vars):
+    """A real (non-canned) executor used only to test the DAG plumbing."""
+    return {
+        "subagent_role": profile.role,
+        "status": "completed",
+        "executive_summary": f"Ran {profile.role} on: {context_vars}",
+        "key_findings": ["synthetic test evidence"],
+        "outputs": {"result": "done"},
+    }
 
 
 @pytest.fixture
@@ -25,7 +37,10 @@ async def test_task_claim_and_lease_renewal(task_db):
     swarm = SwarmCoordinator()
     engine = TaskEngine(task_db, swarm_coordinator=swarm, heartbeat_interval=0.1, lease_duration=0.5)
 
-    task = await engine.enqueue_task(title="Background Task 1")
+    task = await engine.enqueue_task(
+        title="Background Task 1",
+        dag={"nodes": [{"id": "start", "type": "trigger", "label": "Start"}], "edges": []},
+    )
     task_id = task["id"]
 
     # Wait for execution to finish
@@ -35,6 +50,18 @@ async def test_task_claim_and_lease_renewal(task_db):
     assert updated is not None
     assert updated["status"] == "completed"
     assert updated["progress"] == 100
+
+
+@pytest.mark.asyncio
+async def test_task_without_goal_or_dag_fails(task_db):
+    """A bare task must fail instead of completing with a placeholder summary."""
+    engine = TaskEngine(task_db)
+    task = await engine.enqueue_task(title="Nothing to do")
+    await asyncio.sleep(0.2)
+
+    updated = engine.task_repo.get_task(task["id"])
+    assert updated["status"] == "failed"
+    assert "no goal" in (updated["error"] or "").lower()
 
 
 @pytest.mark.asyncio
@@ -70,7 +97,7 @@ async def test_recover_orphans_on_startup(task_db):
 async def test_dag_topological_execution_and_interpolation(task_db):
     """Execute a 3-node DAG with variable interpolation between steps."""
     swarm = SwarmCoordinator()
-    engine = TaskEngine(task_db, swarm_coordinator=swarm)
+    engine = TaskEngine(task_db, swarm_coordinator=swarm, subagent_runner=_fake_runner)
 
     dag = {
         "nodes": [
@@ -130,7 +157,12 @@ async def test_dag_approval_pause_and_resumption(task_db):
     """Verify DAG pauses at an approval_gate and resumes seamlessly upon approval."""
     swarm = SwarmCoordinator()
     approval_repo = ApprovalRepo(task_db)
-    engine = TaskEngine(task_db, swarm_coordinator=swarm, approval_repo=approval_repo)
+    engine = TaskEngine(
+        task_db,
+        swarm_coordinator=swarm,
+        approval_repo=approval_repo,
+        subagent_runner=_fake_runner,
+    )
 
     dag = {
         "nodes": [
@@ -222,11 +254,118 @@ async def test_sse_streaming_and_reconnection_replay(task_db):
 
 
 @pytest.mark.asyncio
+async def test_dag_action_node_calls_tool_registry(task_db):
+    """An action node must invoke the registered tool and persist its result."""
+    registry = ToolRegistry()
+    calls: list[dict] = []
+
+    def echo_probe(value: int = 0):
+        """Echo a probe value."""
+        calls.append({"value": value})
+        return {"ok": True, "value": value, "source": "real-tool"}
+
+    registry.register(echo_probe, name="echo_probe")
+    engine = TaskEngine(task_db, registry=registry)
+
+    dag = {
+        "nodes": [
+            {
+                "id": "probe",
+                "type": "action",
+                "label": "Probe",
+                "config": {"tool_name": "echo_probe", "arguments": {"value": 7}},
+            }
+        ],
+        "edges": [],
+    }
+    task = await engine.enqueue_task(title="Action node", dag=dag)
+    await asyncio.sleep(0.3)
+
+    updated = engine.task_repo.get_task(task["id"])
+    assert updated["status"] == "completed"
+    assert calls == [{"value": 7}]
+
+    steps = engine.step_repo.list_steps(task["id"])
+    assert steps[0]["status"] == "completed"
+    assert steps[0]["outputs"]["result"]["source"] == "real-tool"
+
+
+@pytest.mark.asyncio
+async def test_dag_action_node_missing_tool_fails(task_db):
+    """A missing tool is an explicit failure, never {'result': 'ok'}."""
+    registry = ToolRegistry()
+    engine = TaskEngine(task_db, registry=registry)
+
+    dag = {
+        "nodes": [
+            {
+                "id": "probe",
+                "type": "action",
+                "label": "Probe",
+                "config": {"tool_name": "does_not_exist"},
+            }
+        ],
+        "edges": [],
+    }
+    task = await engine.enqueue_task(title="Missing tool", dag=dag)
+    await asyncio.sleep(0.3)
+
+    updated = engine.task_repo.get_task(task["id"])
+    assert updated["status"] == "failed"
+    assert "not registered" in (updated["error"] or "")
+
+    steps = engine.step_repo.list_steps(task["id"])
+    assert steps[0]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_dag_subagent_without_runner_fails(task_db):
+    """A subagent node with no runner fails instead of returning canned text."""
+    engine = TaskEngine(task_db)
+
+    dag = {
+        "nodes": [
+            {
+                "id": "research",
+                "type": "subagent",
+                "subagent_role": "sub_research",
+                "label": "Research",
+                "config": {"instruction": "Do research"},
+            }
+        ],
+        "edges": [],
+    }
+    task = await engine.enqueue_task(title="No runner", dag=dag)
+    await asyncio.sleep(0.3)
+
+    updated = engine.task_repo.get_task(task["id"])
+    assert updated["status"] == "failed"
+    assert "runner" in (updated["error"] or "").lower()
+
+
+@pytest.mark.asyncio
 async def test_task_cancellation(task_db):
     """Verify in-flight task can be cancelled cleanly."""
-    engine = TaskEngine(task_db)
-    task = await engine.enqueue_task(title="Cancel Me")
+    async def slow_runner(profile, scratch_dir, context_vars):
+        await asyncio.sleep(5)
+        return {"executive_summary": "late", "status": "completed"}
+
+    engine = TaskEngine(task_db, subagent_runner=slow_runner)
+    dag = {
+        "nodes": [
+            {
+                "id": "slow",
+                "type": "subagent",
+                "subagent_role": "sub_research",
+                "label": "Slow work",
+                "config": {"instruction": "Take your time"},
+            }
+        ],
+        "edges": [],
+    }
+    task = await engine.enqueue_task(title="Cancel Me", dag=dag)
     task_id = task["id"]
+    await asyncio.sleep(0.1)
 
     cancelled = await engine.cancel_task(task_id)
     assert cancelled is True

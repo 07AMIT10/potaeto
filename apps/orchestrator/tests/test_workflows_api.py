@@ -112,8 +112,14 @@ def test_memory_consolidation_workflow(test_client):
 
 
 @pytest.mark.asyncio
-async def test_research_drill_workflow(test_client):
+async def test_research_drill_workflow(test_client, monkeypatch):
     client, _, _ = test_client
+
+    class FakeLens:
+        async def lens_research(self, query, limit=5):
+            return {"papers": [{"id": "arxiv:1234.5678", "title": "Real Paper"}]}
+
+    monkeypatch.setattr("app.api.workflows.LensResearchTools", FakeLens)
 
     resp = client.post(
         "/v1/workflows/research-drill",
@@ -124,9 +130,32 @@ async def test_research_drill_workflow(test_client):
 
     assert res["workflow"] == "research-drill"
     assert res["status"] == "completed"
-    assert "findings" in res["data"]
-    assert res["data"]["findings_count"] > 0
-    assert res["data"]["grounding_verified"] is True
+    assert res["data"]["findings_count"] == 1
+    assert res["data"]["findings"][0]["title"] == "Real Paper"
+    assert "grounding_verified" not in res["data"]
+
+
+@pytest.mark.asyncio
+async def test_research_drill_never_fabricates_sources(test_client, monkeypatch):
+    """An empty or failed Lens result is an honest failure, not invented papers."""
+    client, _, _ = test_client
+
+    class EmptyLens:
+        async def lens_research(self, query, limit=5):
+            return {"papers": []}
+
+    monkeypatch.setattr("app.api.workflows.LensResearchTools", EmptyLens)
+
+    resp = client.post(
+        "/v1/workflows/research-drill",
+        json={"query": "no such field", "limit": 3},
+    )
+    assert resp.status_code == 200
+    res = resp.json()
+    assert res["status"] == "failed"
+    assert res["data"]["findings"] == []
+    assert res["data"]["findings_count"] == 0
+    assert "grounding_verified" not in res["data"]
 
 
 def test_hardware_sweep_workflow(test_client):

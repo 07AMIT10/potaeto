@@ -14,6 +14,17 @@ from app.agent.swarm import (
 
 
 @pytest.mark.asyncio
+async def test_spawn_without_runner_is_refused():
+    """The coordinator must never return a canned artifact when no runner exists."""
+    coordinator = SwarmCoordinator(max_concurrency=2)
+    with pytest.raises(RuntimeError, match="runner is not configured"):
+        await coordinator.spawn_subagent(
+            role="sub_research", instruction="Do research"
+        )
+    assert coordinator.active_count == 0
+
+
+@pytest.mark.asyncio
 async def test_swarm_bounded_concurrency():
     """Verify host concurrency is strictly bounded to max 2 active subagents."""
     coordinator = SwarmCoordinator(max_concurrency=2)

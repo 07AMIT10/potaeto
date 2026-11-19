@@ -40,7 +40,7 @@ def test_tasks_api_lifecycle(client: TestClient, paired_device):
 
 
 def test_swarms_api(client: TestClient, paired_device):
-    """Test /v1/swarms/status and /v1/swarms/spawn."""
+    """Test /v1/swarms/status and /v1/swarms/spawn with a real runner injected."""
     token = paired_device.token
     headers = {"Authorization": f"Bearer {token}"}
 
@@ -49,6 +49,15 @@ def test_swarms_api(client: TestClient, paired_device):
     assert status_resp.status_code == 200
     data = status_resp.json()
     assert data["host_concurrency"]["max_concurrency"] == 2
+
+    async def fake_runner(profile, scratch_dir, context_vars):
+        return {
+            "subagent_role": profile.role,
+            "status": "completed",
+            "executive_summary": "runner executed",
+        }
+
+    client.app.state.swarm_runner = fake_runner
 
     # Spawn subagent
     spawn_resp = client.post(
@@ -63,6 +72,23 @@ def test_swarms_api(client: TestClient, paired_device):
     artifact = spawn_resp.json()
     assert artifact["subagent_role"] == "sub_research"
     assert artifact["status"] == "completed"
+    assert artifact["executive_summary"] == "runner executed"
+
+
+def test_swarms_api_without_runner_is_503(client: TestClient, paired_device):
+    """No configured runner must fail loudly, not fabricate an artifact."""
+    token = paired_device.token
+    headers = {"Authorization": f"Bearer {token}"}
+    client.app.state.swarm_coordinator.runner = None
+    client.app.state.swarm_runner = None
+
+    resp = client.post(
+        "/v1/swarms/spawn",
+        json={"subagent_role": "sub_research", "instruction": "Anything"},
+        headers=headers,
+    )
+    assert resp.status_code == 503
+    assert "runner" in resp.text.lower()
 
 
 def test_dag_workflows_api_and_cycle_rejection(client: TestClient, paired_device):
