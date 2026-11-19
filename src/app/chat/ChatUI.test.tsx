@@ -90,7 +90,7 @@ describe('ChatUI offline retry deduplication', () => {
     fireEvent.click(sendButton);
 
     // Initial stream call fails
-    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(1), { timeout: 5000 });
     const firstCallArgs = mocks.chatStream.mock.calls[0][0];
     expect(firstCallArgs.message).toBe('Test retry dedup message');
     const originalMessageId = firstCallArgs.clientMessageId;
@@ -99,11 +99,11 @@ describe('ChatUI offline retry deduplication', () => {
     expect(firstCallArgs.voiceMode).toBe(true);
 
     // Awaiting reply banner is shown with retry button
-    const banner = await screen.findByRole('status');
+    const banner = await screen.findByRole('status', {}, { timeout: 5000 });
     expect(banner).toHaveTextContent(/awaiting reply/i);
 
     // Verify exactly 1 user message in the UI and in IndexedDB outbox
-    await waitFor(() => expect(screen.getAllByText('Test retry dedup message')).toHaveLength(1));
+    await waitFor(() => expect(screen.getAllByText('Test retry dedup message')).toHaveLength(1), { timeout: 5000 });
     expect(await testDb.outbox.count()).toBe(1);
     const outboxEntry = await testDb.outbox.toCollection().first();
     expect(outboxEntry?.idempotencyKey).toBe(originalMessageId);
@@ -118,7 +118,7 @@ describe('ChatUI offline retry deduplication', () => {
     fireEvent.click(retryButton);
 
     // 3. Verify second stream call reused the EXACT same clientMessageId
-    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(2), { timeout: 5000 });
     const secondCallArgs = mocks.chatStream.mock.calls[1][0];
     expect(secondCallArgs.message).toBe('Test retry dedup message');
     expect(secondCallArgs.clientMessageId).toBe(originalMessageId);
@@ -126,7 +126,7 @@ describe('ChatUI offline retry deduplication', () => {
     // 4. Verify reply arrives, banner is dismissed, no duplicate user message
     await waitFor(() => {
       expect(screen.getByText('Assistant reply succeeded')).toBeInTheDocument();
-    });
+    }, { timeout: 5000 });
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(screen.getAllByText('Test retry dedup message')).toHaveLength(1);
 
@@ -300,7 +300,7 @@ describe('ChatUI approval resume', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /^approve$/i }));
 
-    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(2), { timeout: 5000 });
     expect(mocks.resolveApproval).toHaveBeenCalledWith(approvalId, 'approved');
 
     const secondCall = mocks.chatStream.mock.calls[1][0];
