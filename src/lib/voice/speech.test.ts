@@ -135,6 +135,39 @@ Enjoy! [model-restriction-2026]
     expect(player.isSpeaking()).toBe(false);
   });
 
+  it('sends bearer and credentials on synthesize requests', async () => {
+    localStorage.setItem('potaeto_device_token', 'device-token');
+    const mockBlob = new Blob(['RIFF....WAVE'], { type: 'audio/wav' });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        blob: () => Promise.resolve(mockBlob),
+      })
+    );
+    vi.stubGlobal('URL', {
+      createObjectURL: vi.fn().mockReturnValue('blob:auth-test'),
+      revokeObjectURL: vi.fn(),
+    });
+    vi.stubGlobal('Audio', class {
+      src = '';
+      onended: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      play = vi.fn().mockImplementation(() => {
+        setTimeout(() => this.onended?.(), 5);
+        return Promise.resolve();
+      });
+      pause = vi.fn();
+    });
+
+    await player.speak('Credentials please', { coreBaseUrl: 'http://127.0.0.1:8010' });
+
+    const [, init] = vi.mocked(fetch).mock.calls[0];
+    expect(init?.credentials).toBe('include');
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer device-token');
+  });
+
   describe('ClientSentenceSplitter', () => {
     it('splits on Clause 0 early after 5 words on comma/dash/colon', () => {
       const splitter = new ClientSentenceSplitter(5);
@@ -195,12 +228,15 @@ Enjoy! [model-restriction-2026]
 
   describe('SpeechPlayer startStream (FIFO queue & parallel prefetch)', () => {
     it('streams sentence chunks, prefetches in parallel, and plays in order', async () => {
+      localStorage.setItem('potaeto_device_token', 'device-token');
       const mockBlob = new Blob(['RIFF....WAVE'], { type: 'audio/wav' });
       const fetchCalls: string[] = [];
+      const fetchInits: RequestInit[] = [];
 
       vi.stubGlobal('fetch', vi.fn().mockImplementation((url, init) => {
         const body = JSON.parse(init.body as string);
         fetchCalls.push(body.text);
+        fetchInits.push(init as RequestInit);
         return Promise.resolve({
           ok: true,
           blob: () => Promise.resolve(mockBlob),
@@ -235,6 +271,10 @@ Enjoy! [model-restriction-2026]
       expect(fetchCalls.length).toBeGreaterThanOrEqual(2);
       expect(fetchCalls[0]).toContain('First clause of speech is ready right now');
       expect(player.isSpeaking()).toBe(false);
+      for (const init of fetchInits) {
+        expect(init.credentials).toBe('include');
+        expect(new Headers(init.headers).get('authorization')).toBe('Bearer device-token');
+      }
     });
   });
 });

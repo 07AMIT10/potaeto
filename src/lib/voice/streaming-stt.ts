@@ -3,7 +3,7 @@
  * downsampling to 16kHz 16-bit mono PCM, and streaming over WebSocket to `/v1/voice/stream/stt`.
  */
 
-import { DEFAULT_REMOTE_CORE_URL, resolveCoreBaseUrl } from '@/lib/core/config';
+import { voiceWebSocketProtocols, voiceWebSocketUrl } from './auth';
 
 export interface StreamingSttOptions {
   wsUrl?: string;
@@ -80,15 +80,7 @@ export class StreamingSttClient {
   }
 
   private resolveWsUrl(customUrl?: string): string {
-    if (customUrl) return customUrl;
-    let coreUrl = resolveCoreBaseUrl();
-    if (!coreUrl && typeof window !== 'undefined') {
-      coreUrl = window.location.origin;
-    }
-    coreUrl = coreUrl || DEFAULT_REMOTE_CORE_URL;
-    const wsProto = coreUrl.startsWith('https') ? 'wss' : 'ws';
-    const host = coreUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-    return `${wsProto}://${host}/v1/voice/stream/stt`;
+    return customUrl || voiceWebSocketUrl(undefined, '/v1/voice/stream/stt');
   }
 
   async start(options: StreamingSttOptions = {}): Promise<void> {
@@ -104,7 +96,7 @@ export class StreamingSttClient {
     try {
       // 1. Establish WebSocket
       await new Promise<void>((resolve, reject) => {
-        const ws = new WebSocket(wsUrl);
+        const ws = new WebSocket(wsUrl, voiceWebSocketProtocols(options.authToken));
         ws.binaryType = 'arraybuffer';
 
         ws.onopen = () => {

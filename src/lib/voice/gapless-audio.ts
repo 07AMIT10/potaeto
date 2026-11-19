@@ -3,7 +3,7 @@
  * with immediate interruption on barge-in.
  */
 
-import { DEFAULT_REMOTE_CORE_URL, resolveCoreBaseUrl } from '@/lib/core/config';
+import { voiceWebSocketProtocols, voiceWebSocketUrl } from './auth';
 
 export interface GaplessAudioOptions {
   sampleRate?: number; // default 16000
@@ -149,6 +149,7 @@ export class GaplessAudioPlayer {
 
 export interface StreamingTtsOptions {
   wsUrl?: string;
+  authToken?: string;
   voice?: string;
   onSentenceStart?: (index: number, text: string) => void;
   onSentenceEnd?: (index: number) => void;
@@ -179,15 +180,7 @@ export class StreamingTtsClient {
   }
 
   private resolveWsUrl(customUrl?: string): string {
-    if (customUrl) return customUrl;
-    let coreUrl = resolveCoreBaseUrl();
-    if (!coreUrl && typeof window !== 'undefined') {
-      coreUrl = window.location.origin;
-    }
-    coreUrl = coreUrl || DEFAULT_REMOTE_CORE_URL;
-    const wsProto = coreUrl.startsWith('https') ? 'wss' : 'ws';
-    const host = coreUrl.replace(/^https?:\/\//, '').replace(/\/+$/, '');
-    return `${wsProto}://${host}/v1/voice/stream/tts`;
+    return customUrl || voiceWebSocketUrl(undefined, '/v1/voice/stream/tts');
   }
 
   /**
@@ -201,7 +194,7 @@ export class StreamingTtsClient {
     const wsUrl = this.resolveWsUrl(options.wsUrl);
 
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl, voiceWebSocketProtocols(options.authToken));
       ws.binaryType = 'arraybuffer';
       this.socket = ws;
 

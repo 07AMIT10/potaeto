@@ -5,6 +5,7 @@ import {
   resampleTo16k,
   type HandsFreeState,
 } from './hands-free-controller';
+import { VOICE_AUTH_REQUIRED_MESSAGE } from './auth';
 
 // Mock AudioContext for HandsFree tests
 class MockAudioContext {
@@ -446,6 +447,50 @@ describe('HandsFreeVoiceController', () => {
       expect(controller.getState()).toBe('listening');
 
       controller.stop();
+    });
+
+    it('sends bearer and credentials on transcribe', async () => {
+      const customFetch = vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ text: 'hello' }),
+      });
+
+      const controller = new HandsFreeVoiceController({
+        baseUrl: 'http://127.0.0.1:8010',
+        authToken: 'device-token',
+        customFetch: customFetch as unknown as typeof fetch,
+      });
+
+      await (
+        controller as unknown as { transcribeAudio(blob: Blob): Promise<void> }
+      ).transcribeAudio(new Blob(['x'], { type: 'audio/wav' }));
+
+      expect(customFetch).toHaveBeenCalledTimes(1);
+      const [, init] = customFetch.mock.calls[0];
+      expect(init.credentials).toBe('include');
+      expect(new Headers(init.headers).get('authorization')).toBe('Bearer device-token');
+    });
+
+    it('reports VoiceAuthError without calling onError as an unknown failure', async () => {
+      const customFetch = vi.fn().mockResolvedValue({ ok: false, status: 401 });
+      const onAuthError = vi.fn();
+      const onError = vi.fn();
+
+      const controller = new HandsFreeVoiceController({
+        baseUrl: 'http://127.0.0.1:8010',
+        customFetch: customFetch as unknown as typeof fetch,
+        onAuthError,
+        onError,
+      });
+
+      await (
+        controller as unknown as { transcribeAudio(blob: Blob): Promise<void> }
+      ).transcribeAudio(new Blob(['x'], { type: 'audio/wav' }));
+
+      expect(onAuthError).toHaveBeenCalledTimes(1);
+      expect(onAuthError).toHaveBeenCalledWith(VOICE_AUTH_REQUIRED_MESSAGE);
+      expect(onError).not.toHaveBeenCalled();
     });
   });
 });

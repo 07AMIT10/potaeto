@@ -1,7 +1,34 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup } from '@testing-library/react';
+import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { VoiceAmbientOrb } from './VoiceAmbientOrb';
 import { speechPlayer } from '@/lib/voice/speech';
+import { postVoiceTranscribe } from '@/lib/voice/transcribe';
+
+vi.mock('@/lib/voice/transcribe', () => ({
+  postVoiceTranscribe: vi.fn(),
+}));
+
+class MockMediaRecorder {
+  static isTypeSupported = vi.fn(() => true);
+
+  state: 'inactive' | 'recording' = 'inactive';
+  mimeType = 'audio/webm';
+  ondataavailable: ((event: { data: Blob }) => void) | null = null;
+  onstop: (() => void) | null = null;
+
+  constructor(public stream: MediaStream) {}
+
+  start() {
+    this.state = 'recording';
+  }
+
+  stop() {
+    this.state = 'inactive';
+    this.ondataavailable?.({ data: new Blob(['recorded'], { type: 'audio/webm' }) });
+    this.onstop?.();
+  }
+}
+
 
 describe('VoiceAmbientOrb', () => {
   beforeEach(() => {
@@ -18,6 +45,39 @@ describe('VoiceAmbientOrb', () => {
     const button = screen.getByRole('button', { name: /tap to speak/i });
     expect(button).toBeInTheDocument();
     expect(screen.getByText('Tap to talk')).toBeInTheDocument();
+  });
+
+  it('uploads the recorded blob through the shared transcribe helper', async () => {
+    vi.mocked(postVoiceTranscribe).mockResolvedValue('hello from orb');
+    const onTranscript = vi.fn();
+    const mockStream = {
+      getTracks: vi.fn().mockReturnValue([{ stop: vi.fn() }]),
+    };
+    Object.assign(navigator, {
+      mediaDevices: {
+        getUserMedia: vi.fn().mockResolvedValue(mockStream),
+      },
+    });
+    vi.stubGlobal('MediaRecorder', MockMediaRecorder);
+
+    render(<VoiceAmbientOrb onTranscript={onTranscript} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /tap to speak/i }));
+    await waitFor(() =>
+      expect(
+        screen.getByRole('button', { name: /stop recording speech/i })
+      ).toBeInTheDocument()
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /stop recording speech/i }));
+
+    await waitFor(() => expect(postVoiceTranscribe).toHaveBeenCalledTimes(1));
+    const [blob, options] = vi.mocked(postVoiceTranscribe).mock.calls[0];
+    expect(blob).toBeInstanceOf(Blob);
+    expect(options?.filename).toBe('speech.webm');
+    await waitFor(() => expect(onTranscript).toHaveBeenCalledWith('hello from orb'));
+
+    vi.unstubAllGlobals();
   });
 
   it('renders warm amber rhythmic soundwave bars and rings when isSpeaking is true', () => {

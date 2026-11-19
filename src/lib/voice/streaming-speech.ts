@@ -10,6 +10,7 @@
  */
 
 import { resolveCoreBaseUrl } from '@/lib/core/config';
+import { surfaceVoiceAuthError, voiceRequestInit } from './auth';
 import { GaplessAudioPlayer } from './gapless-audio';
 import {
   ClientSentenceSplitter,
@@ -76,6 +77,7 @@ export class StreamingSpeechPlayer {
 
   private streamId = 0;
   private usingFallback = false;
+  private authFailed = false;
   private playedAny = false;
   private collectedText = '';
   private detectedEngine: string | null = null;
@@ -124,6 +126,7 @@ export class StreamingSpeechPlayer {
     this.drained = false;
     this.drainResolvers = [];
     this.usingFallback = false;
+    this.authFailed = false;
     this.playedAny = false;
     this.collectedText = '';
     this.detectedEngine = null;
@@ -244,6 +247,7 @@ export class StreamingSpeechPlayer {
     this.wakeConsumer = null;
     this.resolveDrain();
     this.usingFallback = false;
+    this.authFailed = false;
     this.collectedText = '';
     this.markPlaybackDone();
 
@@ -279,7 +283,7 @@ export class StreamingSpeechPlayer {
   }
 
   private fillPrefetch(): void {
-    if (this.usingFallback) return;
+    if (this.usingFallback || this.authFailed) return;
     while (
       this.fetchPromises.size < this.maxPrefetch &&
       this.nextToFetch < this.sentences.length
@@ -299,23 +303,24 @@ export class StreamingSpeechPlayer {
 
   private async requestSentence(text: string): Promise<Response | null> {
     const baseUrl = resolveCoreBaseUrl(this.options.coreBaseUrl);
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const token =
-      this.options.authToken ||
-      (typeof window !== 'undefined' ? localStorage.getItem('potaeto_device_token') : null);
-    if (token) headers['Authorization'] = `Bearer ${token}`;
 
     try {
-      return await fetch(`${baseUrl}/v1/voice/stream/tts`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          text,
-          voice: this.options.voice || 'kokoro:af_bella+af_heart',
-          speed: this.options.rate ?? 1.0,
-        }),
-        signal: this.abortController?.signal,
-      });
+      return await fetch(
+        `${baseUrl}/v1/voice/stream/tts`,
+        voiceRequestInit(
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              text,
+              voice: this.options.voice || 'kokoro:af_bella+af_heart',
+              speed: this.options.rate ?? 1.0,
+            }),
+            signal: this.abortController?.signal,
+          },
+          this.options.authToken
+        )
+      );
     } catch {
       return null;
     }
@@ -324,7 +329,7 @@ export class StreamingSpeechPlayer {
   private async consumeLoop(): Promise<void> {
     const streamId = this.streamId;
     try {
-      while (this.streamId === streamId) {
+      while (this.streamId === streamId && !this.authFailed) {
         if (this.nextToConsume >= this.sentences.length) {
           if (this.streamEnded) {
             this.resolveDrain();
@@ -344,6 +349,15 @@ export class StreamingSpeechPlayer {
         const response = responsePromise ? await responsePromise : null;
 
         if (this.streamId !== streamId) return;
+
+        // A 401 means the device must re-pair. Stop cleanly: never fall back
+        // to WAV/device TTS and never overlap the sentence that already played.
+        if (response?.status === 401) {
+          this.authFailed = true;
+          surfaceVoiceAuthError(this.options.onAuthError);
+          this.resolveDrain();
+          return;
+        }
 
         if (!response || !response.ok || !response.body) {
           this.activateFallback(response ? `http ${response.status}` : 'network');

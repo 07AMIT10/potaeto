@@ -102,7 +102,7 @@ class MockWebSocket {
   onerror: ((ev: unknown) => void) | null = null;
   onclose: (() => void) | null = null;
 
-  constructor(public url: string) {
+  constructor(public url: string, public protocols?: string[]) {
     setTimeout(() => this.onopen?.(), 5);
   }
 
@@ -130,9 +130,7 @@ describe('DuplexVoiceClient', () => {
     it('resolves duplex WebSocket URL correctly from http and https bases', () => {
       expect(resolveDuplexWsUrl('http://127.0.0.1:8010')).toBe('ws://127.0.0.1:8010/v1/voice/duplex');
       expect(resolveDuplexWsUrl('https://api.potaeto.internal')).toBe('wss://api.potaeto.internal/v1/voice/duplex');
-      expect(resolveDuplexWsUrl('http://127.0.0.1:8010', 'token-abc')).toBe(
-        'ws://127.0.0.1:8010/v1/voice/duplex?token=token-abc'
-      );
+      expect(resolveDuplexWsUrl('http://127.0.0.1:8010')).not.toContain('token=');
     });
 
     it('downsamples audio to 16kHz mono PCM accurately with clamping', () => {
@@ -211,6 +209,32 @@ describe('DuplexVoiceClient', () => {
         aec_enabled: true,
         sample_rate: 16000,
       });
+
+      client.stop();
+    });
+
+    it('offers the device token as a subprotocol', async () => {
+      let capturedWs: MockWebSocket | null = null;
+      class CustomWS extends MockWebSocket {
+        constructor(url: string, protocols?: string[]) {
+          super(url, protocols);
+          capturedWs = this;
+        }
+      }
+
+      const client = new DuplexVoiceClient({
+        baseUrl: 'http://127.0.0.1:8010',
+        authToken: 'token-abc',
+        customWebSocketClass: CustomWS as unknown as typeof WebSocket,
+        customMediaStream: {
+          getTracks: vi.fn().mockReturnValue([{ stop: vi.fn() }]),
+        } as unknown as MediaStream,
+      });
+
+      await client.start();
+
+      expect(capturedWs).not.toBeNull();
+      expect(capturedWs!.protocols).toEqual(['potaeto.v1', 'token-abc']);
 
       client.stop();
     });

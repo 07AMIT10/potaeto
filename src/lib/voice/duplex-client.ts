@@ -10,7 +10,7 @@
  * - Manages turn-taking state: 'idle' | 'listening' | 'po_speaking' | 'overlapping' | 'interrupted'.
  */
 
-import { DEFAULT_REMOTE_CORE_URL, resolveCoreBaseUrl } from '@/lib/core/config';
+import { voiceWebSocketProtocols, voiceWebSocketUrl } from './auth';
 
 export type DuplexState = 'idle' | 'listening' | 'po_speaking' | 'overlapping' | 'interrupted';
 
@@ -98,29 +98,11 @@ export function downsampleTo16kMono(
 }
 
 /**
- * Resolve the duplex WebSocket endpoint from base URL and device token.
+ * Resolve the duplex WebSocket endpoint from a base URL. The device token is
+ * offered as a subprotocol by the client, never as a query parameter.
  */
-export function resolveDuplexWsUrl(baseUrl?: string, authToken?: string): string {
-  let base = baseUrl;
-  if (!base) {
-    base = resolveCoreBaseUrl();
-    if (!base && typeof window !== 'undefined') {
-      base = window.location.origin;
-    }
-  }
-  base = base || DEFAULT_REMOTE_CORE_URL;
-
-  let wsUrl = base.replace(/^http:\/\//, 'ws://').replace(/^https:\/\//, 'wss://').replace(/\/+$/, '');
-  if (!wsUrl.includes('/v1/voice/duplex')) {
-    wsUrl += '/v1/voice/duplex';
-  }
-
-  const token = authToken || (typeof window !== 'undefined' ? localStorage.getItem('potaeto_device_token') : null);
-  if (token) {
-    const separator = wsUrl.includes('?') ? '&' : '?';
-    wsUrl += `${separator}token=${encodeURIComponent(token)}`;
-  }
-  return wsUrl;
+export function resolveDuplexWsUrl(baseUrl?: string): string {
+  return voiceWebSocketUrl(baseUrl, '/v1/voice/duplex');
 }
 
 export class DuplexVoiceClient {
@@ -237,7 +219,7 @@ export class DuplexVoiceClient {
    */
   private connectWebSocket(): Promise<void> {
     return new Promise((resolve, reject) => {
-      const wsUrl = this.options.wsUrl || resolveDuplexWsUrl(this.options.baseUrl, this.options.authToken);
+      const wsUrl = this.options.wsUrl || resolveDuplexWsUrl(this.options.baseUrl);
       const WS = this.options.customWebSocketClass || (typeof WebSocket !== 'undefined' ? WebSocket : null);
 
       if (!WS) {
@@ -248,7 +230,7 @@ export class DuplexVoiceClient {
       }
 
       try {
-        const ws = new WS(wsUrl);
+        const ws = new WS(wsUrl, voiceWebSocketProtocols(this.options.authToken));
         ws.binaryType = 'arraybuffer';
         this.ws = ws;
 

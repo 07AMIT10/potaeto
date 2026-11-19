@@ -96,7 +96,7 @@ class MockWebSocket {
   onerror: ((ev: unknown) => void) | null = null;
   onclose: (() => void) | null = null;
 
-  constructor(public url: string) {
+  constructor(public url: string, public protocols?: string[]) {
     setTimeout(() => this.onopen?.(), 5);
   }
 
@@ -202,6 +202,7 @@ describe('Streaming Voice Modules', () => {
 
       const speakPromise = client.speak('Hello world! Sentence two.', {
         wsUrl: 'ws://localhost:8010/v1/voice/stream/tts',
+        authToken: 'tok',
         onSentenceStart,
         onSentenceEnd,
         onDone,
@@ -212,6 +213,7 @@ describe('Streaming Voice Modules', () => {
 
       const mockWs = (client as unknown as { socket: MockWebSocket }).socket;
       expect(mockWs).toBeDefined();
+      expect(mockWs.protocols).toEqual(['potaeto.v1', 'tok']);
       expect(mockWs.sentData.length).toBe(1);
       const initialPayload = JSON.parse(mockWs.sentData[0] as string);
       expect(initialPayload.type).toBe('prompt');
@@ -296,6 +298,7 @@ describe('Streaming Voice Modules', () => {
 
       await client.start({
         wsUrl: 'ws://localhost:8010/v1/voice/stream/stt',
+        authToken: 'tok',
         onPartial,
         onFinal,
       });
@@ -304,6 +307,7 @@ describe('Streaming Voice Modules', () => {
 
       const mockWs = (client as unknown as { socket: MockWebSocket }).socket;
       expect(mockWs).toBeDefined();
+      expect(mockWs.protocols).toEqual(['potaeto.v1', 'tok']);
 
       // Simulate partial event from server
       mockWs.onmessage?.({
