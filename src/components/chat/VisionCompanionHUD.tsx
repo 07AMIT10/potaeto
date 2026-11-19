@@ -6,10 +6,12 @@ import { computeDHash, shouldSkipInference, hammingDistance } from '@/lib/vision
 import { captureScreen } from '@/lib/vision/screen';
 import {
   MAX_UPLOAD_BYTES,
+  createUploadPreview,
+  formatFileSize,
   isSupportedImageFile,
   prepareImageForUpload,
-  readFileAsDataUrl,
   stripDataUrlPrefix,
+  type UploadPreview,
 } from '@/lib/vision/image';
 import { CoreClient } from '@/lib/core/client';
 import type { VisionAnalyzeResult } from '@/lib/core/types';
@@ -85,7 +87,6 @@ export function VisionCompanionHUD({
   const videoRef = useRef<HTMLVideoElement>(null);
   const cameraServiceRef = useRef<CameraService | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const uploadPreviewUrlRef = useRef<string | null>(null);
   const uploadOpRef = useRef(0);
   const uploadSelectionRef = useRef(0);
 
@@ -107,7 +108,7 @@ export function VisionCompanionHUD({
   const [sceneStatus, setSceneStatus] = useState<'live' | 'static'>('live');
   const [prompt, setPrompt] = useState(initialPrompt);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
-  const [uploadPreview, setUploadPreview] = useState<string | null>(null);
+  const [uploadPreview, setUploadPreview] = useState<UploadPreview | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadInterrupted, setUploadInterrupted] = useState(false);
 
@@ -118,18 +119,9 @@ export function VisionCompanionHUD({
     cameraServiceRef.current = new CameraService();
   }
 
-  /** Revoke the current preview URL; safe to call repeatedly. */
-  const releasePreviewUrl = useCallback(() => {
-    const url = uploadPreviewUrlRef.current;
-    uploadPreviewUrlRef.current = null;
-    if (!url) return;
-    try {
-      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-        URL.revokeObjectURL(url);
-      }
-    } catch {
-      // Revoking is best-effort.
-    }
+  /** Drop the preview thumbnail; the selected File remains until cleared. */
+  const releasePreview = useCallback(() => {
+    setUploadPreview(null);
   }, []);
 
   /** Stop the live camera stream and detach it from the <video>. */
@@ -143,10 +135,9 @@ export function VisionCompanionHUD({
 
   /** Drop the selected file and its preview (keeps any visible error). */
   const releaseSelectedUpload = useCallback(() => {
-    releasePreviewUrl();
-    setUploadPreview(null);
+    releasePreview();
     setUploadFile(null);
-  }, [releasePreviewUrl]);
+  }, [releasePreview]);
 
   const clearUpload = useCallback(() => {
     releaseSelectedUpload();
@@ -176,9 +167,8 @@ export function VisionCompanionHUD({
     return () => {
       uploadOpRef.current += 1;
       uploadSelectionRef.current += 1;
-      releasePreviewUrl();
     };
-  }, [releasePreviewUrl]);
+  }, []);
 
   // Update HUD screen position for Mascot Gaze tracking
   const updatePosition = useCallback(() => {
@@ -291,9 +281,8 @@ export function VisionCompanionHUD({
   // so the upload is still there when the user comes back.
   useEffect(() => {
     if (!isOpen || !hidden) return;
-    releasePreviewUrl();
-    setUploadPreview(null);
-  }, [isOpen, hidden, releasePreviewUrl]);
+    releasePreview();
+  }, [isOpen, hidden, releasePreview]);
 
   // Poll sensor telemetry through the authenticated client (cookie or bearer).
   useEffect(() => {
@@ -446,32 +435,16 @@ export function VisionCompanionHUD({
       return;
     }
 
-    let previewUrl: string | null = null;
-    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-      try {
-        previewUrl = URL.createObjectURL(file);
-      } catch {
-        previewUrl = null;
-      }
-    }
-
-    if (!previewUrl) {
-      // Compatibility path for WebViews without object URLs: preview with a
-      // transient data URL instead of rejecting the upload outright.
-      try {
-        previewUrl = await readFileAsDataUrl(file);
-      } catch (err: unknown) {
-        if (uploadSelectionRef.current !== selection) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setUploadError(msg || 'Could not read image file');
-        return;
-      }
+    let preview: UploadPreview | null = null;
+    try {
+      preview = await createUploadPreview(file);
+    } catch {
+      preview = null;
     }
 
     if (uploadSelectionRef.current !== selection) return;
 
-    uploadPreviewUrlRef.current = previewUrl;
-    setUploadPreview(previewUrl);
+    setUploadPreview(preview);
     setUploadFile(file);
     setUploadError(null);
     setCaptureNote(null);
@@ -488,8 +461,7 @@ export function VisionCompanionHUD({
 
     // Drop the preview <img> and its decoded bitmap before decoding again, so
     // the renderer does not hold two full images at once. The File is kept.
-    releasePreviewUrl();
-    setUploadPreview(null);
+    releasePreview();
 
     try {
       // Read and downscale only now, so an idle preview costs no base64 memory.
@@ -518,8 +490,7 @@ export function VisionCompanionHUD({
     // The preview and camera are not needed while the system picker owns the
     // screen, and holding them through a background transition is what pushes
     // the WebView toward a renderer kill.
-    releasePreviewUrl();
-    setUploadPreview(null);
+    releasePreview();
     stopCamera();
     // Best-effort breadcrumb for the next launch if the renderer is killed
     // while the system picker is in the foreground. This cannot prevent the
@@ -620,14 +591,19 @@ export function VisionCompanionHUD({
 
       {/* Viewfinder Stage */}
       <div className="relative aspect-video w-full bg-neutral-950 flex items-center justify-center overflow-hidden">
-        {uploadPreview ? (
+        {uploadPreview?.kind === 'image' ? (
           // eslint-disable-next-line @next/next/no-img-element
           <img
             data-testid="upload-preview"
-            src={uploadPreview}
+            src={uploadPreview.src}
             alt="Selected upload preview"
             className="w-full h-full object-contain"
           />
+        ) : uploadPreview?.kind === 'fallback' && uploadFile ? (
+          <div data-testid="upload-preview-fallback" className="p-4 text-center">
+            <p className="text-xs text-white/90 break-all">{uploadFile.name}</p>
+            <p className="text-[10px] text-white/50 mt-1">{formatFileSize(uploadFile.size)}</p>
+          </div>
         ) : cameraError ? (
           <div className="p-4 text-center">
             <span className="text-2xl mb-1 block">📷</span>

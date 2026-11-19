@@ -3,7 +3,12 @@ import {
   MAX_UPLOAD_BYTES,
   MAX_UPLOAD_DIMENSION,
   UPLOAD_JPEG_QUALITY,
+  UPLOAD_PREVIEW_JPEG_QUALITY,
+  UPLOAD_PREVIEW_MAX_BYTES,
+  UPLOAD_PREVIEW_MAX_PX,
+  createUploadPreview,
   fitWithinDimension,
+  formatFileSize,
   isSupportedImageFile,
   prepareImageForUpload,
   readFileAsDataUrl,
@@ -80,6 +85,71 @@ describe('vision image helpers', () => {
     expect(fitWithinDimension(1200, 3200, 1600)).toEqual({ width: 600, height: 1600 });
     expect(fitWithinDimension(800, 400, 1600)).toEqual({ width: 800, height: 400 });
     expect(fitWithinDimension(1600, 1600, 1600)).toEqual({ width: 1600, height: 1600 });
+  });
+});
+
+describe('createUploadPreview', () => {
+  it('decodes the preview at 320 px with low resize quality and JPEG 0.6', async () => {
+    const createImageBitmap = vi.fn(async () => makeBitmap(1600, 900));
+    vi.stubGlobal('createImageBitmap', createImageBitmap);
+    const canvas = installCanvasMock('data:image/jpeg;base64,UFRIVU1C');
+
+    const preview = await createUploadPreview(makeImageFile());
+
+    expect(createImageBitmap).toHaveBeenCalledWith(expect.any(File), {
+      resizeWidth: UPLOAD_PREVIEW_MAX_PX,
+      resizeQuality: 'low',
+    });
+    expect(UPLOAD_PREVIEW_MAX_PX).toBe(320);
+    expect(canvas.calls).toEqual([expect.objectContaining({ width: 320, height: 180 })]);
+    expect(canvas.toDataURL).toHaveBeenCalledWith('image/jpeg', UPLOAD_PREVIEW_JPEG_QUALITY);
+    expect(preview).toEqual({
+      kind: 'image',
+      src: 'data:image/jpeg;base64,UFRIVU1C',
+      width: 320,
+      height: 180,
+    });
+    const bitmap = await (createImageBitmap.mock.results[0]!.value as Promise<ImageBitmap>);
+    expect((bitmap as unknown as { close: ReturnType<typeof vi.fn> }).close).toHaveBeenCalled();
+  });
+
+  it('returns a fallback tile instead of decoding when resize is unsupported', async () => {
+    vi.stubGlobal('createImageBitmap', undefined);
+    const ImageMock = vi.fn();
+    vi.stubGlobal('Image', ImageMock);
+
+    const preview = await createUploadPreview(makeImageFile());
+
+    expect(preview).toEqual({ kind: 'fallback', reason: 'unsupported' });
+    expect(ImageMock).not.toHaveBeenCalled();
+  });
+
+  it('does not fall back to a plain full-size decode when the resize hint is rejected', async () => {
+    const createImageBitmap = vi.fn().mockRejectedValue(new Error('resize unsupported'));
+    vi.stubGlobal('createImageBitmap', createImageBitmap);
+    const ImageMock = vi.fn();
+    vi.stubGlobal('Image', ImageMock);
+
+    const preview = await createUploadPreview(makeImageFile());
+
+    expect(createImageBitmap).toHaveBeenCalledTimes(1);
+    expect(preview).toEqual({ kind: 'fallback', reason: 'unsupported' });
+    expect(ImageMock).not.toHaveBeenCalled();
+  });
+
+  it('returns a fallback tile when the encoded preview exceeds 40 KB', async () => {
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => makeBitmap(1600, 900)));
+    installCanvasMock(`data:image/jpeg;base64,${'A'.repeat(60_000)}`);
+
+    const preview = await createUploadPreview(makeImageFile());
+
+    expect(UPLOAD_PREVIEW_MAX_BYTES).toBe(40 * 1024);
+    expect(preview).toEqual({ kind: 'fallback', reason: 'too_large' });
+  });
+
+  it('formats filename tile sizes in KB and MB', () => {
+    expect(formatFileSize(1536)).toBe('2 KB');
+    expect(formatFileSize(1.5 * 1024 * 1024)).toBe('1.5 MB');
   });
 });
 
