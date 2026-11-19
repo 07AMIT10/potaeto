@@ -19,7 +19,9 @@ export function useAppVisibility(
     () => typeof document !== 'undefined' && document.visibilityState === 'hidden',
   );
   const callbackRef = useRef(onHiddenChange);
-  callbackRef.current = onHiddenChange;
+  useEffect(() => {
+    callbackRef.current = onHiddenChange;
+  });
 
   useEffect(() => {
     const apply = (next: boolean) => {
