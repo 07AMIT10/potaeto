@@ -68,3 +68,13 @@ class DeviceRepo(BaseRepo):
             self.conn.execute(
                 "UPDATE devices SET last_seen = datetime('now') WHERE id = ?", (device_id,)
             )
+
+    def revoke(self, device_id: str) -> bool:
+        """Mark a device revoked; true only when a live row changed."""
+        with transaction(self.conn):
+            cur = self.conn.execute(
+                "UPDATE devices SET revoked_at = datetime('now') "
+                "WHERE id = ? AND revoked_at IS NULL",
+                (device_id,),
+            )
+        return cur.rowcount > 0

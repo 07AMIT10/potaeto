@@ -24,6 +24,7 @@ from pathlib import Path
 from app.auth.pairing import DEFAULT_CODE_TTL_SEC, PairingService
 from app.config import DEFAULT_DB_PATH
 from app.db.connection import connect_db, run_migrations
+from app.db.repositories.devices import Device, DeviceRepo
 from app.memory.indexer import MemoryIndexer
 
 DEFAULT_USER_ID = "u_local"
@@ -60,6 +61,41 @@ def index_memory(
         return MemoryIndexer(conn).reindex(memory_root)
     finally:
         conn.close()
+
+
+def list_devices(
+    *, db_path: str | os.PathLike[str] | None = None
+) -> list[Device]:
+    """Return every paired device (including revoked ones)."""
+    path = str(db_path or os.environ.get("POTAETO_DB_PATH", "").strip() or DEFAULT_DB_PATH)
+    conn = connect_db(path)
+    try:
+        run_migrations(conn)
+        return DeviceRepo(conn).list()
+    finally:
+        conn.close()
+
+
+def revoke_device(
+    device_id: str, *, db_path: str | os.PathLike[str] | None = None
+) -> bool:
+    """Revoke a device; true only when a live row changed."""
+    path = str(db_path or os.environ.get("POTAETO_DB_PATH", "").strip() or DEFAULT_DB_PATH)
+    conn = connect_db(path)
+    try:
+        run_migrations(conn)
+        return DeviceRepo(conn).revoke(device_id)
+    finally:
+        conn.close()
+
+
+#: Fields printed for a device. ``token_hash`` is deliberately absent: the
+#: digest is a credential-equivalent secret and must never be displayed.
+_DEVICE_FIELDS = ("id", "user_id", "name", "last_seen", "created_at", "revoked_at")
+
+
+def _device_row(device: Device) -> dict[str, str | None]:
+    return {field: getattr(device, field) for field in _DEVICE_FIELDS}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -110,6 +146,31 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print a JSON object instead of a human-readable line",
     )
+
+    devices = subparsers.add_parser("devices", help="list paired devices")
+    devices.add_argument(
+        "--db",
+        default=None,
+        help="SQLite path (default: $POTAETO_DB_PATH or data/potaeto.db)",
+    )
+    devices.add_argument(
+        "--json",
+        action="store_true",
+        help="print JSON rows instead of tab-separated lines",
+    )
+
+    revoke = subparsers.add_parser("revoke-device", help="revoke a paired device")
+    revoke.add_argument("device_id", help="device id (d_...) to revoke")
+    revoke.add_argument(
+        "--db",
+        default=None,
+        help="SQLite path (default: $POTAETO_DB_PATH or data/potaeto.db)",
+    )
+    revoke.add_argument(
+        "--json",
+        action="store_true",
+        help="print a JSON object instead of a human-readable line",
+    )
     return parser
 
 
@@ -125,6 +186,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"root": str(Path(args.root).expanduser()), "changed": changed}))
         else:
             print(f"{changed} memory node(s) updated")
+        return 0
+    if args.command == "devices":
+        try:
+            devices = list_devices(db_path=args.db)
+        except Exception as exc:  # noqa: BLE001 - CLI reports a clean error
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        rows = [_device_row(device) for device in devices]
+        if args.json:
+            print(json.dumps(rows))
+        else:
+            for row in rows:
+                print("\t".join("" if row[field] is None else str(row[field]) for field in _DEVICE_FIELDS))
+        return 0
+    if args.command == "revoke-device":
+        try:
+            revoked = revoke_device(args.device_id, db_path=args.db)
+        except Exception as exc:  # noqa: BLE001 - CLI reports a clean error
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        if not revoked:
+            print(f"device {args.device_id} not found or already revoked", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps({"device_id": args.device_id, "revoked": True}))
+        else:
+            print(f"device {args.device_id} revoked")
         return 0
     if args.command != "pair":  # pragma: no cover - argparse rejects unknown commands
         return 2

@@ -194,7 +194,7 @@ def test_synthesize_returns_bytes_without_rereading_the_wav(
         assert response.status_code == 200
         assert file_response_calls == []
         assert response.content[:4] == b"RIFF"
-        assert response.headers["cache-control"] == "public, max-age=86400"
+        assert response.headers["cache-control"] == "private, max-age=86400"
         assert response.headers["etag"]
     finally:
         voice_module._kokoro_tts = None

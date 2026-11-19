@@ -12,11 +12,11 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.voice import log_tts_engine_report, prewarm_tts
 from app.api.voice import router as voice_router
-from app.config import get_settings
+from app.auth.device_lookup import ReadOnlyDeviceLookup
+from app.config import Settings, get_settings
+from app.logging_setup import configure_logging
 
 logger = logging.getLogger(__name__)
-
-settings = get_settings()
 
 
 @asynccontextmanager
@@ -33,39 +33,54 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     yield
 
 
-app = FastAPI(
-    title="Potaeto Voice Subsystem",
-    description="Piper TTS and Whisper STT voice worker",
-    version="0.1.0",
-    lifespan=lifespan,
-)
+def create_voice_app(settings: Settings | None = None) -> FastAPI:
+    """Build the voice worker app with its own read-only device lookup."""
+    configure_logging()
+    settings = settings or get_settings()
+    if str(settings.db_path) == ":memory:":
+        raise ValueError("the voice worker requires a file-backed POTAETO_DB_PATH")
 
-# Caddy proxies /v1/voice/* straight to this worker, so core's CORS middleware
-# never sees these responses. The phone WebView reads the engine/audio metadata
-# from custom headers, which a cross-origin browser only exposes when listed.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=list(settings.cors_origins),
-    allow_origin_regex=r"^https?://.*|^tauri://.*",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=[
-        "X-TTS-Engine",
-        "X-TTS-Cache",
-        "X-TTS-Words",
-        "X-TTS-Model-Loaded",
-        "X-TTS-Wire",
-        "X-Audio-Rate",
-        "X-Audio-Channels",
-        "X-Audio-Format",
-    ],
-)
+    app = FastAPI(
+        title="Potaeto Voice Subsystem",
+        description="Piper TTS and Whisper STT voice worker",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
 
-app.include_router(voice_router)
+    # Caddy proxies /v1/voice/* straight to this worker, so core's CORS
+    # middleware never sees these responses. Origins are the configured list
+    # exactly: the previous reflect-any-origin regex let any page drive the
+    # voice endpoints. The phone WebView reads engine/audio metadata from custom
+    # headers, which a cross-origin browser only exposes when listed.
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.cors_origins),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=[
+            "X-TTS-Engine",
+            "X-TTS-Cache",
+            "X-TTS-Words",
+            "X-TTS-Model-Loaded",
+            "X-TTS-Wire",
+            "X-Audio-Rate",
+            "X-Audio-Channels",
+            "X-Audio-Format",
+        ],
+    )
+
+    app.state.settings = settings
+    app.state.voice_device_lookup = ReadOnlyDeviceLookup(settings.db_path)
+
+    app.include_router(voice_router)
+
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        """Health check endpoint for the voice worker."""
+        return {"status": "ok", "service": "potaeto-voice"}
+
+    return app
 
 
-@app.get("/health")
-def health() -> dict[str, str]:
-    """Health check endpoint for the voice worker."""
-    return {"status": "ok", "service": "potaeto-voice"}
+app = create_voice_app()
