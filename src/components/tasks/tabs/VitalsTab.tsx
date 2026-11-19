@@ -2,6 +2,17 @@
 
 import { useState } from 'react';
 import type { MonitorStatus, TaskSummary, TelemetryData } from '@/lib/core/types';
+import {
+  artifactCountLabel,
+  formatTaskAge,
+  isTaskLive,
+  taskDisplayName,
+  taskSegment,
+  taskStatusChipClass,
+  taskStatusDotClass,
+  taskStatusLabel,
+  type TaskSegmentKey,
+} from '../taskFormat';
 
 /** Mirrors the core's CPU temperature alert thresholds (alerts.py). */
 export const CORE_TEMP_CRITICAL_C = 82;
@@ -43,7 +54,19 @@ export interface VitalsTabProps {
   approvalsResolving: Record<string, boolean>;
   onRefresh: () => void;
   onResolveApproval: (approvalId: string, decision: 'approved' | 'rejected') => void;
+  /** Open the detail sheet for a task row. */
+  onOpenTask: (task: TaskSummary) => void;
 }
+
+const TASK_SEGMENTS: Array<{
+  key: TaskSegmentKey;
+  label: string;
+  empty: string;
+}> = [
+  { key: 'needs', label: 'Needs you', empty: 'Nothing needs you.' },
+  { key: 'running', label: 'Running', empty: 'No tasks running.' },
+  { key: 'done', label: 'Done', empty: 'No finished tasks yet.' },
+];
 
 export function VitalsTab({
   monitorStatus,
@@ -56,10 +79,14 @@ export function VitalsTab({
   approvalsResolving,
   onRefresh,
   onResolveApproval,
+  onOpenTask,
 }: VitalsTabProps) {
-  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const [segment, setSegment] = useState<TaskSegmentKey>('running');
   const tempStatus = coreTempStatus(monitorStatus?.temperature_c);
-  const showTasksEmpty = !tasksLoading && tasks.length === 0 && !tasksError;
+  const counts: Record<TaskSegmentKey, number> = { needs: 0, running: 0, done: 0 };
+  for (const task of tasks) counts[taskSegment(task.status)] += 1;
+  const visibleTasks = tasks.filter((task) => taskSegment(task.status) === segment);
+  const activeSegment = TASK_SEGMENTS.find((item) => item.key === segment) ?? TASK_SEGMENTS[1];
 
   return (
     <div className="space-y-6 animate-fade-in" data-testid="vitals-tab-content">
@@ -151,15 +178,48 @@ export function VitalsTab({
         </div>
       </div>
 
-      {/* Active Background Tasks */}
+      {/* Background Tasks */}
       <div className="space-y-3">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
-            Active Background Subagent Tasks
+            Background Tasks
           </h3>
           <span className="text-xs text-[var(--muted)] font-mono">
-            {tasks.length} active
+            {tasks.length} total
           </span>
+        </div>
+
+        <div
+          role="group"
+          aria-label="Task history filter"
+          data-testid="task-segments"
+          className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-black/5 dark:bg-white/5"
+        >
+          {TASK_SEGMENTS.map((item) => {
+            const selected = segment === item.key;
+            return (
+              <button
+                key={item.key}
+                type="button"
+                aria-pressed={selected}
+                data-testid={`task-segment-${item.key}`}
+                onClick={() => setSegment(item.key)}
+                className={`min-w-0 rounded-lg px-1 py-1.5 text-[11px] font-semibold transition-colors ${
+                  selected
+                    ? 'bg-[var(--card)] text-[var(--foreground)] shadow-sm'
+                    : 'text-[var(--muted)] hover:text-[var(--foreground)]'
+                }`}
+              >
+                <span className="truncate">{item.label}</span>{' '}
+                <span
+                  data-testid={`task-segment-count-${item.key}`}
+                  className="font-mono text-[10px] opacity-70"
+                >
+                  {counts[item.key]}
+                </span>
+              </button>
+            );
+          })}
         </div>
 
         {tasksError && (
@@ -175,69 +235,98 @@ export function VitalsTab({
         <div className="space-y-2">
           {tasksLoading && tasks.length === 0 ? (
             <div className="card p-4 text-center text-xs text-[var(--muted)]">
-              Loading active tasks…
+              Loading tasks…
             </div>
-          ) : tasks.length > 0 ? (
-            tasks.map((task) => {
-              const isExpanded = expandedTaskId === task.id;
+          ) : visibleTasks.length > 0 ? (
+            visibleTasks.map((task) => {
+              const name = taskDisplayName(task);
+              const title = task.title?.trim();
+              const profile = task.profile?.trim();
+              const age = formatTaskAge(
+                task.started_at ?? task.created_at ?? task.finished_at ?? task.completed_at
+              );
+              const live = isTaskLive(task.status);
               const progress = task.progress ?? 0;
+              const artifactCount = task.artifact_count ?? 0;
               return (
-                <div
+                <button
                   key={task.id}
-                  className="card p-3 space-y-2 border-l-4 border-l-potato-500"
-                  data-testid={`active-task-${task.id}`}
+                  type="button"
+                  data-testid={`task-row-${task.id}`}
+                  onClick={() => onOpenTask(task)}
+                  className="card w-full min-w-0 overflow-hidden p-3 text-left space-y-2 border-l-4 border-l-potato-500 hover:bg-black/[0.02] dark:hover:bg-white/[0.03] transition-colors"
                 >
-                  <button
-                    type="button"
-                    aria-expanded={isExpanded}
-                    aria-controls={`task-details-${task.id}`}
-                    onClick={() => setExpandedTaskId(isExpanded ? null : task.id)}
-                    className="w-full text-left"
-                  >
-                    <span className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-[var(--foreground)] flex items-center gap-1.5">
-                        <span className="w-2 h-2 rounded-full bg-potato-500 animate-pulse" />
-                        {task.title ?? task.id}
+                  <span className="flex items-start justify-between gap-2">
+                    <span className="min-w-0 flex-1">
+                      <span className="block break-words text-xs font-semibold text-[var(--foreground)]">
+                        {name}
                       </span>
-                      <span className="font-mono text-potato-600 dark:text-potato-400 font-bold">
+                      {title && title !== name && (
+                        <span className="mt-0.5 block break-words text-[10px] text-[var(--muted)]">
+                          {title}
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      data-testid={`task-status-${task.id}`}
+                      className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${taskStatusChipClass(task.status)}`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        data-testid={`task-status-dot-${task.id}`}
+                        className={`h-1.5 w-1.5 rounded-full ${taskStatusDotClass(task.status)}`}
+                      />
+                      {taskStatusLabel(task.status)}
+                    </span>
+                  </span>
+
+                  <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-[var(--muted)]">
+                    {profile && (
+                      <span
+                        data-testid={`task-profile-${task.id}`}
+                        className="inline-flex items-center rounded-full border border-[var(--card-border)] bg-black/5 px-1.5 py-0.5 font-mono font-semibold text-[var(--foreground)] dark:bg-white/10"
+                      >
+                        {profile}
+                      </span>
+                    )}
+                    {age && (
+                      <span data-testid={`task-age-${task.id}`} className="font-mono">
+                        {age}
+                      </span>
+                    )}
+                    <span data-testid={`task-artifacts-${task.id}`} className="font-mono">
+                      {artifactCountLabel(artifactCount)}
+                    </span>
+                    {live && (
+                      <span className="font-mono font-bold text-potato-600 dark:text-potato-400">
                         {progress}%
                       </span>
+                    )}
+                  </span>
+
+                  {live && (
+                    <span className="block h-1 w-full overflow-hidden rounded-full bg-black/10 dark:bg-white/10">
+                      <span
+                        className="block h-full rounded-full bg-potato-500 transition-all duration-300"
+                        style={{ width: `${Math.min(100, Math.max(0, progress))}%` }}
+                      />
                     </span>
-                  </button>
-                  <div className="w-full bg-black/10 dark:bg-white/10 h-1 rounded-full overflow-hidden">
-                    <div
-                      className="bg-potato-500 h-full rounded-full transition-all duration-300"
-                      style={{ width: `${Math.min(100, Math.max(0, progress))}%` }}
-                    />
-                  </div>
-                  {isExpanded && (
-                    <dl
-                      id={`task-details-${task.id}`}
-                      data-testid={`task-details-${task.id}`}
-                      className="grid grid-cols-2 gap-1 pt-1 text-[11px] text-[var(--muted)]"
-                    >
-                      <dt>ID</dt>
-                      <dd className="font-mono text-[var(--foreground)]">{task.id}</dd>
-                      <dt>Status</dt>
-                      <dd className="font-mono text-[var(--foreground)]">{task.status ?? 'unknown'}</dd>
-                      <dt>Progress</dt>
-                      <dd className="font-mono text-[var(--foreground)]">{progress}%</dd>
-                      <dt>Started</dt>
-                      <dd className="font-mono text-[var(--foreground)]">
-                        {task.started_at ?? 'not started'}
-                      </dd>
-                      <dt>Error</dt>
-                      <dd className="font-mono text-[var(--foreground)]">
-                        {task.error ?? 'none'}
-                      </dd>
-                    </dl>
                   )}
-                </div>
+
+                  {task.error && (
+                    <span className="block break-words text-[10px] text-rose-600 dark:text-rose-400">
+                      {task.error}
+                    </span>
+                  )}
+                </button>
               );
             })
-          ) : showTasksEmpty ? (
-            <div className="card p-4 text-center text-xs text-[var(--muted)]">
-              No active background tasks.
+          ) : !tasksError ? (
+            <div
+              data-testid="tasks-empty"
+              className="card p-4 text-center text-xs text-[var(--muted)]"
+            >
+              {activeSegment.empty}
             </div>
           ) : null}
         </div>

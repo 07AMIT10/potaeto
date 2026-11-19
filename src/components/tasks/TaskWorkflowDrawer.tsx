@@ -22,6 +22,7 @@ import type { WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
 import { CronsTab } from './tabs/CronsTab';
 import { DagTab } from './tabs/DagTab';
 import { SwarmsTab } from './tabs/SwarmsTab';
+import { TaskDetailSheet } from './TaskDetailSheet';
 import { VitalsTab } from './tabs/VitalsTab';
 import { WorkflowsTab } from './tabs/WorkflowsTab';
 import type { ExecutionState, TabKey } from './tabs/types';
@@ -83,6 +84,8 @@ export function TaskWorkflowDrawer({
   const [tasks, setTasks] = useState<TaskSummary[]>([]);
   const [tasksLoading, setTasksLoading] = useState<boolean>(true);
   const [tasksError, setTasksError] = useState<string | null>(null);
+  /** Row that opened the task detail sheet (kept for its instant summary). */
+  const [selectedTask, setSelectedTask] = useState<TaskSummary | null>(null);
 
   const [workflowStates, setWorkflowStates] = useState<Record<string, ExecutionState>>({});
   const [workflows, setWorkflows] = useState<WorkflowInfo[]>([]);
@@ -163,7 +166,8 @@ export function TaskWorkflowDrawer({
       const [statusRes, telemetryRes, tasksRes] = await Promise.allSettled([
         client.getMonitorStatus(),
         client.getTelemetry(),
-        client.listTasks('running', 20),
+        // One truthful list: the Vitals segments filter it client-side.
+        client.listTasks('all', 50),
       ]);
 
       if (statusRes.status === 'fulfilled') {
@@ -202,6 +206,11 @@ export function TaskWorkflowDrawer({
     }, pollIntervalMs);
     return () => clearInterval(interval);
   }, [isOpen, fetchStatus, pollIntervalMs]);
+
+  // A closed drawer must not reopen with a stale task sheet.
+  useEffect(() => {
+    if (!isOpen) setSelectedTask(null);
+  }, [isOpen]);
 
   // 2. Native dialog show/close lifecycle
   useEffect(() => {
@@ -774,6 +783,7 @@ export function TaskWorkflowDrawer({
                 approvalsResolving={approvalsResolving}
                 onRefresh={() => void fetchStatus()}
                 onResolveApproval={handleResolveApproval}
+                onOpenTask={setSelectedTask}
               />
             )}
 
@@ -834,6 +844,16 @@ export function TaskWorkflowDrawer({
               />
             )}
           </div>
+
+          <TaskDetailSheet
+            isOpen={selectedTask !== null}
+            taskId={selectedTask?.id ?? null}
+            summary={selectedTask}
+            client={client}
+            onClose={() => setSelectedTask(null)}
+            onChanged={() => void fetchStatus()}
+            onNestedDialogChange={handleNestedDialogChange}
+          />
         </nav>
     </dialog>
   );
