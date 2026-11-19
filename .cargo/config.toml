@@ -1,0 +1,18 @@
+# Wry's build.rs substitutes WRY_<FILE_STEM>_CLASS_EXTENSION into
+# src/android/kotlin/RustWebViewClient.kt at the {{class-extension}} placeholder.
+#
+# The Tauri CLI deliberately scrubs inherited WRY_*CLASS_EXTENSION / CLASS_INIT
+# variables before it invokes Cargo (`delete_codegen_vars` in tauri-cli), so a
+# shell export does not survive. Cargo passes every [env] entry to the processes
+# it runs, build scripts included, which is the only reproducible channel.
+#
+# Android-only effect: Wry reads this variable only when
+# CARGO_CFG_TARGET_OS == "android", so desktop builds are untouched.
+#
+# Wry 0.57.2 does not define onRenderProcessGone on RustWebViewClient, so this
+# is the one safe override. It claims the renderer-death event (returning true)
+# instead of letting Chromium's AwBrowserTerminator kill the host process.
+# If a future Wry adds the method, the injected duplicate fails the Kotlin build
+# loudly; remove this entry when bumping Wry.
+[env]
+WRY_RUSTWEBVIEWCLIENT_CLASS_EXTENSION = { value = "override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean { RendererRecovery.onRendererGone(view, detail); return true }", force = true }
