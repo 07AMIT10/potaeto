@@ -26,11 +26,15 @@ class WorkflowEngine:
         db_conn: sqlite3.Connection | None = None,
         provider: Any = None,
         telegram_bot: Any = None,
+        model: str | None = None,
     ) -> None:
         self.registry = registry if registry is not None else ToolRegistry()
         self.db_conn = db_conn
         self.provider = provider
         self.telegram_bot = telegram_bot
+        #: Active model for ``llm`` steps. A step-level ``model`` still wins;
+        #: ``None`` means no active selection (an empty string is normalized).
+        self.model = model or None
 
     async def execute_workflow(
         self,
