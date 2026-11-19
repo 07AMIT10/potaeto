@@ -165,3 +165,25 @@ def test_warn_mode_accepts_anonymous_websocket(ws_db_path, monkeypatch):
     )
     with client.websocket_connect("/v1/voice/stream/stt") as ws:
         assert ws.accepted_subprotocol is None
+
+
+def test_open_websocket_stays_authenticated_after_revocation(
+    ws_client, ws_token, ws_db_path, monkeypatch
+):
+    """Revocation applies to new handshakes; an accepted socket runs to close."""
+    import app.api.voice as voice_module
+
+    manager = _stt_manager()
+    monkeypatch.setattr(voice_module, "get_streaming_stt_manager", lambda: manager)
+    with ws_client.websocket_connect(
+        "/v1/voice/stream/stt", subprotocols=["potaeto.v1", ws_token]
+    ) as ws:
+        conn = connect_db(ws_db_path)
+        conn.execute("UPDATE devices SET revoked_at = datetime('now')")
+        conn.commit()
+        conn.close()
+
+        ws.send_bytes(b"\x00\x00" * 4000)
+        assert ws.receive_json()["type"] == "partial"
+        ws.send_text(json.dumps({"type": "flush"}))
+        assert ws.receive_json()["type"] == "final"

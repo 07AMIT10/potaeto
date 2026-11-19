@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import statistics
+import time
+
 from app.auth.device_lookup import SharedConnectionLookup, resolve_device
+from app.db.connection import connect_db, run_migrations
 
 
 def _pair(conn, name: str = "phone") -> str:
@@ -37,3 +41,26 @@ def test_resolve_device_returns_none_for_revoked_device(db):
 def test_shared_connection_lookup_matches_resolve_device(db):
     token = _pair(db)
     assert SharedConnectionLookup(db).resolve(token) == resolve_device(db, token)
+
+
+def test_read_only_lookup_p99_stays_under_the_ci_budget(tmp_path):
+    from app.auth.device_lookup import ReadOnlyDeviceLookup
+
+    path = tmp_path / "latency.db"
+    conn = connect_db(path)
+    run_migrations(conn)
+    token = _pair(conn)
+    conn.close()
+
+    lookup = ReadOnlyDeviceLookup(path)
+    samples = []
+    for _ in range(200):
+        started = time.perf_counter()
+        assert lookup.resolve(token) is not None
+        samples.append((time.perf_counter() - started) * 1000.0)
+    samples.sort()
+    p99 = samples[int(len(samples) * 0.99) - 1]
+    # Production budget is p50 < 0.5 ms / p99 < 2 ms. CI keeps a wide guard
+    # against catastrophic regressions (file lock, full scan, reconnect storm).
+    assert statistics.median(samples) < 5.0
+    assert p99 < 50.0

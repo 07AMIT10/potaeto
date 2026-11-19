@@ -64,12 +64,16 @@ def test_read_only_lookup_handles_path_with_spaces_and_specials(tmp_path):
 def test_replaced_database_is_reopened(tmp_path):
     live = tmp_path / "voice.db"
     old_token = _seed(live)
+    # Build the lookup before the swap: a long-lived handle would keep serving
+    # the old file, so this is what proves the per-request reopen.
+    lookup = ReadOnlyDeviceLookup(live)
+    assert lookup.resolve(old_token) is not None
+
     replacement = tmp_path / "replacement.db"
     new_token = _seed(replacement)
 
     os.replace(replacement, live)
 
-    lookup = ReadOnlyDeviceLookup(live)
     assert lookup.resolve(new_token) is not None
     assert lookup.resolve(old_token) is None
 
