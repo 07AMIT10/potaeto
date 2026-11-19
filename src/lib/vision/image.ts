@@ -22,7 +22,7 @@ export const UPLOAD_JPEG_QUALITY = 0.85;
 export const MAX_UPLOAD_PIXELS = 24 * 1024 * 1024;
 
 /** Read enough header bytes to cover PNG IHDR and the first JPEG SOF marker. */
-const IMAGE_HEADER_BYTES = 64 * 1024;
+const IMAGE_HEADER_BYTES = 256 * 1024;
 
 /** Bounded on-screen preview: small enough that a phone renderer can hold it. */
 export const UPLOAD_PREVIEW_MAX_PX = 320;
