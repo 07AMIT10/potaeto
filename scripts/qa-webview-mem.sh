@@ -132,25 +132,47 @@ host_pid() {
   printf '%s' "$pid"
 }
 
-renderer_pid() {
-  local pid count
-  # Prefer the package-filtered process dump: the global `ps` table can list
-  # another app's WebView renderer, which would silently measure the wrong
-  # process. Only fall back to `ps` when exactly one sandboxed WebView exists.
-  pid=$(adb_shell dumpsys activity processes "$PACKAGE" \
-    | awk '/Isolated/ && /SandboxedProcessService/ {
-        if (match($0, /pid=[0-9]+/)) {
-          print substr($0, RSTART + 4, RLENGTH - 4)
-          exit
-        }
-      }')
+app_uid() { # host pid -> uid of the app process
+  adb_shell cat "/proc/$1/status" | awk '/^Uid:/{ print $2; exit }'
+}
+
+uid_proc_tag() { # uid -> "u<user>a<appid>" prefix used inside isolated names
+  awk -v uid="$1" 'BEGIN {
+    # Third-party app uids are 10000..19999; the dumpsys name encodes the app
+    # id as uid-10000 (e.g. 10369 -> u0a369). Anything else is not an app uid.
+    if (uid < 10000 || uid >= 20000) { exit }
+    printf "u0a%d", uid - 10000
+  }'
+}
+
+parse_isolated() { # tag <- dumpsys activity processes text on stdin
+  awk -v tag="$1" '
+    /ProcessRecord\{/ && /sandboxed_process/ && index($0, "/" tag "i") {
+      if (match($0, /ProcessRecord\{[0-9a-f]+ [0-9]+:/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^ProcessRecord\{[0-9a-f]+ /, "", s)
+        sub(/:$/, "", s)
+        print s
+        exit
+      }
+    }'
+}
+
+renderer_pid() { # host pid -> pid of *this* app's WebView renderer
+  local host="$1" uid tag pid
+  # The renderer is an isolated process. Its name embeds the owning app uid
+  # (e.g. .../u0a369i690), which is how it is told apart from another app's
+  # WebView renderer (e.g. Chrome's .../u0a200i-9000). Bind on that tag instead
+  # of trusting a package-filtered line or the global `ps` table, either of
+  # which can silently resolve the wrong process.
+  uid=$(app_uid "$host")
+  tag=$(uid_proc_tag "$uid")
+  if [[ -z "$tag" ]]; then
+    return 0
+  fi
+  pid=$(adb_shell dumpsys activity processes "$PACKAGE" | parse_isolated "$tag")
   if [[ -z "$pid" ]]; then
-    count=$(adb_shell ps -A -o PID,NAME \
-      | awk '/sandboxed_process/ && /webview/ { print $1 }' | wc -l)
-    if [[ "$count" == "1" ]]; then
-      pid=$(adb_shell ps -A -o PID,NAME \
-        | awk '/sandboxed_process/ && /webview/ { print $1; exit }')
-    fi
+    pid=$(adb_shell dumpsys activity processes | parse_isolated "$tag")
   fi
   printf '%s' "$pid"
 }
@@ -191,12 +213,12 @@ HOST_PID=$(host_pid)
 
 REND_PID=""
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  REND_PID=$(renderer_pid)
+  REND_PID=$(renderer_pid "$HOST_PID")
   [[ -n "$REND_PID" ]] && break
   sleep 0.5
 done
 [[ -n "$REND_PID" ]] \
-  || die "no WebView renderer process for $PACKAGE (open the app's WebView and retry)"
+  || die "no isolated WebView renderer owned by $PACKAGE (uid-tagged process not found; open the app's WebView and retry)"
 
 LOGCAT_PID=""
 cleanup() {
