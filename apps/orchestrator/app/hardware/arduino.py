@@ -30,6 +30,15 @@ HANDSHAKE_TIMEOUT_SEC = 1.0
 RETENTION_SECONDS_7_DAYS = 7 * 86400.0
 
 
+def is_timeout_result(result: Any) -> bool:
+    """True when a command result is the bridge's own ACK timeout."""
+    return (
+        isinstance(result, dict)
+        and result.get("ok") is False
+        and "timed out" in str(result.get("error", "")).lower()
+    )
+
+
 class ArduinoBridge:
     """Async serial bridge to Arduino Nano 33 BLE Sense Rev2."""
 
@@ -462,13 +471,28 @@ class ArduinoBridge:
         pattern: str = "solid",
         *,
         cmd_id: str | None = None,
+        retry_on_timeout: bool = True,
     ) -> dict[str, Any]:
-        """Convenience method to dispatch LED command."""
-        return await self.send_command(
-            "led",
-            {"r": r, "g": g, "b": b, "pattern": pattern},
-            cmd_id=cmd_id,
-        )
+        """Dispatch an LED command, retrying once after an ACK timeout.
+
+        LED writes are idempotent: the same colour/pattern is applied again, so
+        one retry is safe. The E2E saw intermittent 3 s ACK timeouts (telemetry
+        kept flowing) that a second attempt acknowledged. Only a timeout is
+        retried; firmware rejections and write errors are returned immediately.
+        """
+        params = {"r": r, "g": g, "b": b, "pattern": pattern}
+        result = await self.send_command("led", params, cmd_id=cmd_id)
+        if not retry_on_timeout or not is_timeout_result(result):
+            return result
+
+        logger.info("Retrying LED command once after an ACK timeout")
+        retry = await self.send_command("led", dict(params))
+        if isinstance(retry, dict):
+            retry = dict(retry)
+            retry["retried_after_timeout"] = True
+            retry["attempts"] = 2
+            retry["first_error"] = result.get("error")
+        return retry
 
     # -- Telemetry Storage & Retention -----------------------------------
 

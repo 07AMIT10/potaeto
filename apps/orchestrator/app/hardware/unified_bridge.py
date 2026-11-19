@@ -13,7 +13,7 @@ import logging
 import sqlite3
 from typing import Any
 
-from app.hardware.arduino import ArduinoBridge
+from app.hardware.arduino import ArduinoBridge, is_timeout_result
 from app.hardware.ble_bridge import BleBridge
 
 logger = logging.getLogger(__name__)
@@ -279,9 +279,22 @@ class UnifiedRobotBridge:
         *,
         timeout: float | None = None,
     ) -> dict[str, Any]:
-        """Set RGB affective LED lighting (active-low inversion handled transparently)."""
-        return await self.send_command(
-            "led",
-            {"r": r, "g": g, "b": b, "pattern": pattern},
-            timeout=timeout,
-        )
+        """Set RGB affective LED lighting (active-low inversion handled transparently).
+
+        A lost ACK is retried once: the write is idempotent, and the E2E saw
+        intermittent 3 s timeouts on otherwise-healthy firmware. Only a timeout
+        is retried; rejections and write failures return immediately.
+        """
+        params = {"r": r, "g": g, "b": b, "pattern": pattern}
+        result = await self.send_command("led", params, timeout=timeout)
+        if not is_timeout_result(result):
+            return result
+
+        logger.info("Retrying LED command once after an ACK timeout")
+        retry = await self.send_command("led", dict(params), timeout=timeout)
+        if isinstance(retry, dict):
+            retry = dict(retry)
+            retry["retried_after_timeout"] = True
+            retry["attempts"] = 2
+            retry["first_error"] = result.get("error")
+        return retry
