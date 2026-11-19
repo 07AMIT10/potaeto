@@ -39,7 +39,10 @@ class ImportRepo(BaseRepo):
                 "SELECT id FROM imports WHERE status = 'queued' "
                 "AND next_attempt_at <= datetime('now') "
                 "AND (lease_until IS NULL OR lease_until < datetime('now')) "
-                "ORDER BY created_at, id LIMIT 1"
+                # rowid is the insertion order: created_at has second precision
+                # and ids are randomized within a millisecond, so ordering by
+                # ``id`` would let two same-second imports be claimed out of order.
+                "ORDER BY rowid LIMIT 1"
             ).fetchone()
             if row is None:
                 return None
@@ -127,12 +130,12 @@ class ImportRepo(BaseRepo):
     ) -> list[sqlite3.Row]:
         if status is None:
             return self._all(
-                "SELECT * FROM imports ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+                "SELECT * FROM imports ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
                 (limit, offset),
             )
         return self._all(
             "SELECT * FROM imports WHERE status = ? "
-            "ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
+            "ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?",
             (status, limit, offset),
         )
 
