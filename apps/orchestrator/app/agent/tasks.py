@@ -1,10 +1,12 @@
 """Asynchronous Long-Running Task Engine and Visual DAG Pipeline Runner.
 
 Features:
+- Real goal-driven agent runs (read-only tools, markdown artifact, evidence)
 - Lease-based conditional claiming and periodic heartbeat renewals
-- Startup crash recovery for orphaned tasks (`recover_orphans`)
+- Startup crash recovery for orphaned tasks (`recover_orphans`) plus a
+  queued-task poller so recovered work is actually claimed
 - Fine-grained approval checkpointing (`paused_approval`) and resume
-- Topological DAG workflow execution with variable interpolation
+- Topological DAG workflow execution with real action tools and subagents
 - Event streaming with Last-Event-ID replay for SSE and WebSockets
 """
 
