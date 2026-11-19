@@ -50,7 +50,7 @@ function makeImageFile(name = 'photo.jpg') {
   return new File([new Uint8Array([1, 2, 3, 4])], name, { type: 'image/jpeg' });
 }
 
-function pngBytes(width: number, height: number): Uint8Array {
+function pngBytes(width: number, height: number): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(33);
   bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
   // IHDR chunk: length 13, type, width, height, bit depth, color type.
@@ -70,7 +70,7 @@ function pngFile(width: number, height: number, name = 'image.png'): File {
   return new File([pngBytes(width, height)], name, { type: 'image/png' });
 }
 
-function jpegBytes(width: number, height: number): Uint8Array {
+function jpegBytes(width: number, height: number): Uint8Array<ArrayBuffer> {
   // SOI, APP0-free SOF0 directly, then EOI.
   return new Uint8Array([
     0xff, 0xd8,
