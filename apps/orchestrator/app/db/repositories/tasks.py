@@ -377,6 +377,75 @@ class TaskRepo(BaseRepo):
         }
 
 
+class TaskArtifactRepo(BaseRepo):
+    """Stores text/markdown deliverables produced by a task.
+
+    Artifact bodies live in SQLite (v1 policy: local only, max 200 KB, no
+    binaries). Listing returns metadata; content is fetched by id.
+    """
+
+    table = "task_artifacts"
+
+    def create_artifact(
+        self,
+        task_id: str,
+        name: str,
+        content: str,
+        *,
+        mime_type: str = "text/markdown",
+        artifact_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Insert one artifact and return its metadata (without the body)."""
+        aid = artifact_id or f"art_{uuid.uuid4().hex[:12]}"
+        safe_name = (name or "artifact.md").strip() or "artifact.md"
+        size = len(content.encode("utf-8"))
+        now = time.time()
+        with transaction(self.conn):
+            self.conn.execute(
+                """
+                INSERT INTO task_artifacts (
+                    id, task_id, name, mime_type, size_bytes, content, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (aid, task_id, safe_name, mime_type, size, content, now),
+            )
+        return {
+            "id": aid,
+            "task_id": task_id,
+            "name": safe_name,
+            "mime_type": mime_type,
+            "size_bytes": size,
+            "created_at": now,
+        }
+
+    def list_artifacts(self, task_id: str) -> list[dict[str, Any]]:
+        """List artifact metadata for a task, oldest first, without bodies."""
+        rows = self._all(
+            """
+            SELECT id, task_id, name, mime_type, size_bytes, created_at
+            FROM task_artifacts
+            WHERE task_id = ?
+            ORDER BY created_at ASC, rowid ASC
+            """,
+            (task_id,),
+        )
+        return [dict(row) for row in rows]
+
+    def get_artifact(
+        self, task_id: str, artifact_id: str
+    ) -> dict[str, Any] | None:
+        """Fetch one artifact including its content."""
+        row = self._one(
+            """
+            SELECT id, task_id, name, mime_type, size_bytes, content, created_at
+            FROM task_artifacts
+            WHERE task_id = ? AND id = ?
+            """,
+            (task_id, artifact_id),
+        )
+        return dict(row) if row is not None else None
+
+
 class TaskStepRepo(BaseRepo):
     """Stores individual node and tool executions within a task run."""
 

@@ -27,7 +27,12 @@ from app.agent.runner import AgentTaskResult, run_agent_task
 from app.agent.swarm import DelegationArtifact, SwarmCoordinator
 from app.config import Settings
 from app.db.repositories.approvals import ApprovalRepo
-from app.db.repositories.tasks import TaskRepo, TaskStepRepo, WorkflowDefinitionRepo
+from app.db.repositories.tasks import (
+    TaskArtifactRepo,
+    TaskRepo,
+    TaskStepRepo,
+    WorkflowDefinitionRepo,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +90,7 @@ class TaskEngine:
         self.conn = db_conn
         self.task_repo = TaskRepo(db_conn)
         self.step_repo = TaskStepRepo(db_conn)
+        self.artifact_repo = TaskArtifactRepo(db_conn)
         self.wf_repo = WorkflowDefinitionRepo(db_conn)
         self.approval_repo = approval_repo or ApprovalRepo(db_conn)
         self.swarm = swarm_coordinator or SwarmCoordinator()
@@ -450,6 +456,13 @@ class TaskEngine:
                 "transcript": result.transcript,
                 "usage": result.usage,
             }
+            artifact = self.artifact_repo.create_artifact(
+                task_id,
+                "report.md",
+                result.artifact_markdown,
+                mime_type="text/markdown",
+            )
+            outputs["artifacts"] = [artifact]
             self.step_repo.complete_step(step_id, outputs=outputs)
             self.task_repo.set_result(
                 task_id, result=result.summary, usage=result.usage
@@ -461,6 +474,7 @@ class TaskEngine:
                     "profile": profile,
                     "goal": goal,
                     "evidence_count": len(result.evidence),
+                    "artifact_count": 1,
                 }
             )
             self.task_repo.complete_task(task_id, metadata=meta)
@@ -474,12 +488,15 @@ class TaskEngine:
                     "executive_summary": result.summary,
                     "result": result.summary,
                     "usage": result.usage,
+                    "artifacts": [artifact],
                 },
                 step_key=step_key,
                 subagent_role=profile,
             )
             await self._notify(
-                f"✅ Task complete — {task.get('title', task_id)}\n{result.summary}"
+                f"✅ Task complete — {task.get('title', task_id)}\n"
+                f"{result.summary}\n\n"
+                f"Artifact: {artifact['name']} ({artifact['size_bytes']} bytes)"
             )
         except Exception as exc:
             self.step_repo.fail_step(step_id, str(exc))

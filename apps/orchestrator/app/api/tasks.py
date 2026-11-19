@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import (
@@ -19,13 +20,18 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.agent.swarm import ContextCompactor, DelegationArtifact, SwarmCoordinator
 from app.agent.tasks import TaskEngine, TaskEvent
 from app.auth.dependencies import AuthContext, get_db, require_device
-from app.db.repositories.tasks import TaskRepo, TaskStepRepo, WorkflowDefinitionRepo
+from app.db.repositories.tasks import (
+    TaskArtifactRepo,
+    TaskRepo,
+    TaskStepRepo,
+    WorkflowDefinitionRepo,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -176,12 +182,50 @@ def get_task(
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> dict[str, Any]:
-    """Fetch task run details and granular steps."""
+    """Fetch a task run with its plan-less v1 steps, artifacts, usage and result."""
     task = TaskRepo(db).get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task {task_id!r} not found")
     steps = TaskStepRepo(db).list_steps(task_id)
-    return {**task, "steps": steps}
+    artifacts = TaskArtifactRepo(db).list_artifacts(task_id)
+    return {**task, "steps": steps, "artifacts": artifacts}
+
+
+@router.get("/v1/tasks/{task_id}/artifacts")
+def list_task_artifacts(
+    task_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> list[dict[str, Any]]:
+    """List artifacts produced by a task (metadata only)."""
+    if TaskRepo(db).get_task(task_id) is None:
+        raise HTTPException(status_code=404, detail=f"Task {task_id!r} not found")
+    return TaskArtifactRepo(db).list_artifacts(task_id)
+
+
+@router.get("/v1/tasks/{task_id}/artifacts/{artifact_id}")
+def get_task_artifact(
+    task_id: str,
+    artifact_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> Response:
+    """Return one artifact's content with its stored media type."""
+    artifact = TaskArtifactRepo(db).get_artifact(task_id, artifact_id)
+    if artifact is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Artifact {artifact_id!r} not found for task {task_id!r}",
+        )
+    filename = Path(str(artifact["name"])).name.replace('"', "")
+    return Response(
+        content=artifact["content"],
+        media_type=artifact["mime_type"],
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Artifact-Id": str(artifact["id"]),
+        },
+    )
 
 
 @router.post("/v1/tasks/{task_id}/cancel")
