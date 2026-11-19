@@ -65,3 +65,56 @@ def test_cli_index_memory_indexes_the_markdown_tree(tmp_path, capsys):
         assert MemoryService(conn).recall("a").content.endswith("body")
     finally:
         conn.close()
+
+
+def _paired_db(tmp_path):
+    from app.auth.pairing import PairingService
+    from app.db.connection import connect_db, run_migrations
+    from app.db.repositories.users import UserRepo
+
+    db_path = tmp_path / "devices.db"
+    conn = connect_db(db_path)
+    run_migrations(conn)
+    UserRepo(conn).create("u1", user_id="u1")
+    svc = PairingService(conn)
+    paired = svc.exchange(svc.create_code("u1"), "phone")
+    conn.close()
+    return db_path, paired
+
+
+def test_cli_devices_lists_devices_without_token_hashes(tmp_path, capsys):
+    db_path, paired = _paired_db(tmp_path)
+    assert main(["devices", "--db", str(db_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert any(row["id"] == paired.device_id for row in payload)
+    assert all("token_hash" not in row for row in payload)
+
+
+def test_cli_revoke_device_marks_revoked_at(tmp_path, capsys):
+    from app.db.connection import connect_db
+    from app.db.repositories.devices import DeviceRepo
+
+    db_path, paired = _paired_db(tmp_path)
+    assert main(["revoke-device", paired.device_id, "--db", str(db_path), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload == {"device_id": paired.device_id, "revoked": True}
+
+    conn = connect_db(db_path)
+    try:
+        assert DeviceRepo(conn).get(paired.device_id).revoked_at is not None
+    finally:
+        conn.close()
+
+
+def test_cli_revoke_device_unknown_returns_1(tmp_path, capsys):
+    db_path, _ = _paired_db(tmp_path)
+    assert main(["revoke-device", "d_missing", "--db", str(db_path)]) == 1
+    assert "not found" in capsys.readouterr().err
+
+
+def test_cli_devices_human_output_omits_token_hash(tmp_path, capsys):
+    db_path, _ = _paired_db(tmp_path)
+    assert main(["devices", "--db", str(db_path)]) == 0
+    out = capsys.readouterr().out
+    assert "token_hash" not in out
+    assert "phone" in out
