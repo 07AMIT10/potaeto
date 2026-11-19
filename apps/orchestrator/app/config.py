@@ -83,6 +83,11 @@ class Settings:
     #: ``Secure`` on the device cookie. Defaults on for production; local dev
     #: over plain HTTP opts out with ``POTAETO_COOKIE_SECURE=0``.
     cookie_secure: bool = True
+    #: Voice endpoint auth mode: ``warn`` logs and allows, ``enforce`` rejects.
+    #: Any value other than ``warn`` is treated as ``enforce``.
+    voice_auth: str = "warn"
+    #: Upper bound on an uploaded transcription clip, checked before STT work.
+    voice_max_upload_bytes: int = 16 * 1024 * 1024
     cors_origins: list[str] = field(
         default_factory=lambda: [
             "http://localhost:3000",
@@ -125,6 +130,10 @@ def get_settings() -> Settings:
         context_floor_tokens=_env_positive_int("POTAETO_CONTEXT_FLOOR", 4000),
         memory_dir=_env_str("POTAETO_MEMORY_DIR"),
         cookie_secure=_env_bool("POTAETO_COOKIE_SECURE", default=True),
+        voice_auth=_env_str("POTAETO_VOICE_AUTH", default="warn").lower(),
+        voice_max_upload_bytes=_env_positive_int(
+            "POTAETO_VOICE_MAX_UPLOAD_BYTES", 16 * 1024 * 1024
+        ),
         cors_origins=_env_list(
             "POTAETO_CORS_ORIGINS",
             [

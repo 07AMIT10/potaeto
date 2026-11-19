@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -40,6 +39,7 @@ from app.config import Settings, get_settings
 from app.db.connection import connect_db, run_migrations
 from app.hardware.arduino import ArduinoBridge
 from app.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
+from app.logging_setup import configure_logging
 from app.memory.indexer import MemoryIndexer
 from app.model_selection import read_active_selection, select_providers
 from app.providers.registry import ProviderRegistry, build_provider, first_model_info
@@ -53,20 +53,8 @@ logger = logging.getLogger(__name__)
 
 
 def _configure_logging() -> None:
-    """Make ``app.*`` INFO logs visible under uvicorn/systemd.
-
-    Uvicorn configures only its own loggers; left alone, the application tree
-    falls back to the last-resort handler, which drops everything below WARNING
-    — the reason ``context turn …`` never reached journald.
-    """
-    logging.getLogger("app").setLevel(logging.INFO)
-    root = logging.getLogger()
-    if not root.handlers:
-        handler = logging.StreamHandler(sys.stdout)
-        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
-        root.addHandler(handler)
-    if root.getEffectiveLevel() > logging.INFO:
-        root.setLevel(logging.INFO)
+    """Configure application logging (shared with the voice worker)."""
+    configure_logging()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
