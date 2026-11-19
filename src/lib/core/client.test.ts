@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClient } from './client';
+import type { TaskDetail, TaskSummary } from './types';
 
 function sseResponse(body: string): Response {
   const stream = new ReadableStream<Uint8Array>({
@@ -98,6 +99,134 @@ describe('CoreClient', () => {
     const client = new CoreClient({ baseUrl: 'http://core' });
     await client.listTasks('running', 20);
     expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks?status=running&limit=20');
+  });
+
+  it('defaults the task history to every status', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([]));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+    await client.listTasks();
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks?status=all');
+  });
+
+  it('creates a goal task with a snake_case body', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(
+        jsonResponse({ id: 't1', title: 'Health report', status: 'queued', goal: 'check health' })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    const created: TaskSummary = await client.createTask({
+      goal: 'check health',
+      profile: 'ops',
+      title: 'Health report',
+    });
+
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks');
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    expect(init.method).toBe('POST');
+    expect(JSON.parse(init.body as string)).toEqual({
+      goal: 'check health',
+      profile: 'ops',
+      title: 'Health report',
+    });
+    expect(created.goal).toBe('check health');
+  });
+
+  it('normalizes task detail steps, artifacts, usage, and result', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      jsonResponse({
+        id: 't1',
+        title: 'Health report',
+        status: 'completed',
+        goal: 'check health',
+        profile: 'ops',
+        result: 'All good',
+        usage_json: '{"turns":2}',
+        steps: [{ id: 's1', task_id: 't1', node_id: 'agent', status: 'completed' }],
+        artifacts: [
+          {
+            id: 'a1',
+            task_id: 't1',
+            name: 'report.md',
+            mime_type: 'text/markdown',
+            size_bytes: 12,
+          },
+        ],
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    const detail: TaskDetail = await client.getTask('t1');
+
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks/t1');
+    expect(detail.result).toBe('All good');
+    expect(detail.usage).toEqual({ turns: 2 });
+    expect(detail.steps).toHaveLength(1);
+    expect(detail.artifacts[0].name).toBe('report.md');
+    expect(detail.artifact_count).toBe(1);
+  });
+
+  it('lists task artifacts from either array or wrapped responses', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse([
+          { id: 'a1', task_id: 't1', name: 'report.md', mime_type: 'text/markdown', size_bytes: 3 },
+        ])
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          artifacts: [
+            { id: 'a2', task_id: 't1', name: 'notes.md', mime_type: 'text/markdown', size_bytes: 4 },
+          ],
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    expect(await client.getTaskArtifacts('t1')).toHaveLength(1);
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks/t1/artifacts');
+    expect((await client.getTaskArtifacts('t1'))[0].name).toBe('notes.md');
+  });
+
+  it('builds an encoded artifact URL and reads raw markdown content', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response('# Report\n\nAll good.', {
+        status: 200,
+        headers: { 'Content-Type': 'text/markdown' },
+      })
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    expect(client.artifactUrl('t 1', 'a/1')).toBe(
+      'http://core/v1/tasks/t%201/artifacts/a%2F1'
+    );
+
+    const artifact = await client.getTaskArtifact('t1', 'a1');
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks/t1/artifacts/a1');
+    expect(artifact.content).toBe('# Report\n\nAll good.');
+    expect(artifact.mimeType).toBe('text/markdown');
+  });
+
+  it('cancels a queued or running task', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ id: 't1', status: 'cancelled', success: true }));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    expect(await client.cancelTask('t1')).toEqual({
+      id: 't1',
+      status: 'cancelled',
+      success: true,
+    });
+    expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks/t1/cancel');
+    expect((fetchMock.mock.calls[0][1] as RequestInit).method).toBe('POST');
   });
 
   it('lists, creates, and executes visual DAG workflows', async () => {

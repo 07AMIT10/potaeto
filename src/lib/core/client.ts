@@ -35,6 +35,9 @@ import type {
   ScheduledTimerItem,
   SwarmStatus,
   SyncResponse,
+  TaskArtifact,
+  TaskArtifactContent,
+  TaskDetail,
   TaskRun,
   TaskSummary,
   TelemetryAlert,
@@ -251,6 +254,66 @@ function normalizeJobRun(run: WireJobRun): JobRunInfo {
     finishedAt: run.finished_at,
     output: run.output,
     error: run.error,
+  };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** `usage_json` is a JSON string in SQLite but the API may return an object. */
+function normalizeUsage(value: unknown): Record<string, unknown> {
+  if (typeof value === 'string') {
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return isRecord(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+  return isRecord(value) ? value : {};
+}
+
+function normalizeArtifact(raw: unknown): TaskArtifact | null {
+  if (!isRecord(raw) || typeof raw.id !== 'string') return null;
+  return {
+    id: raw.id,
+    task_id: typeof raw.task_id === 'string' ? raw.task_id : '',
+    name: typeof raw.name === 'string' ? raw.name : 'artifact',
+    mime_type: typeof raw.mime_type === 'string' ? raw.mime_type : 'text/markdown',
+    size_bytes: typeof raw.size_bytes === 'number' ? raw.size_bytes : 0,
+    ...(raw.created_at !== undefined
+      ? { created_at: raw.created_at as TaskArtifact['created_at'] }
+      : {}),
+    ...(typeof raw.content === 'string' ? { content: raw.content } : {}),
+  };
+}
+
+function normalizeArtifactList(raw: unknown): TaskArtifact[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : isRecord(raw) && Array.isArray(raw.artifacts)
+      ? raw.artifacts
+      : [];
+  return list
+    .map(normalizeArtifact)
+    .filter((artifact): artifact is TaskArtifact => artifact !== null);
+}
+
+function normalizeTaskDetail(raw: unknown): TaskDetail {
+  const wire = isRecord(raw) ? raw : {};
+  const artifacts = normalizeArtifactList(wire.artifacts);
+  const steps = Array.isArray(wire.steps)
+    ? wire.steps.filter(isRecord).map((step) => ({ ...step }) as unknown as TaskDetail['steps'][number])
+    : [];
+  return {
+    ...(wire as unknown as TaskDetail),
+    steps,
+    artifacts,
+    usage: normalizeUsage(wire.usage ?? wire.usage_json),
+    result: typeof wire.result === 'string' ? wire.result : null,
+    artifact_count:
+      typeof wire.artifact_count === 'number' ? wire.artifact_count : artifacts.length,
   };
 }
 
@@ -650,23 +713,114 @@ export class CoreClient {
     return this.requestJson<WorkflowInfo[]>('/v1/workflows');
   }
 
-  /** List real background task runs, optionally filtered by status. */
-  async listTasks(status?: string, limit?: number): Promise<TaskSummary[]> {
+  /**
+   * List real background task runs.
+   *
+   * Defaults to `status=all` so completed/failed history stays visible; the
+   * Tasks segments filter client-side from one truthful list.
+   */
+  async listTasks(status: string = 'all', limit?: number): Promise<TaskSummary[]> {
     const params = new URLSearchParams();
-    if (status) params.set('status', status);
+    params.set('status', status);
     if (limit !== undefined) params.set('limit', String(limit));
-    const qs = params.toString();
-    return this.requestJson<TaskSummary[]>(`/v1/tasks${qs ? `?${qs}` : ''}`);
+    return this.requestJson<TaskSummary[]>(`/v1/tasks?${params.toString()}`);
+  }
+
+  /** Start a real background agent task from a goal (API and chat share this). */
+  async createTask(input: {
+    goal: string;
+    profile?: string;
+    title?: string;
+  }): Promise<TaskSummary> {
+    return this.requestJson<TaskSummary>('/v1/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        goal: input.goal,
+        ...(input.profile ? { profile: input.profile } : {}),
+        ...(input.title ? { title: input.title } : {}),
+      }),
+    });
   }
 
   /**
-   * Fetch a single background task run.
+   * Fetch a single background task run with steps, artifacts, result, and usage.
    *
-   * Used as the polling fallback when the task SSE stream drops before a
+   * Also used as the polling fallback when the task SSE stream drops before a
    * terminal event, so the UI never stays "running" forever.
    */
-  async getTask(taskId: string): Promise<TaskSummary> {
-    return this.requestJson<TaskSummary>(`/v1/tasks/${encodeURIComponent(taskId)}`);
+  async getTask(taskId: string): Promise<TaskDetail> {
+    const wire = await this.requestJson<unknown>(
+      `/v1/tasks/${encodeURIComponent(taskId)}`,
+    );
+    return normalizeTaskDetail(wire);
+  }
+
+  /** List an artifact's metadata; the content is fetched separately. */
+  async getTaskArtifacts(taskId: string): Promise<TaskArtifact[]> {
+    const wire = await this.requestJson<unknown>(
+      `/v1/tasks/${encodeURIComponent(taskId)}/artifacts`,
+    );
+    return normalizeArtifactList(wire);
+  }
+
+  /**
+   * Fetch one artifact's content (markdown/text).
+   *
+   * Accepts either a `text/markdown` body or a JSON envelope with `content`.
+   */
+  async getTaskArtifact(taskId: string, artifactId: string): Promise<TaskArtifactContent> {
+    const path = this.artifactPath(taskId, artifactId);
+    const response = await this.fetch(path);
+    if (!response.ok) {
+      throw new CoreError(
+        await serverErrorMessage(response, `${path} failed (${response.status})`),
+        response.status,
+      );
+    }
+
+    const rawType = response.headers.get('content-type') ?? 'text/markdown';
+    const mimeType = rawType.split(';')[0].trim() || 'text/markdown';
+    if (mimeType.includes('application/json')) {
+      const body = (await response.json()) as Record<string, unknown>;
+      return {
+        id: typeof body.id === 'string' ? body.id : artifactId,
+        name: typeof body.name === 'string' ? body.name : 'artifact',
+        mimeType:
+          typeof body.mime_type === 'string' ? body.mime_type : mimeType,
+        content: typeof body.content === 'string' ? body.content : '',
+      };
+    }
+
+    const disposition = response.headers.get('content-disposition') ?? '';
+    const filename = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)?.[1];
+    let name = artifactId;
+    if (filename) {
+      try {
+        name = decodeURIComponent(filename);
+      } catch {
+        name = filename;
+      }
+    }
+    return { id: artifactId, name, mimeType, content: await response.text() };
+  }
+
+  /** Absolute (or same-origin) download URL for one artifact. */
+  artifactUrl(taskId: string, artifactId: string): string {
+    return `${this.baseUrl}${this.artifactPath(taskId, artifactId)}`;
+  }
+
+  /** Cancel a queued or running task; the core reports whether it took effect. */
+  async cancelTask(
+    taskId: string,
+  ): Promise<{ id: string; status: string; success: boolean }> {
+    return this.requestJson<{ id: string; status: string; success: boolean }>(
+      `/v1/tasks/${encodeURIComponent(taskId)}/cancel`,
+      { method: 'POST' },
+    );
+  }
+
+  private artifactPath(taskId: string, artifactId: string): string {
+    return `/v1/tasks/${encodeURIComponent(taskId)}/artifacts/${encodeURIComponent(artifactId)}`;
   }
 
   /** List stored visual DAG workflow definitions. */
