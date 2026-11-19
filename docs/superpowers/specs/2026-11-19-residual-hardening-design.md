@@ -171,6 +171,20 @@ connection to the shared SQLite database; no new secret, token type, or network 
   rate limiting. The worker's per-request table scan is acceptable at the current device count; the
   index is not required for auth correctness and would add a live migration to this cycle.
 
+### Decisions from plan review
+
+- Code default stays `warn` when `POTAETO_VOICE_AUTH` is unset for this release. Production sets
+  `warn`, validates the new APK/static UI, then flips the environment to `enforce`. A later release
+  may make `enforce` the code default.
+- Transcribe upload cap is **16 MiB**; synth text cap is 4000 characters.
+- Synthesized audio is `Cache-Control: private, max-age=86400`; 401/503 and transcribe responses are
+  not cacheable.
+- An already-open WebSocket stays authenticated until it closes; a lifetime cap is deferred.
+- Core CORS tightening is out of scope for this cycle; only the voice worker is tightened.
+- The duplex client is not UI-wired; its evidence is the authenticated 101 probe plus pytest/WS
+  tests, not a phone path.
+- The warn window is gated on validation, not a fixed 24–48 hours.
+
 ### Acceptance
 
 - Anonymous HTTP voice routes -> 401; valid bearer/cookie -> 200; revoked -> 401.
@@ -275,12 +289,14 @@ cross-run    cold-start baseline within +/-25 MB of run 1; slope < 5 MB/run
 - Copying the verified `bossac` binary and app image to the private host is approved tooling;
   flashing still requires the separate explicit approval.
 - Existing device token + worker DB validation + WS subprotocol.
-- `warn` then `enforce`, not immediate enforcement.
+- `warn` then `enforce`, not immediate enforcement; the flip is gated on the new APK/static UI
+  validation, not a fixed 24–48 hour window.
+- Transcribe cap 16 MiB, synth text cap 4000 characters, private audio cache.
 - P0-only OOM this cycle; P1 after a measured baseline. One pre-change baseline plus two post-fix
-  real-device runs; 2 GB AVD only if already available.
+  real-device runs; 2 GB AVD only if already available (none is installed here).
 - Numeric memory caps from the research are normative and fixed before measurement.
 - Voice-auth scope includes CLI revocation, CORS/cache/caps, and DB file mode; index migration,
-  systemd sandboxing, and rate limiting are deferred.
+  systemd sandboxing, rate limiting, and core CORS tightening are deferred.
 - Chat draft means only the current composer text per conversation, 10-minute expiry, restore on
   mount, clear on send.
 - 320 px thumbnail preview; no full-resolution preview on phones.
