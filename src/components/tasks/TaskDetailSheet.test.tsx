@@ -99,6 +99,18 @@ afterEach(() => {
   delete (URL as { revokeObjectURL?: unknown }).revokeObjectURL;
 });
 
+/** Install a clipboard stub for the copy tests; removed after each test. */
+function mockClipboard(writeText: (text: string) => Promise<void>) {
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: { writeText },
+  });
+}
+
+afterEach(() => {
+  delete (navigator as { clipboard?: unknown }).clipboard;
+});
+
 describe('TaskDetailSheet', () => {
   it('renders the stored result summary and truthful status', async () => {
     const client = makeClient();
@@ -154,6 +166,57 @@ describe('TaskDetailSheet', () => {
     expect(download).toHaveAttribute('href', 'blob:artifact-preview');
     expect(download).toHaveAttribute('download', 'report.md');
     expect(screen.getByTestId('task-artifact-a2')).toHaveTextContent('notes.md');
+    // Copy is the primary action; the blob download is a best-effort fallback.
+    expect(screen.getByTestId('artifact-copy')).toHaveTextContent('Copy markdown');
+  });
+
+  it('copies the authenticated preview to the clipboard with visible feedback', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    mockClipboard(writeText);
+    const client = makeClient();
+    render(<TaskDetailSheet isOpen taskId="t1" client={client} onClose={vi.fn()} />);
+
+    fireEvent.click(await screen.findByTestId('task-artifact-a1'));
+    await screen.findByTestId('artifact-content');
+
+    fireEvent.click(screen.getByTestId('artifact-copy'));
+
+    expect(writeText).toHaveBeenCalledWith('# Report\n\nAll systems nominal.');
+    expect(await screen.findByTestId('artifact-copy-status')).toHaveTextContent(
+      /copied to clipboard/i
+    );
+    expect(screen.getByTestId('artifact-copy')).toHaveTextContent('Copied');
+
+    // Copy reads the bytes already fetched through the authenticated client.
+    expect(client.getTaskArtifact).toHaveBeenCalledWith('t1', 'a1');
+    expect(client.artifactUrl).not.toHaveBeenCalled();
+  });
+
+  it('keeps the preview and download attempt when the clipboard is denied', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('clipboard denied'));
+    mockClipboard(writeText);
+    const client = makeClient();
+    render(<TaskDetailSheet isOpen taskId="t1" client={client} onClose={vi.fn()} />);
+
+    fireEvent.click(await screen.findByTestId('task-artifact-a1'));
+    await screen.findByTestId('artifact-content');
+
+    fireEvent.click(screen.getByTestId('artifact-copy'));
+
+    expect(await screen.findByTestId('artifact-copy-status')).toHaveTextContent(
+      /could not copy/i
+    );
+    expect(screen.getByTestId('artifact-copy')).toHaveTextContent('Copy markdown');
+
+    // The failure is surfaced, never thrown: the markdown stays readable and
+    // the blob download link is still available as a secondary attempt.
+    expect(screen.getByTestId('artifact-content')).toHaveTextContent(
+      'All systems nominal.'
+    );
+    expect(screen.getByTestId('artifact-download')).toHaveAttribute(
+      'href',
+      'blob:artifact-preview'
+    );
   });
 
   it('revokes the artifact blob URL when the sheet closes', async () => {

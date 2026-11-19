@@ -40,6 +40,16 @@ export function ApprovalModal({
     return Math.max(0, Math.floor(approval.expires_at - nowSec));
   });
 
+  // On phones the composer keeps an input focused when the approval arrives, so
+  // the on-screen keyboard covers the action row and the first taps land on the
+  // IME instead of Approve/Reject. Dropping focus on mount dismisses the
+  // keyboard before the user can reach for the buttons.
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const active = document.activeElement;
+    if (active instanceof HTMLElement) active.blur();
+  }, []);
+
   useEffect(() => {
     if (!approval.expires_at) return;
     const updateCountdown = () => {
@@ -85,9 +95,13 @@ export function ApprovalModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="approval-modal-title"
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4 animate-fade-in"
+      data-testid="approval-modal-overlay"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 backdrop-blur-sm p-2 pt-[max(0.5rem,env(safe-area-inset-top,0.5rem))] sm:items-center sm:p-4 animate-fade-in"
     >
-      <div className="relative w-full max-w-lg rounded-2xl bg-[var(--card)] border border-[var(--card-border)] p-6 shadow-2xl space-y-4">
+      <div
+        data-testid="approval-modal-card"
+        className="relative w-full max-w-lg max-h-[calc(100dvh-1rem)] space-y-4 overflow-y-auto overscroll-contain rounded-2xl bg-[var(--card)] border border-[var(--card-border)] p-4 pb-[max(1rem,env(safe-area-inset-bottom,1rem))] shadow-2xl sm:p-6 sm:pb-[max(1.5rem,env(safe-area-inset-bottom,1.5rem))]"
+      >
         {/* Header */}
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">

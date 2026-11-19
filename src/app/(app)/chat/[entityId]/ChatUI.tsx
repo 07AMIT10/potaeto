@@ -645,6 +645,18 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
     streamTurnRef.current = streamTurn;
   });
 
+  // The approval turn ends without reply text, leaving an empty assistant
+  // bubble behind. Drop it when the turn is dismissed or rejected so the
+  // transcript does not accumulate blank bubbles.
+  const dropTrailingEmptyModelMessage = useCallback(() => {
+    setMessages((m) => {
+      const next = [...m];
+      const last = next[next.length - 1];
+      if (last && last.role === 'model' && !last.parts) next.pop();
+      return next;
+    });
+  }, []);
+
   // Resolve a pending tool approval. Approving replays the interrupted turn
   // once with the same client message id: the core dedupes the user message
   // and the approved action hash lets the tool call execute.
@@ -663,6 +675,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         pendingTurnRef.current = null;
 
         if (decision === 'rejected') {
+          dropTrailingEmptyModelMessage();
           setApprovalStatus('Approval rejected — the tool call was not run.');
           return;
         }
@@ -676,12 +689,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
 
         // The approval turn ended without reply text; drop its empty
         // placeholder so the resumed turn owns a single assistant bubble.
-        setMessages((m) => {
-          const next = [...m];
-          const last = next[next.length - 1];
-          if (last && last.role === 'model' && !last.parts) next.pop();
-          return next;
-        });
+        dropTrailingEmptyModelMessage();
         setApprovalStatus(null);
         void streamTurnRef.current(turn.text, {
           clientMessageId: turn.clientMessageId,
@@ -691,8 +699,17 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         setApprovalLoading(false);
       }
     },
-    [client, activeApproval]
+    [client, activeApproval, dropTrailingEmptyModelMessage]
   );
+
+  // Dismiss the modal without resolving: the core keeps the approval pending
+  // until it is decided or expires, so this turn can no longer be resumed and
+  // its empty assistant placeholder is removed.
+  const handleDismissApproval = useCallback(() => {
+    setActiveApproval(null);
+    pendingTurnRef.current = null;
+    dropTrailingEmptyModelMessage();
+  }, [dropTrailingEmptyModelMessage]);
 
   // Manage Hands-Free Voice Controller lifecycle
   useEffect(() => {
@@ -1295,7 +1312,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
           approval={activeApproval}
           loading={approvalLoading}
           onResolve={handleResolveApproval}
-          onDismiss={() => setActiveApproval(null)}
+          onDismiss={handleDismissApproval}
         />
       )}
 
