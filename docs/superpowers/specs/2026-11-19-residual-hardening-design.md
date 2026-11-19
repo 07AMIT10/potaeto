@@ -269,7 +269,9 @@ cross-run    cold-start baseline within +/-25 MB of run 1; slope < 5 MB/run
   `POTAETO_RENDERER_GONE`, a controlled recreate, the same host PID, and the draft preserved;
   an uncontrolled kill is a failure.
 - `chrome://crash` and `chrome://kill` both recover in place; the loop guard stops after two
-  automatic attempts and shows the native fallback.
+  automatic attempts and shows the native fallback. Fallback **Restart** is a user-initiated,
+  in-process `recreate()` (never a process kill or background Activity launch), resets the loop
+  counter, and must return with the same host PID; **Close** dismisses the dialog without retrying.
 - The 300-message long-session phase is recorded as a known gap until P1 history windowing; it is
   not used to claim a pass.
 - The QA report states host-only vs renderer memory correctly.

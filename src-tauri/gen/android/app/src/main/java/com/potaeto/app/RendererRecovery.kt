@@ -1,17 +1,14 @@
 package com.potaeto.app
 
 import android.app.Activity
-import android.app.AlarmManager
-import android.app.PendingIntent
 import android.content.Context
-import android.content.Intent
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebView
+import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import java.lang.ref.WeakReference
 
@@ -24,7 +21,14 @@ import java.lang.ref.WeakReference
  * (see `.cargo/config.toml` at the repo root) and calls [onRendererGone]; this
  * object owns the policy: detach the dead WebView, rate limit, recreate the
  * Activity (Wry then rebuilds a fresh WebView against the same WebView id), or
- * fall back to a native dialog plus a process restart.
+ * show a native fallback dialog.
+ *
+ * The fallback is intentionally in-process only. Android 16 denies background
+ * activity starts from a pending intent (`balAllowedByPiCreator: BSP.NONE`),
+ * so the old ProcessPhoenix path (kill the process, then ask the system to
+ * relaunch it) could never relaunch. "Restart" now resets the loop guard and
+ * calls [Activity.recreate], the same supported relaunch the automatic path
+ * uses; nothing in this file kills the process or starts an Activity.
  *
  * Threading: every entry point runs on the main thread, and all state is
  * touched there only.
@@ -51,12 +55,12 @@ object RendererRecovery {
 
     private const val WATCHDOG_MS = 8_000L
     private const val STABLE_MS = 30_000L
-    private const val RESTART_DELAY_MS = 400L
 
     private val main = Handler(Looper.getMainLooper())
 
     private var activityRef: WeakReference<Activity>? = null
     private var deadView: WeakReference<WebView>? = null
+    private var fallbackDialog: WeakReference<AlertDialog>? = null
 
     private var visible = false
     private var pending = false
@@ -134,6 +138,7 @@ object RendererRecovery {
         pending = false
         attempt = 0
         fallbackShown = false
+        dismissFallback()
         recreate?.let { main.removeCallbacks(it) }
         recreate = null
         watchdog?.let { main.removeCallbacks(it) }
@@ -148,7 +153,7 @@ object RendererRecovery {
         // Clear the loop counter only if this WebView stays alive long enough.
         // A death bumps [generation], which cancels this pending clear.
         main.postDelayed({
-            if (stableGeneration == generation) clearCounter(ctx)
+            if (stableGeneration == generation) clearCounter(ctx, "recovery stable")
         }, STABLE_MS)
     }
 
@@ -156,6 +161,8 @@ object RendererRecovery {
     fun onActivityDestroyed() {
         activityRef = null
         pending = false
+        fallbackShown = false
+        fallbackDialog = null
         recreate?.let { main.removeCallbacks(it) }
         recreate = null
         watchdog?.let { main.removeCallbacks(it) }
@@ -223,24 +230,45 @@ object RendererRecovery {
         main.postDelayed(r, WATCHDOG_MS)
     }
 
+    /**
+     * Shows the native fallback. Both buttons are user decisions: "Restart"
+     * performs a single in-process relaunch, "Close" only dismisses. Neither
+     * path kills the process or schedules a background Activity start, and
+     * nothing here retries on its own.
+     */
     private fun showFallback(activity: Activity, didCrash: Boolean) {
         main.post {
-            if (fallbackShown) return@post
             if (activity.isFinishing || activity.isDestroyed) return@post
-            fallbackShown = true
+            if (fallbackShown && fallbackDialog?.get()?.isShowing == true) return@post
             val message = if (didCrash) {
                 "The page stopped unexpectedly. Your draft is saved."
             } else {
                 "Android reclaimed memory for the page. Your draft is saved."
             }
             try {
-                AlertDialog.Builder(activity)
+                // Null listeners keep the dialog up until we choose to dismiss
+                // it, so a failed retry never loses the only way out.
+                val dialog = AlertDialog.Builder(activity)
                     .setTitle("Potaeto needs to restart")
                     .setMessage(message)
                     .setCancelable(false)
-                    .setPositiveButton("Restart") { _, _ -> restartProcess(activity) }
-                    .setNegativeButton("Close") { _, _ -> activity.finish() }
-                    .show()
+                    .setPositiveButton("Restart", null)
+                    .setNegativeButton("Close", null)
+                    .create()
+                dialog.setCanceledOnTouchOutside(false)
+                dialog.setOnShowListener {
+                    dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                        .setOnClickListener { manualRetry(activity, dialog) }
+                    dialog.getButton(AlertDialog.BUTTON_NEGATIVE)
+                        .setOnClickListener { closeFallback(dialog) }
+                }
+                dialog.setOnDismissListener {
+                    if (fallbackDialog?.get() === dialog) fallbackDialog = null
+                }
+                fallbackShown = true
+                fallbackDialog = WeakReference(dialog)
+                dialog.show()
+                Log.e(TAG, "$MARKER fallback dialog shown (didCrash=$didCrash)")
             } catch (t: Throwable) {
                 Log.e(TAG, "$MARKER fallback dialog failed", t)
             }
@@ -248,30 +276,72 @@ object RendererRecovery {
     }
 
     /**
-     * ProcessPhoenix pattern: the system server owns the alarm, so the launcher
-     * intent still fires after this process exits. Used only as the last resort,
-     * because it is the only path that clears stale JNI/global-ref state.
+     * User-initiated in-process recovery. Android 16 refuses the launcher
+     * pending intent the old implementation relied on, so this repeats the
+     * supported automatic path instead: reset the loop guard and relaunch the
+     * Activity, which makes Wry rebuild the WebView against the same id.
+     *
+     * If the Activity is not in a safe state, or `recreate()` throws, the
+     * dialog stays up and the user can still close it.
      */
-    private fun restartProcess(ctx: Context) {
-        Log.e(TAG, "$MARKER restarting process")
-        val app = ctx.applicationContext
-        val launch = app.packageManager.getLaunchIntentForPackage(app.packageName)?.apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-        }
-        if (launch == null) {
-            Runtime.getRuntime().exit(0)
+    private fun manualRetry(activity: Activity, dialog: AlertDialog) {
+        Log.w(TAG, "$MARKER manual retry")
+        if (!dialog.isShowing) return
+        if (activity.isFinishing || activity.isDestroyed) {
+            Log.e(TAG, "$MARKER manual retry ignored; activity is finishing")
             return
         }
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or
-            (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
-        val pi = PendingIntent.getActivity(app, 0, launch, flags)
-        try {
-            (app.getSystemService(Context.ALARM_SERVICE) as AlarmManager)
-                .set(AlarmManager.RTC, System.currentTimeMillis() + RESTART_DELAY_MS, pi)
-        } catch (t: Throwable) {
-            Log.e(TAG, "$MARKER alarm relaunch failed", t)
+        if (!visible) {
+            Log.w(TAG, "$MARKER manual retry deferred; activity is not resumed")
+            toast(activity, "Potaeto is in the background. Bring it back and tap Restart again.")
+            return
         }
-        main.postDelayed({ Runtime.getRuntime().exit(0) }, 150L)
+
+        // A user-initiated restart starts a fresh loop-guard window, otherwise
+        // the next death would immediately land back on this dialog.
+        clearCounter(activity.applicationContext, "manual retry")
+        attempt = 0
+        pending = false
+        recreate?.let { main.removeCallbacks(it) }
+        recreate = null
+
+        try {
+            Log.w(TAG, "$MARKER manual retry recreating activity")
+            activity.recreate()
+        } catch (t: Throwable) {
+            Log.e(TAG, "$MARKER manual retry failed", t)
+            toast(activity, "Could not restart in place. Tap Close and reopen Potaeto.")
+            return
+        }
+
+        fallbackShown = false
+        runCatching { dialog.dismiss() }
+        fallbackDialog = null
+        // If the relaunch never attaches a WebView, surface the dialog again.
+        // This is a failure report, not an automatic retry.
+        armWatchdog()
+    }
+
+    private fun closeFallback(dialog: AlertDialog) {
+        Log.i(TAG, "$MARKER fallback closed by user")
+        fallbackShown = false
+        pending = false
+        fallbackDialog = null
+        recreate?.let { main.removeCallbacks(it) }
+        recreate = null
+        watchdog?.let { main.removeCallbacks(it) }
+        watchdog = null
+        runCatching { dialog.dismiss() }
+    }
+
+    private fun dismissFallback() {
+        val dialog = fallbackDialog?.get() ?: return
+        fallbackDialog = null
+        runCatching { dialog.dismiss() }
+    }
+
+    private fun toast(activity: Activity, text: String) {
+        runCatching { Toast.makeText(activity, text, Toast.LENGTH_LONG).show() }
     }
 
     /** Increments the persisted counter and returns the count for this window. */
@@ -290,12 +360,12 @@ object RendererRecovery {
         return count
     }
 
-    private fun clearCounter(ctx: Context) {
+    private fun clearCounter(ctx: Context, reason: String) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putInt(KEY_COUNT, 0)
             .putLong(KEY_FIRST, 0L)
             .apply()
-        Log.i(TAG, "$MARKER recovery stable; counter cleared")
+        Log.i(TAG, "$MARKER counter cleared ($reason)")
     }
 }
