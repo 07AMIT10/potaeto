@@ -79,6 +79,14 @@ const { mocks, client } = vi.hoisted(() => {
     resolveApproval: vi.fn(),
     listTasks: vi.fn(),
     getTask: vi.fn(),
+    createTask: vi.fn(),
+    getTaskArtifacts: vi.fn(),
+    getTaskArtifact: vi.fn(),
+    cancelTask: vi.fn(),
+    artifactUrl: vi.fn(
+      (taskId: string, artifactId: string) =>
+        `http://core/v1/tasks/${taskId}/artifacts/${artifactId}`
+    ),
     listWorkflows: vi.fn(),
     listDagWorkflows: vi.fn(),
     createDagWorkflow: vi.fn(),
@@ -111,6 +119,11 @@ beforeEach(() => {
   mocks.resolveApproval.mockReset();
   mocks.listTasks.mockReset();
   mocks.getTask.mockReset();
+  mocks.createTask.mockReset();
+  mocks.getTaskArtifacts.mockReset();
+  mocks.getTaskArtifact.mockReset();
+  mocks.cancelTask.mockReset();
+  mocks.artifactUrl.mockClear();
   mocks.listWorkflows.mockReset();
   mocks.listDagWorkflows.mockReset();
   mocks.createDagWorkflow.mockReset();
@@ -131,6 +144,14 @@ beforeEach(() => {
   mocks.resolveApproval.mockResolvedValue({ id: 'appr_1', status: 'approved' });
   mocks.listTasks.mockResolvedValue(mockTasks);
   mocks.getTask.mockRejectedValue(new Error('task lookup unavailable'));
+  mocks.getTaskArtifacts.mockResolvedValue([]);
+  mocks.getTaskArtifact.mockResolvedValue({
+    id: 'a1',
+    name: 'report.md',
+    mimeType: 'text/markdown',
+    content: '# Report',
+  });
+  mocks.cancelTask.mockResolvedValue({ id: 'task_1', status: 'cancelled', success: true });
   mocks.listWorkflows.mockResolvedValue([]);
   mocks.listDagWorkflows.mockResolvedValue([]);
   mocks.getSwarmStatus.mockResolvedValue({
@@ -682,25 +703,137 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     expect(await screen.findByText('Real background task')).toBeInTheDocument();
   });
 
-  it('expands a task row to show its real details', async () => {
+  it('opens the task detail sheet from a row with its real result and steps', async () => {
     client.listTasks = vi.fn().mockResolvedValue([
       {
         id: 't1',
         title: 'Real background task',
-        status: 'running',
-        progress: 42,
+        goal: 'Check system health',
+        profile: 'ops',
+        status: 'completed',
+        progress: 100,
         started_at: '2026-11-14T09:58:00Z',
         error: null,
+        artifact_count: 1,
       },
     ]);
+    client.getTask = vi.fn().mockResolvedValue({
+      id: 't1',
+      title: 'Real background task',
+      goal: 'Check system health',
+      profile: 'ops',
+      status: 'completed',
+      result: 'All systems nominal.',
+      usage: {},
+      steps: [
+        {
+          id: 's1',
+          task_id: 't1',
+          node_id: 'agent',
+          step_key: 'system_health',
+          status: 'completed',
+          elapsed_sec: 3,
+        },
+      ],
+      artifacts: [
+        {
+          id: 'a1',
+          task_id: 't1',
+          name: 'report.md',
+          mime_type: 'text/markdown',
+          size_bytes: 18,
+        },
+      ],
+    });
     render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
 
-    const row = await screen.findByRole('button', { name: /Real background task/i });
-    expect(row).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(row);
-    expect(row).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByTestId('task-details-t1')).toHaveTextContent('t1');
-    expect(screen.getByTestId('task-details-t1')).toHaveTextContent('42%');
+    // The list fetches every status so completed history stays visible.
+    await waitFor(() =>
+      expect(client.listTasks).toHaveBeenCalledWith('all', 50)
+    );
+    fireEvent.click(screen.getByTestId('task-segment-done'));
+    fireEvent.click(await screen.findByTestId('task-row-t1'));
+
+    expect(client.getTask).toHaveBeenCalledWith('t1');
+    expect(
+      await screen.findByRole('dialog', { name: /task detail: check system health/i })
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('task-detail-result')).toHaveTextContent(
+      'All systems nominal.'
+    );
+    expect(screen.getByTestId('task-step-s1')).toHaveTextContent('system_health');
+    fireEvent.click(screen.getByTestId('task-artifact-a1'));
+    await waitFor(() =>
+      expect(screen.getByTestId('artifact-download')).toHaveAttribute(
+        'href',
+        'http://core/v1/tasks/t1/artifacts/a1'
+      )
+    );
+  });
+
+  it('refreshes the task list and detail after cancelling from the sheet', async () => {
+    client.listTasks = vi.fn().mockResolvedValue([
+      { id: 't1', title: 'Long task', goal: 'Check health', status: 'running' },
+    ]);
+    client.getTask = vi
+      .fn()
+      .mockResolvedValueOnce({
+        id: 't1',
+        title: 'Long task',
+        goal: 'Check health',
+        status: 'running',
+        result: null,
+        usage: {},
+        steps: [],
+        artifacts: [],
+      })
+      .mockResolvedValueOnce({
+        id: 't1',
+        title: 'Long task',
+        goal: 'Check health',
+        status: 'cancelled',
+        result: null,
+        usage: {},
+        steps: [],
+        artifacts: [],
+      });
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+
+    fireEvent.click(await screen.findByTestId('task-row-t1'));
+    fireEvent.click(await screen.findByTestId('task-cancel-btn'));
+
+    await waitFor(() => expect(client.cancelTask).toHaveBeenCalledWith('t1'));
+    await waitFor(() => expect(client.listTasks).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(screen.getByTestId('task-detail-status')).toHaveTextContent('Cancelled')
+    );
+  });
+
+  it('keeps the drawer open and contained when Escape closes the task sheet', async () => {
+    const onClose = vi.fn();
+    client.listTasks = vi.fn().mockResolvedValue([
+      { id: 't1', title: 'Task', status: 'completed' },
+    ]);
+    client.getTask = vi.fn().mockResolvedValue({
+      id: 't1',
+      title: 'Task',
+      status: 'completed',
+      result: null,
+      usage: {},
+      steps: [],
+      artifacts: [],
+    });
+    render(<TaskWorkflowDrawer isOpen onClose={onClose} client={client} />);
+
+    fireEvent.click(screen.getByTestId('task-segment-done'));
+    fireEvent.click(await screen.findByTestId('task-row-t1'));
+    fireEvent.keyDown(screen.getByTestId('task-detail-sheet'), { key: 'Escape' });
+
+    await waitFor(() =>
+      expect(screen.queryByTestId('task-detail-sheet')).toBeNull()
+    );
+    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByTestId('task-workflow-drawer')).toBeInTheDocument();
   });
 
   it('shows an error banner when the task list fails', async () => {

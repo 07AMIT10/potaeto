@@ -402,15 +402,76 @@ export type UpdateJobPatch = Partial<{
   enabled: boolean;
 }>;
 
+/** Timestamps arrive as ISO strings from Python or epoch seconds from SQLite. */
+export type TaskTimestamp = string | number | null | undefined;
+
 /** A real background task row from `GET /v1/tasks`. */
 export interface TaskSummary {
   id: string;
   title: string;
   status: string;
   progress?: number | null;
-  started_at?: string | null;
-  finished_at?: string | null;
+  started_at?: TaskTimestamp;
+  finished_at?: TaskTimestamp;
   error?: string | null;
+  /** Natural-language goal for agent tasks; older DAG runs leave it null. */
+  goal?: string | null;
+  /** Read-only runner profile (`ops`, `research`, or `repo`). */
+  profile?: string | null;
+  /** Number of stored artifacts; 0 when the API omits it. */
+  artifact_count?: number;
+  /** Short agent result summary, present once a task completes. */
+  result?: string | null;
+  created_at?: TaskTimestamp;
+  updated_at?: TaskTimestamp;
+  /** SQLite names the finish column `completed_at`; older mocks use `finished_at`. */
+  completed_at?: TaskTimestamp;
+}
+
+/** One step in a task's persisted timeline (`task_steps`). */
+export interface TaskStep {
+  id: string;
+  task_id: string;
+  node_id: string;
+  step_key?: string | null;
+  subagent_role?: string | null;
+  status: string;
+  inputs?: Record<string, unknown> | null;
+  outputs?: Record<string, unknown> | null;
+  approval_id?: string | null;
+  retry_count?: number;
+  started_at?: TaskTimestamp;
+  completed_at?: TaskTimestamp;
+  elapsed_sec?: number | null;
+  error?: string | null;
+}
+
+/** Metadata for one stored task artifact (`task_artifacts`). */
+export interface TaskArtifact {
+  id: string;
+  task_id: string;
+  name: string;
+  mime_type: string;
+  size_bytes: number;
+  created_at?: TaskTimestamp;
+  /** Present only when the server returns the content inline. */
+  content?: string;
+}
+
+/** A task's full detail row: the summary plus steps, artifacts, result, usage. */
+export interface TaskDetail extends TaskSummary {
+  steps: TaskStep[];
+  artifacts: TaskArtifact[];
+  usage: Record<string, unknown>;
+  result: string | null;
+}
+
+/** Content of one artifact fetched from `GET /v1/tasks/{id}/artifacts/{aid}`. */
+export interface TaskArtifactContent {
+  id: string;
+  name: string;
+  mimeType: string;
+  content: string;
 }
 
 /** A stored visual DAG definition from `GET /v1/workflows/dag`. */
