@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useState, useRef, useCallback, useEffect } from 'react';
+import React, { useState, useRef, useCallback, useEffect, useMemo } from 'react';
 import type { EdgeStatus, SubagentRole, WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
+import { normalizeDagEdges, normalizeDagNodes } from '@/lib/workflow/layout';
 import {
   MAX_SCALE,
   MIN_SCALE,
@@ -112,18 +113,23 @@ export function WorkflowCanvas({
   const pinchRef = useRef<PinchState | null>(null);
   const nodeDragRef = useRef<{ id: string; offsetX: number; offsetY: number } | null>(null);
 
+  // API-authored definitions may omit `position`; fill deterministic slots
+  // before any geometry runs so a missing coordinate can never throw.
+  const layoutNodes = useMemo(() => normalizeDagNodes(nodes), [nodes]);
+  const layoutEdges = useMemo(() => normalizeDagEdges(edges, layoutNodes), [edges, layoutNodes]);
+
   // Map nodes by id for position lookup
   const nodeMap = new Map<string, WorkflowNode>();
-  for (const n of nodes) {
+  for (const n of layoutNodes) {
     nodeMap.set(n.id, n);
   }
 
-  const nodeSignature = nodes.map((n) => n.id).join('|');
+  const nodeSignature = layoutNodes.map((n) => n.id).join('|');
 
   const applyFit = useCallback(() => {
     const el = containerRef.current;
     if (!el) return;
-    setView(fitView(nodes, el.clientWidth, el.clientHeight));
+    setView(fitView(layoutNodes, el.clientWidth, el.clientHeight));
     // Only refit when the graph composition changes, not on every node drag.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nodeSignature]);
@@ -299,7 +305,7 @@ export function WorkflowCanvas({
         className="absolute inset-0 w-full h-full pointer-events-none"
       >
         <g transform={`translate(${view.x}, ${view.y}) scale(${view.scale})`}>
-          {edges.map((edge) => {
+          {layoutEdges.map((edge) => {
             const srcNode = nodeMap.get(edge.source);
             const tgtNode = nodeMap.get(edge.target);
             if (!srcNode || !tgtNode) return null;
@@ -308,6 +314,10 @@ export function WorkflowCanvas({
             const y1 = srcNode.position.y + NODE_HEIGHT / 2;
             const x2 = tgtNode.position.x;
             const y2 = tgtNode.position.y + NODE_HEIGHT / 2;
+
+            // Positions are normalized already; never hand non-finite points to
+            // the SVG path builder (it would emit `NaN` geometry).
+            if (![x1, y1, x2, y2].every((value) => Number.isFinite(value))) return null;
 
             const edgeStatus = edge.status || (tgtNode.status === 'running' ? 'running' : tgtNode.status === 'completed' ? 'completed' : 'idle');
             return renderBezierConnector(x1, y1, x2, y2, edgeStatus as EdgeStatus);
@@ -323,7 +333,7 @@ export function WorkflowCanvas({
           transformOrigin: '0 0',
         }}
       >
-        {nodes.map((node) => {
+        {layoutNodes.map((node) => {
           const roleKey = node.subagentRole || node.type;
           const badge = ROLE_BADGES[roleKey] || ROLE_BADGES[node.type] || { icon: '📦', label: node.type, color: 'bg-slate-500/10 text-slate-400' };
           const statusClass = STATUS_BORDER_COLORS[node.status || 'idle'] || STATUS_BORDER_COLORS.idle;

@@ -102,3 +102,75 @@ describe('WorkflowCanvas component & Bezier curves', () => {
     expect(screen.getByTestId('fit-view-btn')).toBeInTheDocument();
   });
 });
+
+describe('WorkflowCanvas with API-authored DAG nodes (no positions)', () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  /** Exactly the payload `POST /v1/workflows/dag` stores: id/type/config only. */
+  const apiNodes = [
+    { id: 'start', type: 'trigger', config: {} },
+    { id: 'health', type: 'action', config: { tool_name: 'system_health' } },
+  ] as unknown as WorkflowNode[];
+
+  const apiEdges: WorkflowEdge[] = [{ id: 'e1', source: 'start', target: 'health' }];
+
+  it('renders, selects, and connects nodes that carry no position', () => {
+    const onNodeClick = vi.fn();
+    const { container } = render(
+      <WorkflowCanvas nodes={apiNodes} edges={apiEdges} onNodeClick={onNodeClick} />
+    );
+
+    // Deterministic grid: index 0 -> (40, 80), index 1 -> (300, 80).
+    expect(screen.getByTestId('dag-node-start')).toHaveStyle({ left: '40px', top: '80px' });
+    expect(screen.getByTestId('dag-node-health')).toHaveStyle({ left: '300px', top: '80px' });
+
+    // The edge has real geometry, not NaN from an undefined position.
+    const paths = container.querySelectorAll('[data-testid="edge-idle"] path');
+    expect(paths).toHaveLength(1);
+    const d = paths[0].getAttribute('d') ?? '';
+    expect(d).toMatch(/^M /);
+    expect(d).not.toMatch(/NaN|undefined|Infinity/);
+
+    fireEvent.click(screen.getByTestId('dag-node-start'));
+    expect(onNodeClick).toHaveBeenCalledTimes(1);
+    expect(onNodeClick.mock.calls[0][0]).toMatchObject({
+      id: 'start',
+      position: { x: 40, y: 80 },
+    });
+  });
+
+  it('ignores edges whose target node is missing instead of throwing', () => {
+    const edges: WorkflowEdge[] = [
+      ...apiEdges,
+      { id: 'dangling', source: 'start', target: 'ghost' },
+      { id: 'no-source', source: 'ghost', target: 'health' },
+    ];
+
+    const { container } = render(<WorkflowCanvas nodes={apiNodes} edges={edges} />);
+
+    expect(screen.getByTestId('workflow-canvas')).toBeInTheDocument();
+    expect(screen.getByTestId('dag-node-start')).toBeInTheDocument();
+    // Only the fully-connected edge is drawn.
+    expect(container.querySelectorAll('[data-testid="edge-idle"]')).toHaveLength(1);
+  });
+
+  it('leaves nodes that already have positions untouched', () => {
+    const nodes: WorkflowNode[] = [
+      { id: 'a', type: 'trigger', label: 'A', position: { x: 123, y: 45 } },
+      { id: 'b', type: 'action', label: 'B', position: { x: 480, y: 260 } },
+    ];
+    const edges: WorkflowEdge[] = [{ id: 'e1', source: 'a', target: 'b' }];
+
+    const { container } = render(<WorkflowCanvas nodes={nodes} edges={edges} />);
+
+    expect(screen.getByTestId('dag-node-a')).toHaveStyle({ left: '123px', top: '45px' });
+    expect(screen.getByTestId('dag-node-b')).toHaveStyle({ left: '480px', top: '260px' });
+
+    // Connector runs output socket (a) -> input socket (b): 123+180, 45+40 -> 480, 260+40.
+    const path = container.querySelector('[data-testid="edge-idle"] path');
+    expect(path?.getAttribute('d')).toContain('M 303 85');
+    expect(path?.getAttribute('d')).toContain('480 300');
+  });
+});
