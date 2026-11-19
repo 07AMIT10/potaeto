@@ -35,6 +35,8 @@
 #include <ArduinoBLE.h>
 #include <Servo.h>
 #include <mbed.h>
+#include <Arduino_JSON.h>
+#include "protocol.h"
 
 // =============================================================================
 // PIN CONFIGURATION
@@ -60,6 +62,14 @@
 #define ENABLE_TELEMETRY     1   // JSON telemetry over Serial
 #define ENABLE_ENV_SENSORS   1   // HS300x temp/humidity + LPS22HB pressure
 #define TELEMETRY_INTERVAL_MS 250 // 4 Hz
+
+// =============================================================================
+// POTAETO PROTOCOL v1 (ADDITIVE LAYER)
+// =============================================================================
+
+#define SERIAL_BYTES_PER_LOOP 256
+
+potaeto::LineBuffer serialLines;
 
 // =============================================================================
 // TIMING CONSTANTS (OPTIMIZED)
@@ -1090,6 +1100,50 @@ void updateTelemetry() {}
 #endif
 
 // =============================================================================
+// POTAETO PROTOCOL v1 — SERIAL READER AND DISPATCH
+// =============================================================================
+
+void sendLine(const char* line, size_t len) {
+  if (len == 0) return;
+  Serial.write(reinterpret_cast<const uint8_t*>(line), len);
+  Serial.write('\n');
+}
+
+void handleCommandLine(const char* line) {
+  JSONVar doc = JSON.parse(line);
+  if (JSON.typeof(doc) != "object") return;
+  if (JSON.typeof(doc["id"]) != "string" || JSON.typeof(doc["cmd"]) != "string") return;
+
+  const char* id = (const char*)doc["id"];
+  const char* cmd = (const char*)doc["cmd"];
+  if (id == NULL || cmd == NULL) return;
+  if (strlen(id) >= potaeto::kMaxIdLen) return;  // uncorrelatable, do not ACK
+
+  char ack[384];
+  size_t n = 0;
+  if (strcmp(cmd, "ping") == 0) {
+    n = potaeto::build_ping_ack(id, ack, sizeof(ack));
+  } else {
+    char msg[96];
+    snprintf(msg, sizeof(msg), "Unknown command: %s", cmd);
+    n = potaeto::build_error_ack(id, msg, ack, sizeof(ack));
+  }
+  sendLine(ack, n);
+}
+
+void pollSerialCommands() {
+  for (uint16_t budget = 0;
+       budget < SERIAL_BYTES_PER_LOOP && Serial.available() > 0;
+       ++budget) {
+    int raw = Serial.read();
+    if (raw < 0) break;
+    if (serialLines.feed((char)raw)) {
+      handleCommandLine(serialLines.line());
+    }
+  }
+}
+
+// =============================================================================
 // SETUP
 // =============================================================================
 
@@ -1147,7 +1201,10 @@ void setup() {
 void loop() {
   // 1. Kick watchdog
   kickWatchdog();
-  
+
+  // 1b. Service serial commands before sensing
+  pollSerialCommands();
+
   // 2. Sense world
   updateIMU();
   checkPIR();
