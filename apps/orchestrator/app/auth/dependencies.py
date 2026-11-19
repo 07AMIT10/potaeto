@@ -7,8 +7,7 @@ from dataclasses import dataclass
 
 from fastapi import HTTPException, Request, status
 
-from app.auth.tokens import hash_token
-from app.db.repositories.devices import DeviceRepo
+from app.auth.device_lookup import resolve_device
 
 _BEARER_SCHEME = "bearer"
 
@@ -63,7 +62,7 @@ def require_device(request: Request) -> AuthContext:
     if not token:
         raise _unauthorized("missing bearer token")
 
-    device = DeviceRepo(get_db(request)).get_by_token_hash(hash_token(token))
-    if device is None or device.revoked_at is not None:
+    device = resolve_device(get_db(request), token)
+    if device is None:
         raise _unauthorized("invalid or revoked device token")
-    return AuthContext(user_id=device.user_id, device_id=device.id)
+    return AuthContext(user_id=device.user_id, device_id=device.device_id)
