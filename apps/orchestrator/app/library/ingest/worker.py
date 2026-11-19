@@ -1,0 +1,201 @@
+"""Durable ingest worker for scans and uploads.
+
+Mirrors the scheduler's lease pattern: one conditional claim, a short lease,
+and idempotent stage writes. A single worker is expected, but a second one is
+safe because only the claim winner runs.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+from pathlib import Path
+from typing import Callable
+
+from app.db.repositories.base import load_json
+from app.db.repositories.library import (
+    AssetRepo,
+    ChapterRepo,
+    RecordingRepo,
+    WorkRepo,
+)
+from app.db.repositories.library_ingest import ImportEventRepo, ImportRepo
+from app.library.capabilities import MediaCapabilities
+from app.library.probe import mime_for, probe_file
+from app.library.scan import ScanGroup, scan_roots
+from app.library.settings import LibrarySettings
+from app.library.storage import LibraryPaths
+
+ProbeFn = Callable[[Path, MediaCapabilities], object]
+
+_SLUG = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _slug(value: str) -> str:
+    cleaned = _SLUG.sub("-", value).strip("-._")
+    return cleaned[:80] or "chapter"
+
+
+class LibraryIngestWorker:
+    def __init__(
+        self,
+        db,
+        settings: LibrarySettings,
+        caps: MediaCapabilities,
+        *,
+        paths: LibraryPaths | None = None,
+        probe_fn=probe_file,
+        lease_owner: str | None = None,
+    ) -> None:
+        self.db = db
+        self.settings = settings
+        self.caps = caps
+        self.paths = paths or LibraryPaths(settings.root)
+        self.probe_fn = probe_fn
+        self.lease_owner = lease_owner or f"library-{os.getpid()}"
+        self.imports = ImportRepo(db)
+        self.events = ImportEventRepo(db)
+        self.works = WorkRepo(db)
+        self.recordings = RecordingRepo(db)
+        self.chapters = ChapterRepo(db)
+        self.assets = AssetRepo(db)
+
+    def run_once(self) -> int:
+        row = self.imports.claim_next(self.lease_owner)
+        if row is None:
+            return 0
+        import_id = row["id"]
+        try:
+            if row["kind"] == "scan":
+                self._run_scan(row)
+            elif row["kind"] == "upload":
+                self._run_upload(row)
+            elif row["kind"] == "librivox":
+                raise NotImplementedError("LibriVox imports arrive in Task 4")
+            else:
+                raise ValueError(f"unknown import kind: {row['kind']}")
+        except Exception as exc:  # noqa: BLE001 - recorded on the import row
+            self.events.append(import_id, "error", {"error": str(exc)})
+            self.imports.fail(import_id, str(exc), retry=False)
+        return 1
+
+    def run_forever(self, stop: threading.Event | None = None, *, poll_seconds: float = 2.0) -> None:
+        while stop is None or not stop.is_set():
+            if self.run_once() == 0:
+                time.sleep(poll_seconds)
+
+    def _run_scan(self, row) -> None:
+        import_id = row["id"]
+        params = load_json(row["params_json"]) or {}
+        raw_roots = params.get("roots") or [str(p) for p in self.settings.scan_roots]
+        roots = [Path(p) for p in raw_roots]
+        self.imports.set_stage(import_id, "scanning", progress=5)
+        self.events.append(import_id, "stage", {"stage": "scanning"})
+        plan = scan_roots(roots, caps=self.caps, probe_fn=self.probe_fn)
+        for group in plan.groups:
+            self._persist_group(group)
+        counts = {
+            "groups": len(plan.groups),
+            "chapters": sum(len(group.files) for group in plan.groups),
+            "skipped": len(plan.skipped),
+        }
+        self.imports.finish(import_id, counts=counts)
+        self.events.append(import_id, "done", counts)
+
+    def _persist_group(self, group: ScanGroup) -> str:
+        work_id = self.works.create(
+            title=group.title,
+            author=group.author,
+            narrator=group.narrator,
+            source="personal",
+        )
+        recording_id = self.recordings.create(
+            work_id, source="personal", title=group.title, narrator=group.narrator
+        )
+        chapter_ids = self.chapters.replace_for_recording(
+            recording_id,
+            [
+                {
+                    "title": scan_file.title,
+                    "start_seconds": 0,
+                    "end_seconds": scan_file.duration_seconds,
+                }
+                for scan_file in group.files
+            ],
+        )
+        total = 0.0
+        for index, (scan_file, chapter_id) in enumerate(zip(group.files, chapter_ids)):
+            try:
+                size = scan_file.path.stat().st_size
+            except OSError:
+                size = 0
+            self.assets.upsert(
+                recording_id,
+                chapter_id=chapter_id,
+                source_kind="local",
+                source_ref=str(scan_file.path),
+                mime_type=mime_for(scan_file.path),
+                bytes=size,
+                duration_seconds=scan_file.duration_seconds,
+                seq=index,
+            )
+            total += scan_file.duration_seconds
+        self.recordings.update_totals(recording_id, total, len(group.files))
+        self.works.update(
+            work_id, {"total_seconds": total, "chapter_count": len(group.files)}
+        )
+        return work_id
+
+    def _run_upload(self, row) -> None:
+        import_id = row["id"]
+        params = load_json(row["params_json"]) or {}
+        staged = Path(str(params.get("staged_path", "")))
+        incoming = (self.paths.root / "incoming").resolve()
+        if not staged.exists():
+            raise FileNotFoundError("staged upload is missing")
+        if not staged.resolve().is_relative_to(incoming):
+            raise ValueError("staged upload is outside the incoming directory")
+
+        title = str(params.get("title") or staged.stem)
+        author = params.get("author")
+        probe = self.probe_fn(staged, self.caps)
+
+        work_id = self.works.create(title=title, author=author, source="personal")
+        recording_id = self.recordings.create(
+            work_id, source="personal", title=title
+        )
+        ext = staged.suffix.lower()
+        rel_path = f"works/{work_id}/001-{_slug(title)}{ext}"
+        destination = self.paths.managed_path(rel_path)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(staged, destination)
+
+        duration = float(getattr(probe, "duration_seconds", 0.0) or 0.0)
+        chapter_ids = self.chapters.replace_for_recording(
+            recording_id,
+            [
+                {
+                    "title": title,
+                    "start_seconds": 0,
+                    "end_seconds": duration,
+                }
+            ],
+        )
+        self.assets.upsert(
+            recording_id,
+            chapter_id=chapter_ids[0],
+            source_kind="local",
+            source_ref=rel_path,
+            mime_type=mime_for(destination),
+            bytes=destination.stat().st_size,
+            duration_seconds=duration,
+            sha256=params.get("sha256"),
+            seq=0,
+        )
+        self.recordings.update_totals(recording_id, duration, 1)
+        self.works.update(work_id, {"total_seconds": duration, "chapter_count": 1})
+        counts = {"groups": 1, "chapters": 1}
+        self.imports.finish(import_id, work_id=work_id, counts=counts)
+        self.events.append(import_id, "done", counts)

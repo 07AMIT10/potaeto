@@ -106,6 +106,8 @@ class WorkRepo(BaseRepo):
                 "year",
                 "status",
                 "metadata_json",
+                "total_seconds",
+                "chapter_count",
             ),
         )
 
