@@ -781,7 +781,9 @@ export class CoreClient {
     const rawType = response.headers.get('content-type') ?? 'text/markdown';
     const mimeType = rawType.split(';')[0].trim() || 'text/markdown';
     if (mimeType.includes('application/json')) {
-      const body = (await response.json()) as Record<string, unknown>;
+      const raw = (await response.json()) as Record<string, unknown>;
+      // Accept either the artifact row directly or `{artifact: {...}}`.
+      const body = isRecord(raw.artifact) ? raw.artifact : raw;
       return {
         id: typeof body.id === 'string' ? body.id : artifactId,
         name: typeof body.name === 'string' ? body.name : 'artifact',

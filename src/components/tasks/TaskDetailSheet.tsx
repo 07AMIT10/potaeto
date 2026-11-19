@@ -46,7 +46,18 @@ function formatBytes(size: number | null | undefined): string {
  * `raw markdown in a <pre>` is deliberate for v1: no new renderer dependency,
  * and the reader always sees exactly what the agent stored.
  */
-export function TaskDetailSheet({
+export function TaskDetailSheet(props: TaskDetailSheetProps) {
+  if (!props.isOpen || !props.taskId) return null;
+  // Keying by task id starts every open with fresh detail/artifact state and
+  // avoids a cascading state-reset effect when the row changes.
+  return <TaskDetailSheetContent key={props.taskId} {...props} taskId={props.taskId} />;
+}
+
+interface TaskDetailSheetContentProps extends TaskDetailSheetProps {
+  taskId: string;
+}
+
+function TaskDetailSheetContent({
   isOpen,
   taskId,
   summary,
@@ -54,9 +65,9 @@ export function TaskDetailSheet({
   onClose,
   onChanged,
   onNestedDialogChange,
-}: TaskDetailSheetProps) {
+}: TaskDetailSheetContentProps) {
   const [detail, setDetail] = useState<TaskDetail | null>(null);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -68,8 +79,6 @@ export function TaskDetailSheet({
   const artifactRequestRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
-    if (!taskId) return;
-    setLoading(true);
     try {
       const next = await client.getTask(taskId);
       setDetail(next);
@@ -81,18 +90,12 @@ export function TaskDetailSheet({
     }
   }, [client, taskId]);
 
-  // Load on open / task change and clear any previous task's artifact state.
+  // Load on mount; the wrapper remounts this content for a new task id.
   useEffect(() => {
-    if (!isOpen || !taskId) return;
-    setDetail(null);
-    setError(null);
-    setActionError(null);
-    setSelectedArtifact(null);
-    setArtifactContent(null);
-    setArtifactError(null);
-    artifactRequestRef.current = null;
+    // The fetch settles asynchronously; the lint rule only sees the setter.
+    // eslint-disable-next-line react-hooks/set-state-in-effect
     void load();
-  }, [isOpen, taskId, load]);
+  }, [load]);
 
   // Keep the parent drawer from closing on this sheet's Escape.
   useEffect(() => {
@@ -148,8 +151,6 @@ export function TaskDetailSheet({
     }
   };
 
-  if (!isOpen || !taskId) return null;
-
   const currentStatus = detail?.status ?? summary?.status ?? null;
   const name = detail ? taskDisplayName(detail) : summary ? taskDisplayName(summary) : taskId;
   const goal = detail?.goal ?? summary?.goal ?? null;
@@ -167,6 +168,9 @@ export function TaskDetailSheet({
   const steps = detail?.steps ?? [];
   const artifacts = detail?.artifacts ?? [];
   const cancellable = currentStatus ? canCancelTask(currentStatus) : false;
+  const artifactCount = detail
+    ? detail.artifacts.length
+    : summary?.artifact_count ?? 0;
 
   return (
     <div
@@ -221,7 +225,7 @@ export function TaskDetailSheet({
               )}
               {age && <span className="font-mono">{age}</span>}
               <span className="font-mono">
-                {artifacts.length} {artifacts.length === 1 ? 'artifact' : 'artifacts'}
+                {artifactCount} {artifactCount === 1 ? 'artifact' : 'artifacts'}
               </span>
             </div>
           </div>
@@ -444,10 +448,9 @@ export function TaskDetailSheet({
                 {actionError}
               </p>
             )}
-            {!actionError && summary?.artifact_count !== undefined && (
+            {!actionError && (
               <span className="text-[10px] font-mono text-[var(--muted)]">
-                {summary.artifact_count}{' '}
-                {summary.artifact_count === 1 ? 'artifact' : 'artifacts'}
+                {artifactCount} {artifactCount === 1 ? 'artifact' : 'artifacts'}
               </span>
             )}
           </div>
