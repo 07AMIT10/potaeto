@@ -4,6 +4,8 @@ import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { coreBaseUrl } from '@/components/providers/CoreProvider';
 import { triggerHapticPoke } from '@/lib/avatar/potato-physics';
 import { speechPlayer } from '@/lib/voice/speech';
+import { postVoiceTranscribe } from '@/lib/voice/transcribe';
+import { surfaceVoiceAuthError, VoiceAuthError } from '@/lib/voice/auth';
 
 export interface VoiceAmbientOrbProps {
   onTranscript: (text: string) => void;
@@ -183,23 +185,20 @@ export function VoiceAmbientOrb({
           const audioBlob = new Blob(chunksRef.current, {
             type: recorder.mimeType || 'audio/webm',
           });
-          const formData = new FormData();
-          formData.append('file', audioBlob, 'speech.webm');
 
-          const baseUrl = coreBaseUrl();
-          const response = await fetch(`${baseUrl}/v1/voice/transcribe`, {
-            method: 'POST',
-            body: formData,
+          const text = await postVoiceTranscribe(audioBlob, {
+            baseUrl: coreBaseUrl(),
+            filename: 'speech.webm',
           });
-
-          if (response.ok) {
-            const data = (await response.json()) as { text?: string };
-            if (data.text && data.text.trim()) {
-              onTranscript(data.text.trim());
-            }
+          if (text) {
+            onTranscript(text);
           }
         } catch (err) {
-          console.error('Transcription error:', err);
+          if (err instanceof VoiceAuthError) {
+            surfaceVoiceAuthError();
+          } else {
+            console.error('Transcription error:', err);
+          }
         } finally {
           setTranscribing(false);
         }

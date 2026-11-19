@@ -15,6 +15,10 @@ import { ApprovalModal } from '@/components/chat/ApprovalModal';
 import { playMessageSend, playMessageReceive, playReaction, isSoundEnabled, setSoundEnabled } from '@/lib/chat/sounds';
 import { speechPlayer } from '@/lib/voice/speech';
 import { StreamingSpeechPlayer, describeTtsEngine } from '@/lib/voice/streaming-speech';
+import {
+  VOICE_AUTH_REQUIRED_EVENT,
+  VOICE_AUTH_REQUIRED_MESSAGE,
+} from '@/lib/voice/auth';
 import { sendNotification } from '@/lib/native/notifications';
 import type { AvatarTemplateId } from '@/lib/avatar/template';
 import { Potato3DCanvas, type Potato3DCanvasHandle } from '@/components/avatar/Potato3DCanvas';
@@ -216,6 +220,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const [isVisionHUDOpen, setIsVisionHUDOpen] = useState<boolean>(false);
   const [hudScreenPosition, setHudScreenPosition] = useState<{ x: number; y: number } | null>(null);
   const [isOverflowOpen, setIsOverflowOpen] = useState<boolean>(false);
+  const [voiceAuthMessage, setVoiceAuthMessage] = useState<string | null>(null);
   const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
   const streamingSpeechRef = useRef<StreamingSpeechPlayer | null>(null);
@@ -249,6 +254,16 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOverflowOpen]);
+
+  // Surface one re-pair message when any voice caller reports a 401.
+  useEffect(() => {
+    const onAuthRequired = (event: Event) => {
+      const detail = (event as CustomEvent<{ message?: string }>).detail;
+      setVoiceAuthMessage(detail?.message ?? VOICE_AUTH_REQUIRED_MESSAGE);
+    };
+    window.addEventListener(VOICE_AUTH_REQUIRED_EVENT, onAuthRequired);
+    return () => window.removeEventListener(VOICE_AUTH_REQUIRED_EVENT, onAuthRequired);
+  }, []);
 
   const mascot3DGazeTarget = useMemo(() => {
     if (!hudScreenPosition || typeof window === 'undefined') return null;
@@ -365,7 +380,9 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
 
   const getStreamingSpeech = useCallback((): StreamingSpeechPlayer => {
     if (!streamingSpeechRef.current) {
-      streamingSpeechRef.current = new StreamingSpeechPlayer();
+      streamingSpeechRef.current = new StreamingSpeechPlayer({
+        onAuthError: setVoiceAuthMessage,
+      });
     }
     return streamingSpeechRef.current;
   }, []);
@@ -618,6 +635,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
         stopAllSpeech();
         avatar3DRef.current?.reactBargeIn();
       },
+      onAuthError: setVoiceAuthMessage,
       onError: () => {
         // Microphone access error or headless environment
       },
@@ -956,6 +974,21 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
 
   return (
     <>
+      {voiceAuthMessage && (
+        <div
+          role="alert"
+          className="fixed left-1/2 top-2 z-50 -translate-x-1/2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 shadow dark:text-amber-300"
+        >
+          <span>{voiceAuthMessage}</span>
+          <button
+            type="button"
+            className="ml-3 font-semibold"
+            onClick={() => setVoiceAuthMessage(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
       {viewMode === 'voice' ? (
         <div className="flex-1 flex flex-col h-[100dvh] max-h-[100dvh] overflow-hidden relative select-none bg-gradient-to-b from-[var(--background)] via-[var(--background)] to-[var(--card-bg)]/40">
           {/* Header */}
