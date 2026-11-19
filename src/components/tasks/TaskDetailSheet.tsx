@@ -11,6 +11,7 @@ import type {
 import {
   canCancelTask,
   formatTaskAge,
+  formatTaskUsage,
   isTaskLive,
   taskDisplayName,
   taskSegment,
@@ -74,9 +75,72 @@ function TaskDetailSheetContent({
 
   const [selectedArtifact, setSelectedArtifact] = useState<TaskArtifact | null>(null);
   const [artifactContent, setArtifactContent] = useState<TaskArtifactContent | null>(null);
+  const [artifactBlobUrl, setArtifactBlobUrl] = useState<string | null>(null);
   const [artifactLoading, setArtifactLoading] = useState(false);
   const [artifactError, setArtifactError] = useState<string | null>(null);
   const artifactRequestRef = useRef<string | null>(null);
+  const artifactBlobUrlRef = useRef<string | null>(null);
+
+  /** Revoke the download blob URL; the browser keeps the bytes alive until then. */
+  const releaseArtifactBlob = useCallback(() => {
+    const url = artifactBlobUrlRef.current;
+    artifactBlobUrlRef.current = null;
+    setArtifactBlobUrl(null);
+    if (!url) return;
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Revoking is best-effort; a failed revoke must not break closing.
+    }
+  }, []);
+
+  /**
+   * Show fetched content and expose it as a blob URL.
+   *
+   * Download links cannot use the raw artifact URL: the device cookie is
+   * `Secure` and is not sent over plain http, so the server returns 401. The
+   * bytes here came through the authenticated client.
+   */
+  const showArtifactContent = useCallback(
+    (content: TaskArtifactContent) => {
+      setArtifactContent(content);
+      releaseArtifactBlob();
+      if (
+        typeof Blob === 'undefined' ||
+        typeof URL === 'undefined' ||
+        typeof URL.createObjectURL !== 'function'
+      ) {
+        return;
+      }
+      try {
+        const url = URL.createObjectURL(
+          new Blob([content.content], {
+            type: content.mimeType || 'text/markdown',
+          })
+        );
+        artifactBlobUrlRef.current = url;
+        setArtifactBlobUrl(url);
+      } catch {
+        // Keep the inline preview even when blob creation is unavailable.
+      }
+    },
+    [releaseArtifactBlob]
+  );
+
+  // Never leave an object URL behind when the sheet closes or the task changes.
+  useEffect(() => {
+    return () => {
+      const url = artifactBlobUrlRef.current;
+      artifactBlobUrlRef.current = null;
+      if (url) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+    };
+  }, []);
 
   const load = useCallback(async () => {
     try {
@@ -106,10 +170,11 @@ function TaskDetailSheetContent({
   const openArtifact = async (artifact: TaskArtifact) => {
     setSelectedArtifact(artifact);
     setArtifactError(null);
+    releaseArtifactBlob();
     artifactRequestRef.current = artifact.id;
 
     if (typeof artifact.content === 'string') {
-      setArtifactContent({
+      showArtifactContent({
         id: artifact.id,
         name: artifact.name,
         mimeType: artifact.mime_type,
@@ -124,7 +189,7 @@ function TaskDetailSheetContent({
     try {
       const content = await client.getTaskArtifact(taskId, artifact.id);
       if (artifactRequestRef.current !== artifact.id) return;
-      setArtifactContent(content);
+      showArtifactContent(content);
     } catch (err) {
       if (artifactRequestRef.current !== artifact.id) return;
       setArtifactError(
@@ -167,6 +232,7 @@ function TaskDetailSheetContent({
   const result = detail?.result ?? summary?.result ?? null;
   const steps = detail?.steps ?? [];
   const artifacts = detail?.artifacts ?? [];
+  const usageLabel = formatTaskUsage(detail?.usage);
   const cancellable = currentStatus ? canCancelTask(currentStatus) : false;
   const artifactCount = detail
     ? detail.artifacts.length
@@ -227,6 +293,11 @@ function TaskDetailSheetContent({
               <span className="font-mono">
                 {artifactCount} {artifactCount === 1 ? 'artifact' : 'artifacts'}
               </span>
+              {usageLabel && (
+                <span data-testid="task-detail-usage" className="font-mono">
+                  {usageLabel}
+                </span>
+              )}
             </div>
           </div>
           <button
@@ -402,11 +473,12 @@ function TaskDetailSheetContent({
                   </span>
                   <a
                     data-testid="artifact-download"
-                    href={client.artifactUrl(taskId, selectedArtifact.id)}
+                    href={artifactBlobUrl ?? undefined}
                     download={selectedArtifact.name}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="shrink-0 text-[11px] font-semibold text-potato-600 hover:underline dark:text-potato-400"
+                    aria-disabled={artifactBlobUrl ? undefined : true}
+                    className={`shrink-0 text-[11px] font-semibold text-potato-600 hover:underline dark:text-potato-400 ${
+                      artifactBlobUrl ? '' : 'pointer-events-none opacity-50'
+                    }`}
                   >
                     Download
                   </a>

@@ -5,6 +5,7 @@ import {
   canCancelTask,
   formatTaskAge,
   formatTaskDuration,
+  formatTaskUsage,
   taskDisplayName,
   taskSegment,
   taskStatusLabel,
@@ -89,5 +90,20 @@ describe('task formatting', () => {
     expect(canCancelTask('completed')).toBe(false);
     expect(canCancelTask('failed')).toBe(false);
     expect(canCancelTask('cancelled')).toBe(false);
+  });
+
+  it('formats stored usage with tokens, turns, and cost', () => {
+    expect(
+      formatTaskUsage({
+        prompt_tokens: 1383,
+        completion_tokens: 384,
+        cost: 0.0012,
+        turns: 2,
+      })
+    ).toBe('1,383 in · 384 out · 2 turns · $0.0012');
+    expect(
+      formatTaskUsage({ prompt_tokens: 10, completion_tokens: 20, cost: 0 })
+    ).toBe('10 in · 20 out');
+    expect(formatTaskUsage({})).toBeNull();
   });
 });

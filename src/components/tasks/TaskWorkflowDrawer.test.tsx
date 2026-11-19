@@ -766,9 +766,10 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     await waitFor(() =>
       expect(screen.getByTestId('artifact-download')).toHaveAttribute(
         'href',
-        'http://core/v1/tasks/t1/artifacts/a1'
+        expect.stringMatching(/^blob:/)
       )
     );
+    expect(client.getTaskArtifact).toHaveBeenCalledWith('t1', 'a1');
   });
 
   it('refreshes the task list and detail after cancelling from the sheet', async () => {
