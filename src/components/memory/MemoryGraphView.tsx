@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useCore } from '@/components/providers/CoreProvider';
 import { useAppVisibility } from '@/lib/platform/useAppVisibility';
+import { memMark } from '@/lib/perf/mem-markers';
 import { restoreMemoryMessage } from '@/lib/core/memory-restore';
 import type {
   GraphLink,
@@ -185,6 +186,11 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     loadGraph();
   }, [loadGraph]);
 
+  // Renderer-memory marker: node count drives sphere count and geometry.
+  useEffect(() => {
+    memMark('graph:nodes', data.nodes.length);
+  }, [data.nodes.length]);
+
   // Compute 3D physics / layout simulation
   useEffect(() => {
     if (data.nodes.length === 0) {
@@ -319,6 +325,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       container.replaceChildren();
       container.appendChild(renderer.domElement);
       rendererRef.current = renderer;
+      memMark('gl', 'create');
     } catch {
       disposeSceneGraph(scene);
       sceneRef.current = null;
@@ -505,6 +512,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       sceneRef.current = null;
       cameraRef.current = null;
       rendererRef.current = null;
+      memMark('gl', 'dispose');
       disposeGraphRenderer(renderer);
       container.replaceChildren();
     };

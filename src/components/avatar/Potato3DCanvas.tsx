@@ -9,6 +9,7 @@ import type { ExpressionState } from '@/lib/expressions/types';
 import { CoreClient } from '@/lib/core/client';
 import { coreBaseUrl, useCore } from '@/components/providers/CoreProvider';
 import { useAppVisibility } from '@/lib/platform/useAppVisibility';
+import { memMark } from '@/lib/perf/mem-markers';
 
 export interface Potato3DCanvasHandle {
   nod: (durationMs?: number) => void;
@@ -216,6 +217,7 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
     renderer.setPixelRatio(Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
+    memMark('gl', 'create');
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 100);
@@ -265,6 +267,7 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       scene.add(avatar.group);
     } catch {
       setHasWebGL(false);
+      memMark('gl', 'dispose');
       renderer.dispose();
       return;
     }
@@ -513,6 +516,7 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       shadowGeo.dispose();
       shadowMat.dispose();
       if (shadowTex) shadowTex.dispose();
+      memMark('gl', 'dispose');
       renderer.dispose();
     };
   }, [hasWebGL, height, interactive]);

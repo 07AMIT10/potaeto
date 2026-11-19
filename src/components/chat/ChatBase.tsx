@@ -9,6 +9,7 @@ import { useTalkingMouth } from '@/lib/expressions/useTalkingMouth';
 import { useGaze } from '@/lib/expressions/useGaze';
 import type { AvatarTemplateId } from '@/lib/avatar/template';
 import type { ExpressionState } from '@/lib/expressions/types';
+import { memMark } from '@/lib/perf/mem-markers';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -140,6 +141,12 @@ export function ChatBase({
   useEffect(() => {
     scrollToBottom();
   }, [messages.length, scrollToBottom]);
+
+  // Renderer-memory marker: the number of mounted chat bubbles is the main
+  // DOM cost of the classic view.
+  useEffect(() => {
+    memMark('chat:mounted', messages.length);
+  }, [messages.length]);
 
   // Focus input after loading completes.
   useEffect(() => {

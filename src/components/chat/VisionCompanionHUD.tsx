@@ -16,6 +16,7 @@ import {
 import { CoreClient } from '@/lib/core/client';
 import type { VisionAnalyzeResult } from '@/lib/core/types';
 import { useAppVisibility } from '@/lib/platform/useAppVisibility';
+import { memMark } from '@/lib/perf/mem-markers';
 
 import {
   VISION_UPLOAD_PENDING_KEY,
@@ -107,6 +108,7 @@ export function VisionCompanionHUD({
     if (videoRef.current?.srcObject) {
       videoRef.current.srcObject = null;
     }
+    memMark('cam', 'stop');
     setIsStreaming(false);
   }, []);
 
@@ -226,6 +228,7 @@ export function VisionCompanionHUD({
           video.srcObject = stream;
           video.play().catch(() => {});
           setIsStreaming(true);
+          memMark('cam', 'start');
         }
       } catch (err: unknown) {
         if (isCancelled) return;
@@ -261,6 +264,21 @@ export function VisionCompanionHUD({
     if (!isOpen || !hidden) return;
     releasePreview();
   }, [isOpen, hidden, releasePreview]);
+
+  // Receive point for the (P2) native trim bridge. Until that exists only a
+  // test or a devtools call can dispatch this event; receiving it must still
+  // release the biggest JS-held surfaces immediately.
+  useEffect(() => {
+    const onTrim = (event: Event) => {
+      const level =
+        (event as CustomEvent<{ level?: string }>).detail?.level ?? 'unknown';
+      memMark('trim', level);
+      stopCamera();
+      releasePreview();
+    };
+    window.addEventListener('potaeto:trim', onTrim);
+    return () => window.removeEventListener('potaeto:trim', onTrim);
+  }, [stopCamera, releasePreview]);
 
   // Poll sensor telemetry through the authenticated client (cookie or bearer).
   useEffect(() => {
@@ -319,24 +337,29 @@ export function VisionCompanionHUD({
   /** Send one captured/uploaded frame through the authenticated vision path. */
   const submitAnalysis = useCallback(
     async (imageBase64: string) => {
-      const data: VisionAnalyzeResult = await client.analyzeVision({
-        imageBase64,
-        prompt,
-        includeTelemetry: true,
-      });
-      const description = data.description || '';
-      if (!description) {
-        throw new Error('Vision analysis returned no description');
+      memMark('analyze', 'start');
+      try {
+        const data: VisionAnalyzeResult = await client.analyzeVision({
+          imageBase64,
+          prompt,
+          includeTelemetry: true,
+        });
+        const description = data.description || '';
+        if (!description) {
+          throw new Error('Vision analysis returned no description');
+        }
+        setLastAnalysis(description);
+        onAnalyze?.({
+          description,
+          imageBase64,
+          telemetry: (data.telemetry as TelemetryData | null) ?? null,
+        });
+        // The picker round-trip completed and the analysis succeeded, so a
+        // renderer-kill hint is no longer useful.
+        clearUploadPending();
+      } finally {
+        memMark('analyze', 'end');
       }
-      setLastAnalysis(description);
-      onAnalyze?.({
-        description,
-        imageBase64,
-        telemetry: (data.telemetry as TelemetryData | null) ?? null,
-      });
-      // The picker round-trip completed and the analysis succeeded, so a
-      // renderer-kill hint is no longer useful.
-      clearUploadPending();
     },
     [client, prompt, onAnalyze],
   );
@@ -417,6 +440,7 @@ export function VisionCompanionHUD({
     }
 
     let preview: UploadPreview | null = null;
+    memMark('preview:decode', 'start');
     try {
       preview = await createUploadPreview(file);
     } catch {
@@ -424,6 +448,12 @@ export function VisionCompanionHUD({
     }
 
     if (uploadSelectionRef.current !== selection) return;
+
+    const previewBytes =
+      preview?.kind === 'image'
+        ? Math.ceil((stripDataUrlPrefix(preview.src).length * 3) / 4)
+        : 0;
+    memMark('preview:decode:end', previewBytes);
 
     setUploadPreview(preview);
     setUploadFile(file);

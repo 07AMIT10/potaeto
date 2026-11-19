@@ -10,6 +10,12 @@ vi.mock('@/lib/vision/screen', () => ({
   ScreenCaptureUnavailableError: class extends Error {},
 }));
 
+const markerMocks = vi.hoisted(() => ({ memMark: vi.fn() }));
+
+vi.mock('@/lib/perf/mem-markers', () => ({
+  memMark: markerMocks.memMark,
+}));
+
 type FetchCall = [string, RequestInit | undefined];
 
 function installFetch(options?: {
@@ -156,6 +162,7 @@ describe('VisionCompanionHUD', () => {
   beforeEach(() => {
     cleanup();
     vi.clearAllMocks();
+    markerMocks.memMark.mockReset();
     localStorage.clear();
     sessionStorage.clear();
     vi.mocked(captureScreen).mockResolvedValue('data:image/png;base64,U0NSRUVO');
@@ -714,6 +721,41 @@ describe('VisionCompanionHUD', () => {
       expect(badge.className).not.toMatch(/(^|\s)backdrop-blur-md(\s|$)/);
       expect(badge.className).toContain('bg-black/75');
     }
+  });
+
+  it('marks camera, preview, analyze, and trim lifecycle points', async () => {
+    installCameraMock();
+    installFetch();
+    installCanvasMock();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() =>
+      expect(markerMocks.memMark).toHaveBeenCalledWith('cam', 'start'),
+    );
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile()] },
+    });
+    await screen.findByTestId('upload-preview');
+
+    expect(markerMocks.memMark).toHaveBeenCalledWith('preview:decode', 'start');
+    expect(markerMocks.memMark).toHaveBeenCalledWith(
+      'preview:decode:end',
+      expect.any(Number),
+    );
+
+    fireEvent.click(screen.getByText(/Analyze uploaded image/i));
+    await waitFor(() =>
+      expect(markerMocks.memMark).toHaveBeenCalledWith('analyze', 'end'),
+    );
+
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent('potaeto:trim', { detail: { level: 'UI_HIDDEN' } }),
+      );
+    });
+    expect(markerMocks.memMark).toHaveBeenCalledWith('trim', 'UI_HIDDEN');
   });
 
   it('flags a pending picker and clears it when a selection arrives', async () => {
