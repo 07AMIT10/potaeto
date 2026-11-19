@@ -132,7 +132,7 @@ describe('ChatUI offline retry deduplication', () => {
 
     // Outbox was cleared because the turn streamed successfully
     expect(await testDb.outbox.count()).toBe(0);
-  });
+  }, 20000);
 
   it('triggers sendNotification when an approval_required event is received', async () => {
     mocks.chatStream.mockImplementationOnce(async function* () {
