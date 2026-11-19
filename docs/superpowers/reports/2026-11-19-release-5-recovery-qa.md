@@ -109,9 +109,12 @@ with `adb install --user 0 -r` to preserve data and force-stopped at the end of 
 | Hardware badge with fresh telemetry plus old command error | PASS (`Connected`, error still shown) |
 | Logcat | No app JS exceptions; no renderer OOM after fixes |
 
-Upload memory observed during the stress pass: app PSS rose from ~294 MB before the picker to
-~397 MB after two decodes, then returned to ~286 MB after the HUD closed. The app PID stayed the
-same across both picker selections.
+Upload memory observed during the stress pass: **host-process** PSS rose from ~294 MB before the
+picker to ~397 MB after two decodes, then returned to ~286 MB after the HUD closed. The app PID
+stayed the same across both picker selections. The WebView renderer is a separate sandboxed
+process and was not sampled by `dumpsys meminfo <package>`; the evidence supports "the app process
+was not restarted", not a renderer-memory ceiling. The residual hardening plan adds host+renderer
+PMF sampling before claiming a reduction.
 
 ## 7. Defects found during QA and fixed
 
@@ -168,9 +171,10 @@ implementation exists only under `legacy/`.
    remaining callers (`VoiceInputButton` transcribe and the WAV synthesize fallback). This was not
    changed during the final QA pass to avoid destabilizing voice.
 3. **Renderer OOM mitigation is observed, not proven.** The final build survived camera startup,
-   a 48 MP decode and two picker selections without a renderer kill. Android may still reclaim a
-   WebView under sustained system pressure; the upload path now fails gracefully where JS survives
-   and shows an interrupted-upload notice after a restart.
+   a 48 MP decode and two picker selections without an app-process restart. Those memory numbers
+   were host-process only; the WebView renderer was not measured. Android may still reclaim a
+   WebView under sustained system pressure. The residual hardening cycle adds renderer sampling and
+   bounded preview/lifecycle fixes before making a stronger claim.
 4. **Cosmetic:** the HUD `<video>` briefly exposes an “Unable to play media” accessibility node
    before playback starts, while the track is already live. No functional impact.
 
