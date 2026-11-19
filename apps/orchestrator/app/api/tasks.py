@@ -38,10 +38,37 @@ def get_task_engine(
 ) -> TaskEngine:
     """Retrieve or construct the TaskEngine singleton from app state."""
     engine = getattr(request.app.state, "task_engine", None)
-    if engine is None or engine.conn != db:
-        swarm = getattr(request.app.state, "swarm_coordinator", None) or SwarmCoordinator()
-        engine = TaskEngine(db, swarm_coordinator=swarm)
-        request.app.state.task_engine = engine
+    if engine is not None and engine.conn == db:
+        return engine
+
+    state = request.app.state
+    swarm = getattr(state, "swarm_coordinator", None) or SwarmCoordinator()
+    provider = None
+    registry = None
+    try:
+        from app.agent.factory import build_tool_registry, choices_from_state
+        from app.providers.registry import build_provider
+
+        choices = choices_from_state(state)
+        provider = build_provider(choices) if choices else None
+        registry = build_tool_registry(
+            db, memory_scope=getattr(state.settings, "memory_scope", "global")
+        )
+    except Exception:  # noqa: BLE001 - the engine still fails goal tasks honestly
+        provider = None
+        registry = None
+
+    engine = TaskEngine(
+        db,
+        swarm_coordinator=swarm,
+        registry=registry,
+        provider=provider,
+        model=getattr(state, "model", "") or "",
+        settings=getattr(state, "settings", None),
+        subagent_runner=getattr(state, "swarm_runner", None),
+        notifier=getattr(state, "notify_fn", None),
+    )
+    state.task_engine = engine
     return engine
 
 
@@ -57,7 +84,10 @@ def get_swarm_coordinator(request: Request) -> SwarmCoordinator:
 # --- Request & Response Models ---
 
 class CreateTaskRequest(BaseModel):
-    title: str = Field(min_length=1)
+    title: str | None = None
+    goal: str | None = None
+    profile: str | None = None
+    autonomy: str = "read_only"
     workflow_id: str | None = None
     priority: int = Field(default=1, ge=0, le=2)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -89,16 +119,43 @@ async def create_task(
     ctx: Annotated[AuthContext, Depends(require_device)],
     engine: Annotated[TaskEngine, Depends(get_task_engine)],
 ) -> dict[str, Any]:
-    """Create and enqueue a new asynchronous background task run."""
-    task = await engine.enqueue_task(
-        title=req.title,
-        workflow_id=req.workflow_id,
-        dag=req.dag,
-        inputs=req.inputs,
-        priority=req.priority,
-        metadata=req.metadata,
-        user_id=ctx.user_id,
-    )
+    """Create and enqueue a new asynchronous background task run.
+
+    ``goal`` and ``dag``/``workflow_id`` are mutually exclusive. A goal task is
+    one real read-only agent run; its title defaults to the first part of the
+    goal when omitted.
+    """
+    if req.goal and (req.dag or req.workflow_id):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="goal and dag/workflow_id are mutually exclusive",
+        )
+    title = (req.title or "").strip()
+    if not title:
+        if req.goal:
+            title = req.goal.strip()[:80]
+        elif req.workflow_id:
+            title = f"Execute: {req.workflow_id}"
+        else:
+            title = "Background task"
+
+    try:
+        task = await engine.enqueue_task(
+            title=title,
+            workflow_id=req.workflow_id,
+            dag=req.dag,
+            inputs=req.inputs,
+            priority=req.priority,
+            metadata=req.metadata,
+            user_id=ctx.user_id,
+            goal=req.goal,
+            profile=req.profile,
+            autonomy=req.autonomy,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
     return task
 
 

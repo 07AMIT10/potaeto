@@ -1,7 +1,110 @@
 """Tests for Tasks, Swarms, and DAG Workflows API endpoints."""
 
-import pytest
+import time
+
 from starlette.testclient import TestClient
+
+from app.providers.base import StreamEvent
+
+
+class GoalProvider:
+    name = "fake"
+
+    async def stream_chat(self, request):
+        if any(m.role == "tool" for m in request.messages):
+            yield StreamEvent.token(
+                "# Report\n\nsystem_health answered.\n\n## Summary\nHost checked."
+            )
+            yield StreamEvent.done("stop", usage={"prompt_tokens": 3, "completion_tokens": 4})
+            return
+        yield StreamEvent.tool_call_delta(0, "c1", "system_health", "{}")
+        yield StreamEvent.done("tool_calls")
+
+
+def _install_goal_engine(client: TestClient) -> None:
+    from app.agent.tasks import TaskEngine
+    from app.config import Settings
+
+    client.app.state.task_engine = TaskEngine(
+        client.app.state.db,
+        provider=GoalProvider(),
+        model="fake-model",
+        settings=Settings(),
+    )
+
+
+def _wait_for_task(client: TestClient, task_id: str, headers: dict, timeout: float = 5.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        resp = client.get(f"/v1/tasks/{task_id}", headers=headers)
+        assert resp.status_code == 200
+        task = resp.json()
+        if task["status"] in ("completed", "failed", "cancelled"):
+            return task
+        time.sleep(0.02)
+    raise AssertionError(f"task {task_id} did not settle")
+
+
+
+def test_goal_task_api_lifecycle(client: TestClient, paired_device):
+    """POST a goal task, then read it back as a completed history entry."""
+    _install_goal_engine(client)
+    token = paired_device.token
+    headers = {"Authorization": f"Bearer {token}"}
+
+    resp = client.post(
+        "/v1/tasks",
+        json={
+            "goal": "Check system health and write a short report",
+            "profile": "ops",
+        },
+        headers=headers,
+    )
+    assert resp.status_code == 201
+    created = resp.json()
+    assert created["goal"] == "Check system health and write a short report"
+    assert created["profile"] == "ops"
+    assert created["autonomy"] == "read_only"
+    # The title defaults to the goal when omitted.
+    assert created["title"].startswith("Check system health")
+
+    task = _wait_for_task(client, created["id"], headers)
+    assert task["status"] == "completed"
+    assert task["result"].startswith("Host checked")
+    assert task["usage"]["tool_calls"] == 1
+    assert len(task["steps"]) == 1
+
+    history = client.get("/v1/tasks?status=all", headers=headers)
+    assert history.status_code == 200
+    assert any(t["id"] == created["id"] for t in history.json())
+
+
+def test_goal_task_api_rejects_goal_plus_dag(client: TestClient, paired_device):
+    token = paired_device.token
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = client.post(
+        "/v1/tasks",
+        json={
+            "goal": "Do work",
+            "profile": "ops",
+            "dag": {"nodes": [], "edges": []},
+        },
+        headers=headers,
+    )
+    assert resp.status_code == 422
+    assert "mutually exclusive" in resp.text
+
+
+def test_goal_task_api_rejects_unknown_profile(client: TestClient, paired_device):
+    token = paired_device.token
+    headers = {"Authorization": f"Bearer {token}"}
+    resp = client.post(
+        "/v1/tasks",
+        json={"goal": "Do work", "profile": "root"},
+        headers=headers,
+    )
+    assert resp.status_code == 422
+    assert "unknown task profile" in resp.text
 
 
 def test_tasks_api_lifecycle(client: TestClient, paired_device):

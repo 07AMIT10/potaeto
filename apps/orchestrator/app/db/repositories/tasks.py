@@ -16,6 +16,17 @@ class TaskRepo(BaseRepo):
 
     table = "task_runs"
 
+    #: Columns selected for every task read. ``artifact_count`` is computed so
+    #: list/detail views never need a second query per row.
+    _FIELDS = """
+        id, title, workflow_id, parent_task_id, user_id, conversation_id,
+        status, priority, progress, lease_owner, lease_until, retry_count,
+        max_retries, metadata_json, error, started_at, completed_at,
+        created_at, updated_at, goal, profile, autonomy, result, usage_json,
+        (SELECT COUNT(*) FROM task_artifacts a WHERE a.task_id = task_runs.id)
+            AS artifact_count
+    """
+
     def __init__(self, conn: sqlite3.Connection) -> None:
         super().__init__(conn)
 
@@ -30,6 +41,9 @@ class TaskRepo(BaseRepo):
         priority: int = 1,
         metadata: dict[str, Any] | None = None,
         task_id: str | None = None,
+        goal: str | None = None,
+        profile: str | None = None,
+        autonomy: str = "read_only",
     ) -> dict[str, Any]:
         """Insert a new queued task run."""
         tid = task_id or f"tsk_{uuid.uuid4().hex[:12]}"
@@ -42,28 +56,34 @@ class TaskRepo(BaseRepo):
                 INSERT INTO task_runs (
                     id, title, workflow_id, parent_task_id, user_id, conversation_id,
                     status, priority, progress, retry_count, max_retries, metadata_json,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, 0, 2, ?, ?, ?)
+                    created_at, updated_at, goal, profile, autonomy, usage_json
+                ) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, 0, 0, 2, ?, ?, ?, ?, ?, ?, '{}')
                 """,
-                (tid, title, workflow_id, parent_task_id, user_id, conversation_id, priority, meta_json, now, now),
+                (
+                    tid,
+                    title,
+                    workflow_id,
+                    parent_task_id,
+                    user_id,
+                    conversation_id,
+                    priority,
+                    meta_json,
+                    now,
+                    now,
+                    goal,
+                    profile,
+                    autonomy,
+                ),
             )
 
         return self.get_task(tid) or {}
 
     def get_task(self, task_id: str) -> dict[str, Any] | None:
         """Fetch a task run by id."""
-        cursor = self.conn.execute(
-            """
-            SELECT id, title, workflow_id, parent_task_id, user_id, conversation_id,
-                   status, priority, progress, lease_owner, lease_until, retry_count,
-                   max_retries, metadata_json, error, started_at, completed_at,
-                   created_at, updated_at
-            FROM task_runs
-            WHERE id = ?
-            """,
+        row = self._one(
+            f"SELECT {self._FIELDS} FROM task_runs WHERE id = ?",
             (task_id,),
         )
-        row = cursor.fetchone()
         if row is None:
             return None
         return self._row_to_task(row)
@@ -75,10 +95,13 @@ class TaskRepo(BaseRepo):
         limit: int = 50,
         user_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """List task runs with optional status filtering."""
-        query = "SELECT id, title, workflow_id, parent_task_id, user_id, conversation_id, status, priority, progress, lease_owner, lease_until, retry_count, max_retries, metadata_json, error, started_at, completed_at, created_at, updated_at FROM task_runs WHERE 1=1"
+        """List task runs with optional status filtering.
+
+        ``status='all'`` (or ``None``) means history: no status predicate.
+        """
+        query = f"SELECT {self._FIELDS} FROM task_runs WHERE 1=1"
         params: list[Any] = []
-        if status:
+        if status and status != "all":
             query += " AND status = ?"
             params.append(status)
         if user_id:
@@ -87,8 +110,46 @@ class TaskRepo(BaseRepo):
         query += " ORDER BY created_at DESC LIMIT ?"
         params.append(limit)
 
-        cursor = self.conn.execute(query, params)
-        return [self._row_to_task(row) for row in cursor.fetchall()]
+        return [self._row_to_task(row) for row in self._all(query, params)]
+
+    def set_result(
+        self,
+        task_id: str,
+        *,
+        result: str | None = None,
+        usage: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist the final result summary and usage accounting."""
+        now = time.time()
+        updates: list[str] = []
+        params: list[Any] = []
+        if result is not None:
+            updates.append("result = ?")
+            params.append(result)
+        if usage is not None:
+            updates.append("usage_json = ?")
+            params.append(json.dumps(usage))
+        if not updates:
+            return
+        updates.append("updated_at = ?")
+        params.extend([now, task_id])
+        with transaction(self.conn):
+            self.conn.execute(
+                f"UPDATE task_runs SET {', '.join(updates)} WHERE id = ?", params
+            )
+
+    def list_queued(self, limit: int = 20) -> list[dict[str, Any]]:
+        """Return queued tasks ordered by priority and age (poller input)."""
+        rows = self._all(
+            f"""
+            SELECT {self._FIELDS} FROM task_runs
+            WHERE status = 'queued'
+            ORDER BY priority ASC, created_at ASC
+            LIMIT ?
+            """,
+            (limit,),
+        )
+        return [self._row_to_task(row) for row in rows]
 
     def claim_task(
         self,
@@ -273,32 +334,46 @@ class TaskRepo(BaseRepo):
 
     @staticmethod
     def _row_to_task(row: tuple[Any, ...]) -> dict[str, Any]:
+        data = dict(row)
         metadata = {}
-        if row[13]:
+        if data.get("metadata_json"):
             try:
-                metadata = json.loads(row[13])
+                metadata = json.loads(data["metadata_json"])
             except Exception:
                 metadata = {}
+        usage: dict[str, Any] = {}
+        if data.get("usage_json"):
+            try:
+                decoded = json.loads(data["usage_json"])
+                usage = decoded if isinstance(decoded, dict) else {}
+            except Exception:
+                usage = {}
         return {
-            "id": row[0],
-            "title": row[1],
-            "workflow_id": row[2],
-            "parent_task_id": row[3],
-            "user_id": row[4],
-            "conversation_id": row[5],
-            "status": row[6],
-            "priority": row[7],
-            "progress": row[8],
-            "lease_owner": row[9],
-            "lease_until": row[10],
-            "retry_count": row[11],
-            "max_retries": row[12],
+            "id": data["id"],
+            "title": data["title"],
+            "workflow_id": data["workflow_id"],
+            "parent_task_id": data["parent_task_id"],
+            "user_id": data["user_id"],
+            "conversation_id": data["conversation_id"],
+            "status": data["status"],
+            "priority": data["priority"],
+            "progress": data["progress"],
+            "lease_owner": data["lease_owner"],
+            "lease_until": data["lease_until"],
+            "retry_count": data["retry_count"],
+            "max_retries": data["max_retries"],
             "metadata": metadata,
-            "error": row[14],
-            "started_at": row[15],
-            "completed_at": row[16],
-            "created_at": row[17],
-            "updated_at": row[18],
+            "error": data["error"],
+            "started_at": data["started_at"],
+            "completed_at": data["completed_at"],
+            "created_at": data["created_at"],
+            "updated_at": data["updated_at"],
+            "goal": data["goal"],
+            "profile": data["profile"],
+            "autonomy": data["autonomy"],
+            "result": data["result"],
+            "usage": usage,
+            "artifact_count": data.get("artifact_count", 0),
         }
 
 

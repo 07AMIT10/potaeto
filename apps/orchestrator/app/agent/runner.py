@@ -12,11 +12,13 @@ import re
 import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from app.agent.factory import build_tool_registry
 from app.agent.loop import AgentLoop
 from app.agent.profiles import TaskProfile, profile_toolset, resolve_profile
+from app.agent.swarm import DelegationArtifact, SubagentProfile
 from app.config import Settings
 
 #: Hard cap on a stored report. Text/markdown only in v1.
@@ -151,3 +153,62 @@ async def run_agent_task(
         usage=session.usage,
         evidence=evidence,
     )
+
+
+#: Map the legacy DAG subagent roles onto v1 read-only profiles.
+PROFILE_FOR_SUBAGENT_ROLE: dict[str, str] = {
+    "sub_research": "research",
+    "sub_coder": "repo",
+    "sub_gardener": "repo",
+    "sub_actuator": "ops",
+}
+
+
+def build_subagent_runner(
+    db: sqlite3.Connection,
+    *,
+    provider: Any,
+    model: str,
+    settings: Settings,
+) -> Callable[[SubagentProfile, Path, dict[str, Any]], Any]:
+    """Adapt ``run_agent_task`` to the SwarmCoordinator runner signature.
+
+    A DAG ``subagent`` node therefore executes a real read-only agent session.
+    When the adapter cannot run (no provider, no tools, no evidence) it raises;
+    the coordinator turns that into an explicit ``failed`` artifact.
+    """
+
+    async def runner(
+        profile: SubagentProfile,
+        scratch_dir: Path,
+        context_vars: dict[str, Any],
+    ) -> DelegationArtifact:
+        task_profile = PROFILE_FOR_SUBAGENT_ROLE.get(profile.role)
+        if task_profile is None:
+            raise RuntimeError(
+                f"no read-only task profile is mapped to subagent role {profile.role!r}"
+            )
+        instruction = str(
+            context_vars.get("instruction")
+            or context_vars.get("goal")
+            or "Execute the assigned directive and report evidence."
+        )
+        result = await run_agent_task(
+            db,
+            goal=instruction,
+            profile=task_profile,
+            provider=provider,
+            model=model,
+            settings=settings,
+        )
+        return DelegationArtifact(
+            task_id=str(context_vars.get("task_id") or ""),
+            subagent_role=profile.role,
+            status="completed",
+            executive_summary=result.summary,
+            key_findings=[f"{e['tool']}: {e['ok']}" for e in result.evidence[:4]],
+            outputs={"evidence": result.evidence, "report": result.artifact_markdown},
+            resource_metrics=result.usage,
+        )
+
+    return runner

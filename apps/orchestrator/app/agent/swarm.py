@@ -367,7 +367,9 @@ class SwarmCoordinator:
         """Internal worker executing the injected real runner."""
         start_time = time.time()
 
-        raw_res = runner_fn(profile, scratch_dir, context_vars)
+        runner_vars = dict(context_vars)
+        runner_vars.setdefault("instruction", instruction)
+        raw_res = runner_fn(profile, scratch_dir, runner_vars)
         if asyncio.iscoroutine(raw_res):
             raw_res = await raw_res
 

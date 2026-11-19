@@ -18,11 +18,14 @@ import re
 import sqlite3
 import time
 import uuid
-from collections.abc import AsyncIterator
-from dataclasses import asdict, dataclass, field
-from typing import Any, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
 
-from app.agent.swarm import ContextCompactor, DelegationArtifact, SwarmCoordinator
+from app.agent.profiles import resolve_profile
+from app.agent.runner import AgentTaskResult, run_agent_task
+from app.agent.swarm import DelegationArtifact, SwarmCoordinator
+from app.config import Settings
 from app.db.repositories.approvals import ApprovalRepo
 from app.db.repositories.tasks import TaskRepo, TaskStepRepo, WorkflowDefinitionRepo
 
@@ -72,6 +75,12 @@ class TaskEngine:
         *,
         registry: Any = None,
         subagent_runner: Callable[[Any, Any, dict[str, Any]], Any] | None = None,
+        provider: Any = None,
+        model: str = "",
+        settings: Settings | None = None,
+        runner: Callable[..., Any] | None = None,
+        notifier: Callable[[str], Awaitable[None]] | None = None,
+        max_turns: int = 6,
     ) -> None:
         self.conn = db_conn
         self.task_repo = TaskRepo(db_conn)
@@ -85,6 +94,14 @@ class TaskEngine:
         #: Executor for ``subagent`` DAG nodes. ``None`` makes those nodes fail
         #: with ``runner_required`` rather than return canned text.
         self.subagent_runner = subagent_runner
+        #: Provider/model/settings for real goal tasks. Injected from app state
+        #: and overridable in tests; a missing provider fails the task.
+        self.provider = provider
+        self.model = model
+        self.settings = settings or Settings()
+        self.runner = runner or run_agent_task
+        self.notifier = notifier
+        self.max_turns = max_turns
         self.worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
         self.heartbeat_interval = heartbeat_interval
         self.lease_duration = lease_duration
@@ -206,8 +223,31 @@ class TaskEngine:
         priority: int = 1,
         metadata: dict[str, Any] | None = None,
         user_id: str = "local-user",
+        goal: str | None = None,
+        profile: str | None = None,
+        autonomy: str = "read_only",
     ) -> dict[str, Any]:
-        """Create and start background execution of a task."""
+        """Create and start background execution of a task.
+
+        A task is either a natural-language ``goal`` (real agent run) or a
+        ``dag``/``workflow_id``; passing both is a programming error. Goal tasks
+        are read-only in v1 and must name a known profile.
+        """
+        if goal and (dag or workflow_id):
+            raise ValueError("goal and dag/workflow_id are mutually exclusive")
+        goal_text: str | None = None
+        profile_name: str | None = None
+        if goal is not None:
+            goal_text = goal.strip()
+            if not goal_text:
+                raise ValueError("goal must be non-empty")
+            if autonomy != "read_only":
+                raise ValueError(
+                    f"unsupported autonomy {autonomy!r}; v1 only supports 'read_only'"
+                )
+            profile_name = (profile or "ops").strip()
+            resolve_profile(self.conn, profile_name)  # validate before persisting
+
         meta = dict(metadata or {})
         if dag:
             meta["dag"] = dag
@@ -220,10 +260,14 @@ class TaskEngine:
             user_id=user_id,
             priority=priority,
             metadata=meta,
+            goal=goal_text,
+            profile=profile_name,
+            autonomy=autonomy,
         )
         task_id = task["id"]
 
-        # Launch execution in background
+        # Launch execution in background. ``_run_task_lifecycle`` routes a goal
+        # task to the real agent runner and a DAG task to the graph executor.
         bg_task = asyncio.create_task(
             self._run_task_lifecycle(task_id, dag=dag, inputs=inputs),
             name=f"task-engine-{task_id}",
@@ -287,9 +331,19 @@ class TaskEngine:
         heartbeat_task = asyncio.create_task(self._lease_heartbeat(task_id))
 
         try:
-            # If DAG is provided or task has workflow_id, execute DAG
             task = self.task_repo.get_task(task_id)
+            if task and task.get("goal"):
+                await self._execute_goal_task(task, inputs or {})
+                return
+
+            # DAG from the caller, from the persisted task metadata (recovered
+            # tasks), or from the referenced workflow definition.
             active_dag = dag
+            task_meta = (task or {}).get("metadata") or {}
+            if not active_dag:
+                active_dag = task_meta.get("dag")
+            if not inputs and isinstance(task_meta.get("inputs"), dict):
+                inputs = task_meta["inputs"]
             if not active_dag and task and task.get("workflow_id"):
                 wf_def = self.wf_repo.get_definition(task["workflow_id"])
                 if wf_def:
@@ -319,9 +373,126 @@ class TaskEngine:
                 "task_failed",
                 {"task_id": task_id, "status": "failed", "error": str(e)},
             )
+            failed = self.task_repo.get_task(task_id) or {}
+            await self._notify(
+                f"❌ Task failed — {failed.get('title', task_id)}\n{e}"
+            )
         finally:
             heartbeat_task.cancel()
             self._running_tasks.pop(task_id, None)
+
+    async def _call_runner(self, *, goal: str, profile: str) -> AgentTaskResult:
+        """Invoke the injected runner (real by default) and validate its shape."""
+        raw = self.runner(
+            self.conn,
+            goal=goal,
+            profile=profile,
+            provider=self.provider,
+            model=self.model,
+            settings=self.settings,
+            max_turns=self.max_turns,
+        )
+        if inspect.isawaitable(raw):
+            raw = await raw
+        if isinstance(raw, AgentTaskResult):
+            return raw
+        if isinstance(raw, dict):
+            try:
+                return AgentTaskResult(**raw)
+            except TypeError as exc:
+                raise RuntimeError(f"runner returned an invalid result: {exc}") from exc
+        raise RuntimeError(
+            f"runner returned {type(raw).__name__}, expected AgentTaskResult"
+        )
+
+    async def _execute_goal_task(
+        self, task: dict[str, Any], inputs: dict[str, Any]
+    ) -> None:
+        """Run one real agent session and persist its evidence, result and usage."""
+        task_id = task["id"]
+        goal = task.get("goal") or ""
+        profile = task.get("profile") or "ops"
+        step_key = "agent"
+
+        step = self.step_repo.create_step(
+            task_id=task_id,
+            node_id="agent",
+            step_key=step_key,
+            subagent_role=profile,
+            inputs={"goal": goal, **({"inputs": inputs} if inputs else {})},
+        )
+        step_id = step["id"]
+        self.step_repo.start_step(step_id)
+        self.task_repo.update_progress(task_id, 10)
+        self.emit_event(
+            task_id,
+            "step_progress",
+            {
+                "step_key": step_key,
+                "subagent_role": profile,
+                "progress_pct": 10,
+                "message": "Starting background agent",
+            },
+            step_key=step_key,
+            subagent_role=profile,
+        )
+
+        try:
+            result = await self._call_runner(goal=goal, profile=profile)
+            if not result.evidence:
+                raise RuntimeError(
+                    "agent task produced no evidence; refusing to mark it complete"
+                )
+
+            outputs = {
+                "summary": result.summary,
+                "evidence": result.evidence,
+                "transcript": result.transcript,
+                "usage": result.usage,
+            }
+            self.step_repo.complete_step(step_id, outputs=outputs)
+            self.task_repo.set_result(
+                task_id, result=result.summary, usage=result.usage
+            )
+            meta = dict(task.get("metadata") or {})
+            meta.update(
+                {
+                    "summary": result.summary,
+                    "profile": profile,
+                    "goal": goal,
+                    "evidence_count": len(result.evidence),
+                }
+            )
+            self.task_repo.complete_task(task_id, metadata=meta)
+            self.emit_event(
+                task_id,
+                "task_completed",
+                {
+                    "task_id": task_id,
+                    "status": "completed",
+                    "progress_pct": 100,
+                    "executive_summary": result.summary,
+                    "result": result.summary,
+                    "usage": result.usage,
+                },
+                step_key=step_key,
+                subagent_role=profile,
+            )
+            await self._notify(
+                f"✅ Task complete — {task.get('title', task_id)}\n{result.summary}"
+            )
+        except Exception as exc:
+            self.step_repo.fail_step(step_id, str(exc))
+            raise
+
+    async def _notify(self, text: str) -> None:
+        """Deliver one notification; a transport error never fails the task."""
+        if self.notifier is None:
+            return
+        try:
+            await self.notifier(text)
+        except Exception:
+            logger.exception("task notification failed")
 
     async def _lease_heartbeat(self, task_id: str) -> None:
         """Periodically renew lease for running task."""
