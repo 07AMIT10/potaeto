@@ -104,3 +104,22 @@ def test_v2_hardware_paths_are_preserved():
         assert call in body(text, "void setup()"), call
     assert "HS300x.begin()" in text
     assert "commandChar.setEventHandler(BLEWritten, onBLECommand);" in text
+
+
+def test_serial_activity_helper_wakes_and_resets_idle():
+    text = SKETCH.read_text()
+    helper = body(text, "void noteSerialActivity(bool manualLed)")
+    assert "ledHold.note_serial_activity(now, manualLed)" in helper
+    assert "lastActivityTime = now;" in helper
+    assert "currentState == STATE_SLEEPING" in helper
+    assert "exitSleep();" in helper
+    assert "currentState = STATE_IDLE;" in helper
+
+
+def test_ping_is_activity_and_does_not_hold():
+    text = SKETCH.read_text()
+    handler = body(text, "void handleCommandLine(const char* line)")
+    ping_start = handler.index('strcmp(cmd, "ping") == 0')
+    ping_end = handler.index("} else", ping_start)
+    assert "noteSerialActivity(false);" in handler[ping_start:ping_end]
+    assert "potaeto::LedHold ledHold;" in text

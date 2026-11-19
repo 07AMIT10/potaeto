@@ -233,6 +233,7 @@ uint32_t lastPIRProcess = 0;
 
 // Power management
 uint32_t lastActivityTime = 0;
+potaeto::LedHold ledHold;
 
 // =============================================================================
 // BLE SERVICE DEFINITION
@@ -1109,6 +1110,16 @@ void sendLine(const char* line, size_t len) {
   Serial.write('\n');
 }
 
+void noteSerialActivity(bool manualLed) {
+  uint32_t now = millis();
+  ledHold.note_serial_activity(now, manualLed);
+  lastActivityTime = now;
+  if (currentState == STATE_SLEEPING) {
+    exitSleep();
+    currentState = STATE_IDLE;
+  }
+}
+
 void handleCommandLine(const char* line) {
   JSONVar doc = JSON.parse(line);
   if (JSON.typeof(doc) != "object") return;
@@ -1122,6 +1133,7 @@ void handleCommandLine(const char* line) {
   char ack[384];
   size_t n = 0;
   if (strcmp(cmd, "ping") == 0) {
+    noteSerialActivity(false);
     n = potaeto::build_ping_ack(id, ack, sizeof(ack));
   } else {
     char msg[96];
