@@ -17,38 +17,15 @@ import { CoreClient } from '@/lib/core/client';
 import type { VisionAnalyzeResult } from '@/lib/core/types';
 import { useAppVisibility } from '@/lib/platform/useAppVisibility';
 
+import {
+  VISION_UPLOAD_PENDING_KEY,
+  clearUploadPending,
+  isUploadPending,
+  markUploadPending,
+} from '@/lib/vision/upload-breadcrumb';
+
 /** Survives a WebView renderer kill so the next mount can explain the failure. */
-export const VISION_UPLOAD_PENDING_KEY = 'potaeto_vision_upload_pending';
-
-function readUploadPendingFlag(): boolean {
-  try {
-    return typeof sessionStorage !== 'undefined' &&
-      sessionStorage.getItem(VISION_UPLOAD_PENDING_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function setUploadPendingFlag(): void {
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(VISION_UPLOAD_PENDING_KEY, '1');
-    }
-  } catch {
-    // Private mode may reject storage; the upload still works without the hint.
-  }
-}
-
-function clearUploadPendingFlag(): void {
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.removeItem(VISION_UPLOAD_PENDING_KEY);
-    }
-  } catch {
-    // Ignore storage failures.
-  }
-}
-
+export { VISION_UPLOAD_PENDING_KEY };
 
 export interface TelemetryData {
   temperature?: number | null;
@@ -142,12 +119,13 @@ export function VisionCompanionHUD({
   const clearUpload = useCallback(() => {
     releaseSelectedUpload();
     setUploadError(null);
+    clearUploadPending();
   }, [releaseSelectedUpload]);
 
   // A pending flag means the renderer died while the picker was open.
   useEffect(() => {
     if (!isOpen) return;
-    if (readUploadPendingFlag()) setUploadInterrupted(true);
+    if (isUploadPending()) setUploadInterrupted(true);
   }, [isOpen]);
 
   // Closing the HUD must not keep the selected file or its object URL alive.
@@ -356,6 +334,9 @@ export function VisionCompanionHUD({
         imageBase64,
         telemetry: (data.telemetry as TelemetryData | null) ?? null,
       });
+      // The picker round-trip completed and the analysis succeeded, so a
+      // renderer-kill hint is no longer useful.
+      clearUploadPending();
     },
     [client, prompt, onAnalyze],
   );
@@ -416,7 +397,7 @@ export function VisionCompanionHUD({
     // Allow re-selecting the same file later and clear the restart hint now
     // that the picker returned.
     event.target.value = '';
-    clearUploadPendingFlag();
+    clearUploadPending();
     setUploadInterrupted(false);
     if (!file) return;
 
@@ -495,12 +476,12 @@ export function VisionCompanionHUD({
     // Best-effort breadcrumb for the next launch if the renderer is killed
     // while the system picker is in the foreground. This cannot prevent the
     // OS from killing the process.
-    setUploadPendingFlag();
+    markUploadPending();
     fileInputRef.current?.click();
   };
 
   const handleClose = () => {
-    clearUploadPendingFlag();
+    clearUploadPending();
     setUploadInterrupted(false);
     clearUpload();
     onClose();

@@ -721,23 +721,65 @@ describe('VisionCompanionHUD', () => {
     render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
 
     fireEvent.click(screen.getByText(/Upload image/i));
-    expect(sessionStorage.getItem(VISION_UPLOAD_PENDING_KEY)).toBe('1');
+    expect(localStorage.getItem(VISION_UPLOAD_PENDING_KEY)).not.toBeNull();
+    expect(JSON.parse(localStorage.getItem(VISION_UPLOAD_PENDING_KEY)!).at).toEqual(
+      expect.any(Number),
+    );
 
     fireEvent.change(screen.getByLabelText('Upload image'), {
       target: { files: [makeImageFile()] },
     });
 
-    expect(sessionStorage.getItem(VISION_UPLOAD_PENDING_KEY)).toBeNull();
+    expect(localStorage.getItem(VISION_UPLOAD_PENDING_KEY)).toBeNull();
   });
 
   it('shows a recovery notice when a previous upload was interrupted', async () => {
     installFetch();
-    sessionStorage.setItem(VISION_UPLOAD_PENDING_KEY, '1');
+    localStorage.setItem(
+      VISION_UPLOAD_PENDING_KEY,
+      JSON.stringify({ at: Date.now() }),
+    );
 
     render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
 
     expect(
       await screen.findByText(/Upload was interrupted\. Please choose the image again\./i),
     ).toBeDefined();
+  });
+
+  it('clears the interrupted-upload breadcrumb after a successful analysis', async () => {
+    installFetch();
+    installCanvasMock();
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile()] },
+    });
+    await screen.findByTestId('upload-preview');
+
+    localStorage.setItem(
+      VISION_UPLOAD_PENDING_KEY,
+      JSON.stringify({ at: Date.now() }),
+    );
+
+    fireEvent.click(screen.getByText(/Analyze uploaded image/i));
+
+    await waitFor(() =>
+      expect(localStorage.getItem(VISION_UPLOAD_PENDING_KEY)).toBeNull(),
+    );
+  });
+
+  it('clears the breadcrumb when the HUD closes explicitly', () => {
+    installFetch();
+    localStorage.setItem(
+      VISION_UPLOAD_PENDING_KEY,
+      JSON.stringify({ at: Date.now() }),
+    );
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    fireEvent.click(screen.getByLabelText('Close Vision HUD'));
+
+    expect(localStorage.getItem(VISION_UPLOAD_PENDING_KEY)).toBeNull();
   });
 });
