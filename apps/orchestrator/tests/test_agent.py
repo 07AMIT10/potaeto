@@ -220,6 +220,48 @@ def test_voice_mode_instruction_is_optional_in_the_prompt_builder():
     assert text_prompt != voice_prompt
 
 
+@pytest.mark.parametrize("tools_enabled", [True, False])
+def test_prompt_forbids_fabricated_tool_results(tools_enabled):
+    """The model may not narrate a tool run it did not observe this turn.
+
+    The device E2E produced a reply quoting an earlier ``run_command`` failure
+    with no tool call, approval, or audit row in the current turn.
+    """
+    from app.agent.prompts import build_system_prompt
+
+    prompt = build_system_prompt(
+        None, [], tools_enabled=tools_enabled, tool_names={"memory_search"}
+    )
+
+    assert "never claim to have run a tool" in prompt
+    assert "never quote a tool result" in prompt
+    assert "never invent a tool output unless a tool call actually returned" in prompt
+    assert "If you need a tool, call it now" in prompt
+    assert "if it is not available, say that it is unavailable" in prompt
+    assert "tool truthfulness" in prompt.lower()
+
+
+def test_prompt_only_claims_tools_in_the_registry():
+    """Capability sentences must follow the offered tool set, not a wish list."""
+    from app.agent.prompts import build_system_prompt
+
+    memory_only = build_system_prompt(None, [], tool_names={"memory_search"})
+    assert "long-term memory" in memory_only
+    assert "host/network monitors" not in memory_only
+    assert "start_task" not in memory_only
+    assert "background task" not in memory_only.lower()
+
+    monitors_only = build_system_prompt(None, [], tool_names={"system_health"})
+    assert "host/network monitors" in monitors_only
+    assert "long-term memory" not in monitors_only
+
+    unregistered = build_system_prompt(None, [], tool_names={"something_else"})
+    assert "long-term memory" not in unregistered
+    assert "host/network monitors" not in unregistered
+    assert "Only the tools offered in this request" in unregistered
+    assert "Only the tools listed in this request exist for you" in unregistered
+
+
 async def test_tools_are_sent_to_a_tool_capable_model(db):
     provider = CaptureProvider()
     loop = AgentLoop(db, provider, model="m", supports_tools=True)
