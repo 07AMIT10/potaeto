@@ -58,10 +58,36 @@ describe('renderer recovery wiring', () => {
     expect(recoveryKt).toContain('deferred until the app is visible');
   });
 
-  it('falls back to an AlarmManager relaunch instead of finish()+startActivity', () => {
-    expect(recoveryKt).toContain('AlarmManager');
-    expect(recoveryKt).toContain('Runtime.getRuntime().exit(0)');
+  it('restarts the fallback in process instead of launching a background activity', () => {
+    // Android 16 blocks a launcher PendingIntent created by a dead app
+    // (balAllowedByPiCreator: BSP.NONE), so the fallback must use recreate().
+    expect(recoveryKt).toContain('private fun manualRetry');
+    expect(recoveryKt).toContain('private fun closeFallback');
+    expect(recoveryKt).toContain('activity.recreate()');
+    expect(recoveryKt).toContain('"$MARKER manual retry"');
+    expect(recoveryKt).toMatch(/clearCounter\([^)]*"manual retry"\)/);
+
+    // No process kill, alarm, pending intent, or Activity start anywhere in
+    // the production path.
+    expect(recoveryKt).not.toContain('AlarmManager');
+    expect(recoveryKt).not.toContain('PendingIntent');
     expect(recoveryKt).not.toContain('startActivity(');
+    expect(recoveryKt).not.toContain('exit(');
+    expect(recoveryKt).not.toContain('System.exit');
+    expect(recoveryKt).not.toContain('Process.killProcess');
+  });
+
+  it('keeps the fallback dialog cancelable only through its two buttons', () => {
+    expect(recoveryKt).toContain('.setCancelable(false)');
+    expect(recoveryKt).toContain('.setPositiveButton("Restart", null)');
+    expect(recoveryKt).toContain('.setNegativeButton("Close", null)');
+    expect(recoveryKt).toContain('manualRetry(activity, dialog)');
+    expect(recoveryKt).toContain('closeFallback(dialog)');
+    // Close dismisses and cancels any pending work; it never retries.
+    expect(recoveryKt).toMatch(
+      /private fun closeFallback\(dialog: AlertDialog\) \{[\s\S]*?fallbackShown = false[\s\S]*?recreate\?\.let \{ main\.removeCallbacks\(it\) \}[\s\S]*?watchdog\?\.let \{ main\.removeCallbacks\(it\) \}[\s\S]*?dialog\.dismiss\(\)/,
+    );
+    expect(recoveryKt).not.toContain('finish()');
   });
 
   it('registers the hooks from MainActivity without replacing onWebViewCreate', () => {

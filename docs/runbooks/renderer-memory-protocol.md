@@ -120,6 +120,9 @@ POTAETO_MEM|POTAETO_RENDERER_GONE|AwBrowserTerminator|Render process|lowmemoryki
 | Marker | Emitted when |
 |---|---|
 | `POTAETO_RENDERER_GONE` | Native `onRenderProcessGone` fired; the Activity is being recreated |
+| `POTAETO_RENDERER_GONE fallback dialog shown` | The third death in the window (or a failed recreate) showed the native fallback |
+| `POTAETO_RENDERER_GONE manual retry` | The user tapped Restart and the app relaunched in process (`recreate()`); the loop counter is reset first |
+| `POTAETO_RENDERER_GONE fallback closed by user` | The user tapped Close; the dialog is dismissed, nothing retries, and the process is not killed |
 | `vis:hidden` / `vis:visible` | App visibility or `pagehide`/`pageshow` transition |
 | `cam:start` / `cam:stop` | Camera stream attached / stopped |
 | `preview:decode:start` / `preview:decode:end:<bytes>` | Bounded 320 px preview decode |
@@ -183,8 +186,10 @@ A run passes only when all of these hold:
   logcat shows `POTAETO_RENDERER_GONE`, the host PID stays the same, the draft
   is preserved, and the sampler reports the matching
   `EVENT renderer_recovery ... host=<same-pid>` with `recoveries=<n>`. Record
-  `<n>`; do not erase it. More than two automatic recreations in one phase is a
-  finding, not a pass.
+  `<n>`; do not erase it. More than two **automatic** recreations in one phase
+  is a finding, not a pass. A user-initiated `POTAETO_RENDERER_GONE manual retry`
+  is recorded separately and does not count against the automatic limit; it must
+  also keep the host PID, because it is an in-process `recreate()`.
 - Logcat has no **app-process** kill: no `lowmemorykiller`/`lmkd` kill of the
   host, and no host death. A renderer-only termination followed by
   `POTAETO_RENDERER_GONE` and a controlled recreate is not an app-process kill;
