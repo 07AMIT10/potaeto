@@ -13,6 +13,12 @@ import { ChatExport } from '@/components/ChatExport';
 import { ModelPicker } from '@/components/ModelPicker';
 import { ApprovalModal } from '@/components/chat/ApprovalModal';
 import { playMessageSend, playMessageReceive, playReaction, isSoundEnabled, setSoundEnabled } from '@/lib/chat/sounds';
+import {
+  clearChatDraft,
+  migrateChatDraft,
+  readChatDraft,
+  writeChatDraft,
+} from '@/lib/chat/draft';
 import { speechPlayer } from '@/lib/voice/speech';
 import { StreamingSpeechPlayer, describeTtsEngine } from '@/lib/voice/streaming-speech';
 import {
@@ -224,6 +230,35 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const overflowMenuRef = useRef<HTMLDivElement | null>(null);
   const overflowBtnRef = useRef<HTMLButtonElement | null>(null);
   const streamingSpeechRef = useRef<StreamingSpeechPlayer | null>(null);
+
+  // Current composer text survives a remount within 10 minutes. The entity id
+  // is a fallback until CoreProvider has a conversation id; a late id migrates
+  // the entity-scoped draft so it cannot be orphaned.
+  const draftId = conversationId ?? entityId;
+  const hydratedDraftIdRef = useRef<string | null>(null);
+  const skipNextDraftSaveRef = useRef(false);
+
+  useEffect(() => {
+    const previous = hydratedDraftIdRef.current;
+    if (previous && previous !== draftId) {
+      migrateChatDraft(previous, draftId);
+    }
+    const restored = readChatDraft(draftId);
+    if (restored) {
+      skipNextDraftSaveRef.current = true;
+      setInput(restored);
+    }
+    hydratedDraftIdRef.current = draftId;
+  }, [draftId]);
+
+  useEffect(() => {
+    if (hydratedDraftIdRef.current !== draftId) return;
+    if (skipNextDraftSaveRef.current) {
+      skipNextDraftSaveRef.current = false;
+      return;
+    }
+    writeChatDraft(draftId, input);
+  }, [draftId, input]);
 
   // Close overflow menu on outside click or Escape
   useEffect(() => {
@@ -657,9 +692,10 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const send = useCallback(() => {
     const text = input.trim();
     if (!text || loading) return;
+    clearChatDraft(draftId);
     setInput('');
     void streamTurn(text, { addUser: true });
-  }, [input, loading, streamTurn]);
+  }, [input, loading, streamTurn, draftId]);
 
   // Re-run a queued message's turn once the core is reachable again. The user
   // message is already cached/pushed, so this must not add a second copy.

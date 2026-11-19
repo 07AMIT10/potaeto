@@ -6,46 +6,27 @@ import { computeDHash, shouldSkipInference, hammingDistance } from '@/lib/vision
 import { captureScreen } from '@/lib/vision/screen';
 import {
   MAX_UPLOAD_BYTES,
+  createUploadPreview,
+  formatFileSize,
   isSupportedImageFile,
   prepareImageForUpload,
-  readFileAsDataUrl,
   stripDataUrlPrefix,
+  type UploadPreview,
 } from '@/lib/vision/image';
 import { CoreClient } from '@/lib/core/client';
 import type { VisionAnalyzeResult } from '@/lib/core/types';
+import { useAppVisibility } from '@/lib/platform/useAppVisibility';
+import { memMark } from '@/lib/perf/mem-markers';
+
+import {
+  VISION_UPLOAD_PENDING_KEY,
+  clearUploadPending,
+  isUploadPending,
+  markUploadPending,
+} from '@/lib/vision/upload-breadcrumb';
 
 /** Survives a WebView renderer kill so the next mount can explain the failure. */
-export const VISION_UPLOAD_PENDING_KEY = 'potaeto_vision_upload_pending';
-
-function readUploadPendingFlag(): boolean {
-  try {
-    return typeof sessionStorage !== 'undefined' &&
-      sessionStorage.getItem(VISION_UPLOAD_PENDING_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function setUploadPendingFlag(): void {
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.setItem(VISION_UPLOAD_PENDING_KEY, '1');
-    }
-  } catch {
-    // Private mode may reject storage; the upload still works without the hint.
-  }
-}
-
-function clearUploadPendingFlag(): void {
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      sessionStorage.removeItem(VISION_UPLOAD_PENDING_KEY);
-    }
-  } catch {
-    // Ignore storage failures.
-  }
-}
-
+export { VISION_UPLOAD_PENDING_KEY };
 
 export interface TelemetryData {
   temperature?: number | null;
@@ -84,9 +65,11 @@ export function VisionCompanionHUD({
   const videoRef = useRef<HTMLVideoElement>(null);
   const cameraServiceRef = useRef<CameraService | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const uploadPreviewUrlRef = useRef<string | null>(null);
   const uploadOpRef = useRef(0);
   const uploadSelectionRef = useRef(0);
+
+  const { hidden } = useAppVisibility();
+  const [cameraResumeToken, setCameraResumeToken] = useState(0);
 
   const client = useMemo(() => new CoreClient(coreBaseUrl), [coreBaseUrl]);
 
@@ -103,7 +86,7 @@ export function VisionCompanionHUD({
   const [sceneStatus, setSceneStatus] = useState<'live' | 'static'>('live');
   const [prompt, setPrompt] = useState(initialPrompt);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
-  const [uploadPreview, setUploadPreview] = useState<string | null>(null);
+  const [uploadPreview, setUploadPreview] = useState<UploadPreview | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadInterrupted, setUploadInterrupted] = useState(false);
 
@@ -114,36 +97,37 @@ export function VisionCompanionHUD({
     cameraServiceRef.current = new CameraService();
   }
 
-  /** Revoke the current preview URL; safe to call repeatedly. */
-  const releasePreviewUrl = useCallback(() => {
-    const url = uploadPreviewUrlRef.current;
-    uploadPreviewUrlRef.current = null;
-    if (!url) return;
-    try {
-      if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-        URL.revokeObjectURL(url);
-      }
-    } catch {
-      // Revoking is best-effort.
+  /** Drop the preview thumbnail; the selected File remains until cleared. */
+  const releasePreview = useCallback(() => {
+    setUploadPreview(null);
+  }, []);
+
+  /** Stop the live camera stream and detach it from the <video>. */
+  const stopCamera = useCallback(() => {
+    cameraServiceRef.current?.stop();
+    if (videoRef.current?.srcObject) {
+      videoRef.current.srcObject = null;
     }
+    memMark('cam', 'stop');
+    setIsStreaming(false);
   }, []);
 
   /** Drop the selected file and its preview (keeps any visible error). */
   const releaseSelectedUpload = useCallback(() => {
-    releasePreviewUrl();
-    setUploadPreview(null);
+    releasePreview();
     setUploadFile(null);
-  }, [releasePreviewUrl]);
+  }, [releasePreview]);
 
   const clearUpload = useCallback(() => {
     releaseSelectedUpload();
     setUploadError(null);
+    clearUploadPending();
   }, [releaseSelectedUpload]);
 
   // A pending flag means the renderer died while the picker was open.
   useEffect(() => {
     if (!isOpen) return;
-    if (readUploadPendingFlag()) setUploadInterrupted(true);
+    if (isUploadPending()) setUploadInterrupted(true);
   }, [isOpen]);
 
   // Closing the HUD must not keep the selected file or its object URL alive.
@@ -163,9 +147,8 @@ export function VisionCompanionHUD({
     return () => {
       uploadOpRef.current += 1;
       uploadSelectionRef.current += 1;
-      releasePreviewUrl();
     };
-  }, [releasePreviewUrl]);
+  }, []);
 
   // Update HUD screen position for Mascot Gaze tracking
   const updatePosition = useCallback(() => {
@@ -214,11 +197,10 @@ export function VisionCompanionHUD({
     };
   }, [isOpen, selectedDeviceId]);
 
-  // Start camera stream when open
+  // Start camera stream when open, visible, and no upload replaces the view.
   useEffect(() => {
-    if (!isOpen) {
-      cameraServiceRef.current?.stop();
-      setIsStreaming(false);
+    if (!isOpen || hidden || uploadFile) {
+      stopCamera();
       return;
     }
 
@@ -231,15 +213,22 @@ export function VisionCompanionHUD({
           deviceId: selectedDeviceId || undefined,
         });
         if (isCancelled) {
-          // The HUD closed while getUserMedia was pending: release it ourselves.
+          // The HUD closed, hid, or an upload replaced the view while
+          // getUserMedia was pending: release the stream ourselves.
           stream?.getTracks().forEach((track) => track.stop());
           return;
         }
         if (videoRef.current && stream) {
-          attachedVideo = videoRef.current;
-          attachedVideo.srcObject = stream;
-          attachedVideo.play().catch(() => {});
+          for (const track of stream.getTracks()) {
+            track.onended = () => stopCamera();
+            track.onmute = () => setIsStreaming(false);
+          }
+          const video = videoRef.current;
+          attachedVideo = video;
+          video.srcObject = stream;
+          video.play().catch(() => {});
           setIsStreaming(true);
+          memMark('cam', 'start');
         }
       } catch (err: unknown) {
         if (isCancelled) return;
@@ -253,13 +242,43 @@ export function VisionCompanionHUD({
 
     return () => {
       isCancelled = true;
-      cameraServiceRef.current?.stop();
-      if (attachedVideo) {
-        attachedVideo.srcObject = null;
-      }
-      setIsStreaming(false);
+      stopCamera();
+      // React detaches refs before passive cleanup on unmount, so detach the
+      // element captured while it was still live.
+      if (attachedVideo) attachedVideo.srcObject = null;
     };
-  }, [isOpen, selectedDeviceId]);
+  }, [isOpen, selectedDeviceId, hidden, uploadFile, cameraResumeToken, stopCamera]);
+
+  // The system picker may be cancelled without a visibilitychange event; in
+  // that case the viewfinder would stay black, so focus is a resume fallback.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onFocus = () => setCameraResumeToken((value) => value + 1);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [isOpen]);
+
+  // Drop the decoded preview while the app is hidden. The File stays selected
+  // so the upload is still there when the user comes back.
+  useEffect(() => {
+    if (!isOpen || !hidden) return;
+    releasePreview();
+  }, [isOpen, hidden, releasePreview]);
+
+  // Receive point for the (P2) native trim bridge. Until that exists only a
+  // test or a devtools call can dispatch this event; receiving it must still
+  // release the biggest JS-held surfaces immediately.
+  useEffect(() => {
+    const onTrim = (event: Event) => {
+      const level =
+        (event as CustomEvent<{ level?: string }>).detail?.level ?? 'unknown';
+      memMark('trim', level);
+      stopCamera();
+      releasePreview();
+    };
+    window.addEventListener('potaeto:trim', onTrim);
+    return () => window.removeEventListener('potaeto:trim', onTrim);
+  }, [stopCamera, releasePreview]);
 
   // Poll sensor telemetry through the authenticated client (cookie or bearer).
   useEffect(() => {
@@ -318,21 +337,29 @@ export function VisionCompanionHUD({
   /** Send one captured/uploaded frame through the authenticated vision path. */
   const submitAnalysis = useCallback(
     async (imageBase64: string) => {
-      const data: VisionAnalyzeResult = await client.analyzeVision({
-        imageBase64,
-        prompt,
-        includeTelemetry: true,
-      });
-      const description = data.description || '';
-      if (!description) {
-        throw new Error('Vision analysis returned no description');
+      memMark('analyze', 'start');
+      try {
+        const data: VisionAnalyzeResult = await client.analyzeVision({
+          imageBase64,
+          prompt,
+          includeTelemetry: true,
+        });
+        const description = data.description || '';
+        if (!description) {
+          throw new Error('Vision analysis returned no description');
+        }
+        setLastAnalysis(description);
+        onAnalyze?.({
+          description,
+          imageBase64,
+          telemetry: (data.telemetry as TelemetryData | null) ?? null,
+        });
+        // The picker round-trip completed and the analysis succeeded, so a
+        // renderer-kill hint is no longer useful.
+        clearUploadPending();
+      } finally {
+        memMark('analyze', 'end');
       }
-      setLastAnalysis(description);
-      onAnalyze?.({
-        description,
-        imageBase64,
-        telemetry: (data.telemetry as TelemetryData | null) ?? null,
-      });
     },
     [client, prompt, onAnalyze],
   );
@@ -393,7 +420,7 @@ export function VisionCompanionHUD({
     // Allow re-selecting the same file later and clear the restart hint now
     // that the picker returned.
     event.target.value = '';
-    clearUploadPendingFlag();
+    clearUploadPending();
     setUploadInterrupted(false);
     if (!file) return;
 
@@ -412,32 +439,23 @@ export function VisionCompanionHUD({
       return;
     }
 
-    let previewUrl: string | null = null;
-    if (typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function') {
-      try {
-        previewUrl = URL.createObjectURL(file);
-      } catch {
-        previewUrl = null;
-      }
-    }
-
-    if (!previewUrl) {
-      // Compatibility path for WebViews without object URLs: preview with a
-      // transient data URL instead of rejecting the upload outright.
-      try {
-        previewUrl = await readFileAsDataUrl(file);
-      } catch (err: unknown) {
-        if (uploadSelectionRef.current !== selection) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setUploadError(msg || 'Could not read image file');
-        return;
-      }
+    let preview: UploadPreview | null = null;
+    memMark('preview:decode', 'start');
+    try {
+      preview = await createUploadPreview(file);
+    } catch {
+      preview = null;
     }
 
     if (uploadSelectionRef.current !== selection) return;
 
-    uploadPreviewUrlRef.current = previewUrl;
-    setUploadPreview(previewUrl);
+    const previewBytes =
+      preview?.kind === 'image'
+        ? Math.ceil((stripDataUrlPrefix(preview.src).length * 3) / 4)
+        : 0;
+    memMark('preview:decode:end', previewBytes);
+
+    setUploadPreview(preview);
     setUploadFile(file);
     setUploadError(null);
     setCaptureNote(null);
@@ -454,8 +472,7 @@ export function VisionCompanionHUD({
 
     // Drop the preview <img> and its decoded bitmap before decoding again, so
     // the renderer does not hold two full images at once. The File is kept.
-    releasePreviewUrl();
-    setUploadPreview(null);
+    releasePreview();
 
     try {
       // Read and downscale only now, so an idle preview costs no base64 memory.
@@ -481,15 +498,20 @@ export function VisionCompanionHUD({
   };
 
   const openUploadPicker = () => {
+    // The preview and camera are not needed while the system picker owns the
+    // screen, and holding them through a background transition is what pushes
+    // the WebView toward a renderer kill.
+    releasePreview();
+    stopCamera();
     // Best-effort breadcrumb for the next launch if the renderer is killed
     // while the system picker is in the foreground. This cannot prevent the
     // OS from killing the process.
-    setUploadPendingFlag();
+    markUploadPending();
     fileInputRef.current?.click();
   };
 
   const handleClose = () => {
-    clearUploadPendingFlag();
+    clearUploadPending();
     setUploadInterrupted(false);
     clearUpload();
     onClose();
@@ -505,16 +527,21 @@ export function VisionCompanionHUD({
     <div
       ref={containerRef}
       data-testid="vision-companion-hud"
-      className="fixed bottom-24 right-4 z-50 w-80 sm:w-96 rounded-2xl overflow-hidden shadow-2xl backdrop-blur-xl bg-black/60 dark:bg-black/75 border border-white/20 dark:border-white/10 text-white transition-all duration-300 animate-fade-in"
+      className="fixed bottom-24 right-4 z-50 w-80 sm:w-96 rounded-2xl overflow-hidden shadow-2xl bg-black/85 dark:bg-black/90 sm:bg-black/60 sm:dark:bg-black/75 sm:backdrop-blur-xl border border-white/20 dark:border-white/10 text-white transition-all duration-300 animate-fade-in"
       style={{ minHeight: '340px' }}
     >
       {/* Top HUD Header */}
       <div
         data-testid="hud-header"
-        className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10 bg-white/5 backdrop-blur-md"
+        className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10 bg-white/5 sm:backdrop-blur-md"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="flex h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
+          <span
+            data-testid="hud-camera-status"
+            role="img"
+            aria-label={isStreaming ? 'Camera live' : 'Camera off'}
+            className="flex h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400 animate-pulse"
+          />
           <span
             data-testid="vision-hud-title"
             title="Vision HUD"
@@ -575,14 +602,19 @@ export function VisionCompanionHUD({
 
       {/* Viewfinder Stage */}
       <div className="relative aspect-video w-full bg-neutral-950 flex items-center justify-center overflow-hidden">
-        {uploadPreview ? (
+        {uploadPreview?.kind === 'image' ? (
           // eslint-disable-next-line @next/next/no-img-element
           <img
             data-testid="upload-preview"
-            src={uploadPreview}
+            src={uploadPreview.src}
             alt="Selected upload preview"
             className="w-full h-full object-contain"
           />
+        ) : uploadPreview?.kind === 'fallback' && uploadFile ? (
+          <div data-testid="upload-preview-fallback" className="p-4 text-center">
+            <p className="text-xs text-white/90 break-all">{uploadFile.name}</p>
+            <p className="text-[10px] text-white/50 mt-1">{formatFileSize(uploadFile.size)}</p>
+          </div>
         ) : cameraError ? (
           <div className="p-4 text-center">
             <span className="text-2xl mb-1 block">📷</span>
@@ -619,22 +651,22 @@ export function VisionCompanionHUD({
         {/* Floating Sensor Badges Overlaid on Viewfinder */}
         <div className="absolute bottom-2 left-2 right-2 flex flex-wrap items-center gap-1.5 pointer-events-none">
           {tempVal !== undefined && tempVal !== null && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium backdrop-blur-md bg-black/60 border border-white/20 text-orange-200">
+            <span data-testid="hud-badge-temp" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-black/75 sm:bg-black/60 sm:backdrop-blur-md border border-white/20 text-orange-200">
               🌡️ {typeof tempVal === 'number' ? tempVal.toFixed(1) : tempVal}°C
             </span>
           )}
           {lightVal !== undefined && lightVal !== null && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium backdrop-blur-md bg-black/60 border border-white/20 text-yellow-200">
+            <span data-testid="hud-badge-light" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-black/75 sm:bg-black/60 sm:backdrop-blur-md border border-white/20 text-yellow-200">
               💡 {lightVal} lx
             </span>
           )}
           {humVal !== undefined && humVal !== null && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium backdrop-blur-md bg-black/60 border border-white/20 text-sky-200">
+            <span data-testid="hud-badge-hum" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-black/75 sm:bg-black/60 sm:backdrop-blur-md border border-white/20 text-sky-200">
               💧 {typeof humVal === 'number' ? humVal.toFixed(0) : humVal}%
             </span>
           )}
           {telemetry?.robot_state && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium backdrop-blur-md bg-black/60 border border-white/20 text-purple-200">
+            <span data-testid="hud-badge-state" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-black/75 sm:bg-black/60 sm:backdrop-blur-md border border-white/20 text-purple-200">
               🤖 {telemetry.robot_state}
             </span>
           )}

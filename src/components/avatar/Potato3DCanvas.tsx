@@ -8,6 +8,8 @@ import { AvatarFace } from '@/components/AvatarFace';
 import type { ExpressionState } from '@/lib/expressions/types';
 import { CoreClient } from '@/lib/core/client';
 import { coreBaseUrl, useCore } from '@/components/providers/CoreProvider';
+import { useAppVisibility } from '@/lib/platform/useAppVisibility';
+import { memMark } from '@/lib/perf/mem-markers';
 
 export interface Potato3DCanvasHandle {
   nod: (durationMs?: number) => void;
@@ -113,7 +115,15 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
     const avatarRef = useRef<PotatoAvatar3D | null>(null);
     const totalTimeRef = useRef<number>(0);
     const waveEndTimeRef = useRef<number>(0);
+    const loopControlRef = useRef<{ start: () => void; stop: () => void } | null>(null);
     const [hasWebGL, setHasWebGL] = useState(() => checkWebGLSupport());
+
+    // A hidden WebView must not keep rendering the mascot. The GL effect
+    // installs start/stop controls; this callback only flips them.
+    useAppVisibility((isHidden) => {
+      if (isHidden) loopControlRef.current?.stop();
+      else loopControlRef.current?.start();
+    });
 
     useImperativeHandle(
       ref,
@@ -207,6 +217,7 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
     renderer.setPixelRatio(Math.min(typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1, 2));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.05;
+    memMark('gl', 'create');
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(36, 1, 0.1, 100);
@@ -256,6 +267,7 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       scene.add(avatar.group);
     } catch {
       setHasWebGL(false);
+      memMark('gl', 'dispose');
       renderer.dispose();
       return;
     }
@@ -345,11 +357,21 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
     }
 
     // Animation Render Loop
-    let animId: number;
+    let animId = 0;
+    let running = false;
     const clock = new THREE.Clock();
     let totalTime = 0;
 
+    const stopLoop = () => {
+      running = false;
+      if (animId) {
+        cancelAnimationFrame(animId);
+        animId = 0;
+      }
+    };
+
     const animate = () => {
+      if (!running) return;
       animId = requestAnimationFrame(animate);
       const dt = clock.getDelta();
       totalTime += dt;
@@ -464,10 +486,22 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       renderer.render(scene, camera);
     };
 
-    animate();
+    const startLoop = () => {
+      if (running) return;
+      running = true;
+      // Discard time spent hidden so physics does not jump on resume.
+      clock.getDelta();
+      animate();
+    };
+
+    loopControlRef.current = { start: startLoop, stop: stopLoop };
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      startLoop();
+    }
 
     return () => {
-      cancelAnimationFrame(animId);
+      stopLoop();
+      loopControlRef.current = null;
       resizeObserver.disconnect();
       canvas.removeEventListener('pointerdown', onPointerDown);
       canvas.removeEventListener('pointermove', onPointerMove);
@@ -482,6 +516,7 @@ export const Potato3DCanvas = forwardRef<Potato3DCanvasHandle, Potato3DCanvasPro
       shadowGeo.dispose();
       shadowMat.dispose();
       if (shadowTex) shadowTex.dispose();
+      memMark('gl', 'dispose');
       renderer.dispose();
     };
   }, [hasWebGL, height, interactive]);

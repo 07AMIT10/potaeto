@@ -36,8 +36,15 @@ vi.mock('@/lib/native/notifications', () => ({
   sendNotification: mocks.sendNotification,
 }));
 
+const markerMocks = vi.hoisted(() => ({ memMark: vi.fn() }));
+
+vi.mock('@/lib/perf/mem-markers', () => ({
+  memMark: markerMocks.memMark,
+}));
+
 beforeEach(async () => {
   localStorage.clear();
+  markerMocks.memMark.mockReset();
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   mocks.chatStream.mockReset();
   mocks.listModels.mockResolvedValue({ models: [], activeModel: null });
@@ -186,6 +193,21 @@ describe('ChatUI offline retry deduplication', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(overflowBtn).toHaveAttribute('aria-expanded', 'false');
     expect(overflowMenu).toHaveClass('hidden');
+  });
+});
+
+describe('ChatUI memory markers', () => {
+  it('marks the rendered message count in classic mode', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    await waitFor(() =>
+      expect(markerMocks.memMark).toHaveBeenCalledWith(
+        'chat:mounted',
+        expect.any(Number),
+      ),
+    );
   });
 });
 

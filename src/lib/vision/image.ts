@@ -14,6 +14,21 @@ export const MAX_UPLOAD_BYTES = 8 * 1024 * 1024;
 export const MAX_UPLOAD_DIMENSION = 1600;
 export const UPLOAD_JPEG_QUALITY = 0.85;
 
+/** Bounded on-screen preview: small enough that a phone renderer can hold it. */
+export const UPLOAD_PREVIEW_MAX_PX = 320;
+export const UPLOAD_PREVIEW_JPEG_QUALITY = 0.6;
+export const UPLOAD_PREVIEW_MAX_BYTES = 40 * 1024;
+
+export type UploadPreview =
+  | { kind: 'image'; src: string; width: number; height: number }
+  | { kind: 'fallback'; reason: 'unsupported' | 'too_large' | 'decode_failed' };
+
+export interface UploadPreviewOptions {
+  maxPx?: number;
+  quality?: number;
+  maxBytes?: number;
+}
+
 const UNDECODABLE_MESSAGE = 'Could not decode this image. Try a JPEG or PNG.';
 
 export interface PreparedImage {
@@ -34,6 +49,14 @@ export function isSupportedImageFile(file: File): boolean {
 
 export function stripDataUrlPrefix(dataUrl: string): string {
   return dataUrl.includes(',') ? dataUrl.slice(dataUrl.indexOf(',') + 1) : dataUrl;
+}
+
+/** Human-readable size for the filename preview tile. */
+export function formatFileSize(bytes: number): string {
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / 1048576).toFixed(1)} MB`;
 }
 
 export function readFileAsDataUrl(file: File): Promise<string> {
@@ -192,6 +215,73 @@ async function decodeWithImageElement(file: File): Promise<DecodedImage | null> 
     };
   } catch {
     return null;
+  }
+}
+
+/**
+ * Build a cheap preview for the picker result: a 320 px JPEG thumbnail, or a
+ * filename tile when the WebView cannot resize during decode or the encoded
+ * thumbnail is still too large.
+ *
+ * This path never decodes the full-resolution source. A plain single-argument
+ * `createImageBitmap(file)` or `<img>` decode on a 48 MP photo is exactly the
+ * spike the renderer cannot survive, so unsupported resize means "no preview",
+ * not "decode it anyway".
+ */
+export async function createUploadPreview(
+  file: File,
+  options: UploadPreviewOptions = {},
+): Promise<UploadPreview> {
+  const maxPx = options.maxPx ?? UPLOAD_PREVIEW_MAX_PX;
+  const quality = options.quality ?? UPLOAD_PREVIEW_JPEG_QUALITY;
+  const maxBytes = options.maxBytes ?? UPLOAD_PREVIEW_MAX_BYTES;
+
+  if (typeof createImageBitmap !== 'function') {
+    return { kind: 'fallback', reason: 'unsupported' };
+  }
+
+  let bitmap: ImageBitmap | null = null;
+  let canvas: HTMLCanvasElement | null = null;
+  try {
+    try {
+      bitmap = await createImageBitmap(file, {
+        resizeWidth: maxPx,
+        resizeQuality: 'low',
+      });
+    } catch {
+      // The WebView rejected the resize hint. Never retry with a full decode.
+      return { kind: 'fallback', reason: 'unsupported' };
+    }
+    if (!bitmap) return { kind: 'fallback', reason: 'unsupported' };
+    if (typeof document === 'undefined') {
+      return { kind: 'fallback', reason: 'decode_failed' };
+    }
+
+    const target = fitWithinDimension(bitmap.width, bitmap.height, maxPx);
+    canvas = document.createElement('canvas');
+    canvas.width = target.width;
+    canvas.height = target.height;
+    const context = canvas.getContext('2d');
+    if (!context) return { kind: 'fallback', reason: 'decode_failed' };
+    context.drawImage(bitmap, 0, 0, target.width, target.height);
+
+    const src = canvas.toDataURL('image/jpeg', quality);
+    const bytes = Math.ceil((stripDataUrlPrefix(src).length * 3) / 4);
+    if (bytes > maxBytes) return { kind: 'fallback', reason: 'too_large' };
+
+    return { kind: 'image', src, width: target.width, height: target.height };
+  } catch {
+    return { kind: 'fallback', reason: 'decode_failed' };
+  } finally {
+    try {
+      bitmap?.close();
+    } catch {
+      // Ignore a double close.
+    }
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 }
 

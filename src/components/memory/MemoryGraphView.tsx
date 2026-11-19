@@ -4,6 +4,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useCore } from '@/components/providers/CoreProvider';
+import { useAppVisibility } from '@/lib/platform/useAppVisibility';
+import { memMark } from '@/lib/perf/mem-markers';
 import { restoreMemoryMessage } from '@/lib/core/memory-restore';
 import type {
   GraphLink,
@@ -129,6 +131,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const animFrameIdRef = useRef<number | null>(null);
+  const loopControlRef = useRef<{ start: () => void; stop: () => void } | null>(null);
   const nodeMeshesRef = useRef<Map<string, THREE.Mesh>>(new Map());
   const simulationNodesRef = useRef<SimulationNode[]>([]);
   const isFlyingRef = useRef(false);
@@ -141,6 +144,13 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
   const zoom2dRef = useRef<number>(1);
   const isDragging2dRef = useRef(false);
   const lastMouse2dRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  // Park the 3D render loop while the app is hidden; the GL effect installs
+  // idempotent start/stop controls and this only flips them.
+  useAppVisibility((hidden) => {
+    if (hidden) loopControlRef.current?.stop();
+    else loopControlRef.current?.start();
+  });
 
   // Initial WebGL capability check
   useEffect(() => {
@@ -175,6 +185,11 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
   useEffect(() => {
     loadGraph();
   }, [loadGraph]);
+
+  // Renderer-memory marker: node count drives sphere count and geometry.
+  useEffect(() => {
+    memMark('graph:nodes', data.nodes.length);
+  }, [data.nodes.length]);
 
   // Compute 3D physics / layout simulation
   useEffect(() => {
@@ -310,6 +325,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       container.replaceChildren();
       container.appendChild(renderer.domElement);
       rendererRef.current = renderer;
+      memMark('gl', 'create');
     } catch {
       disposeSceneGraph(scene);
       sceneRef.current = null;
@@ -446,7 +462,14 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     window.addEventListener('resize', handleResize);
 
     // 10. Animation Loop
-    let isRunning = true;
+    let isRunning = false;
+    const stopLoop = () => {
+      isRunning = false;
+      if (animFrameIdRef.current !== null) {
+        cancelAnimationFrame(animFrameIdRef.current);
+        animFrameIdRef.current = null;
+      }
+    };
     const animate = () => {
       if (!isRunning) return;
       animFrameIdRef.current = requestAnimationFrame(animate);
@@ -463,14 +486,20 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       controls.update();
       renderer.render(scene, camera);
     };
-    animate();
+    const startLoop = () => {
+      if (isRunning) return;
+      isRunning = true;
+      animate();
+    };
+
+    loopControlRef.current = { start: startLoop, stop: stopLoop };
+    if (typeof document === 'undefined' || document.visibilityState !== 'hidden') {
+      startLoop();
+    }
 
     return () => {
-      isRunning = false;
-      if (animFrameIdRef.current !== null) {
-        cancelAnimationFrame(animFrameIdRef.current);
-        animFrameIdRef.current = null;
-      }
+      stopLoop();
+      loopControlRef.current = null;
       window.removeEventListener('resize', handleResize);
       renderer.domElement.removeEventListener('pointerdown', handlePointerDown);
       renderer.domElement.removeEventListener('pointerup', handlePointerUp);
@@ -483,6 +512,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       sceneRef.current = null;
       cameraRef.current = null;
       rendererRef.current = null;
+      memMark('gl', 'dispose');
       disposeGraphRenderer(renderer);
       container.replaceChildren();
     };

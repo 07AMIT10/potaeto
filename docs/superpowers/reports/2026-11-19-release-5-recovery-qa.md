@@ -107,14 +107,17 @@ with `adb install --user 0 -r` to preserve data and force-stopped at the end of 
 | Camera permission prompt, live viewfinder, snap/analyze | PASS |
 | Upload twice (including a 4032×3024 image) | PASS, no restart |
 | Hardware badge with fresh telemetry plus old command error | PASS (`Connected`, error still shown) |
-| Logcat | No app JS exceptions; no renderer OOM after fixes |
+| Logcat | No app JS exceptions; no app-process restart (renderer not sampled) |
 
 Upload memory observed during the stress pass: **host-process** PSS rose from ~294 MB before the
-picker to ~397 MB after two decodes, then returned to ~286 MB after the HUD closed. The app PID
-stayed the same across both picker selections. The WebView renderer is a separate sandboxed
-process and was not sampled by `dumpsys meminfo <package>`; the evidence supports "the app process
-was not restarted", not a renderer-memory ceiling. The residual hardening plan adds host+renderer
-PMF sampling before claiming a reduction.
+picker to ~397 MB after two decodes, then returned to ~286 MB after the HUD closed. These numbers
+come from `dumpsys meminfo <package>`, which reports only the app host process. The WebView
+renderer is a separate sandboxed process and was **not sampled**; the evidence supports "the app
+process was not restarted", not a renderer-memory ceiling. Renderer memory, PMF caps, and the
+pre-change baseline are defined in
+[`docs/runbooks/renderer-memory-protocol.md`](../../runbooks/renderer-memory-protocol.md) and
+measured by `scripts/qa-webview-mem.sh`. No renderer reduction is claimed until the two post-fix
+runs in that protocol are recorded.
 
 ## 7. Defects found during QA and fixed
 
@@ -128,7 +131,7 @@ PMF sampling before claiming a reduction.
 | Screen-capture denial submitted a blank 1×1 frame | Explicit `ScreenCaptureUnavailableError`; UI message |
 | No camera permission in the APK | `CAMERA` + optional camera features; runtime prompt verified |
 | No image upload | Object-URL preview, deferred decode, 1600 px/JPEG 85 payload |
-| WebView renderer killed during upload | Bounded decode, state release, camera cleanup, graph disposal, DPR cap, largeHeap |
+| WebView renderer OOM during upload (renderer never measured; the app process survived) | Host-process evidence only. P0 adds bounded preview, visibility/camera cleanup, gaze throttling, and a host+renderer protocol; renderer memory is unproven until that protocol runs. `largeHeap` is not a renderer mitigation. |
 | Voice engine label never appeared | `expose_headers` on core and, critically, the voice worker behind Caddy |
 | Cron enable/disable switch untappable | 44×44 CSS px target + explicit Enable/Disable fallback |
 | Memory header clipped at 384 px | Stacked mobile header; Nodes/reload fully visible |
@@ -174,7 +177,9 @@ implementation exists only under `legacy/`.
    a 48 MP decode and two picker selections without an app-process restart. Those memory numbers
    were host-process only; the WebView renderer was not measured. Android may still reclaim a
    WebView under sustained system pressure. The residual hardening cycle adds renderer sampling and
-   bounded preview/lifecycle fixes before making a stronger claim.
+   bounded preview/lifecycle fixes before making a stronger claim. See
+   [`docs/runbooks/renderer-memory-protocol.md`](../../runbooks/renderer-memory-protocol.md):
+   one pre-change baseline plus two post-fix real-device runs, host and renderer PMF, and fixed caps.
 4. **Cosmetic:** the HUD `<video>` briefly exposes an “Unable to play media” accessibility node
    before playback starts, while the track is already live. No functional impact.
 

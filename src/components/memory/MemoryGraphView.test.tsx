@@ -74,10 +74,17 @@ vi.mock('@/components/providers/CoreProvider', () => ({
   }),
 }));
 
+const markerMocks = vi.hoisted(() => ({ memMark: vi.fn() }));
+
+vi.mock('@/lib/perf/mem-markers', () => ({
+  memMark: markerMocks.memMark,
+}));
+
 beforeEach(() => {
   mocks.getMemoryGraph.mockReset();
   mocks.retractMemory.mockReset();
   mocks.restoreMemory.mockReset();
+  markerMocks.memMark.mockReset();
 
   mocks.getMemoryGraph.mockResolvedValue({ ...mockGraphData });
   mocks.retractMemory.mockResolvedValue(undefined);
@@ -109,6 +116,17 @@ afterEach(() => {
 });
 
 describe('MemoryGraphView', () => {
+  it('marks the graph node count when data arrives', async () => {
+    render(<MemoryGraphView />);
+
+    await waitFor(() =>
+      expect(markerMocks.memMark).toHaveBeenCalledWith(
+        'graph:nodes',
+        mockGraphData.nodes.length,
+      ),
+    );
+  });
+
   it('renders graph header with node and link counts', async () => {
     render(<MemoryGraphView />);
 
