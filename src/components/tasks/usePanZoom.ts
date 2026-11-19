@@ -8,6 +8,7 @@
  */
 
 import type { WorkflowNode } from '@/lib/workflow/types';
+import { isFinitePosition } from '@/lib/workflow/layout';
 
 export interface ViewTransform {
   x: number;
@@ -48,10 +49,14 @@ export function fitView(
   let maxX = 0;
   let maxY = 0;
   for (const node of nodes) {
-    minX = Math.min(minX, node.position.x);
-    minY = Math.min(minY, node.position.y);
-    maxX = Math.max(maxX, node.position.x + NODE_WIDTH);
-    maxY = Math.max(maxY, node.position.y + NODE_HEIGHT);
+    // A raw API-shaped node may have no position at all; skip it rather than
+    // poisoning the bounds (and the resulting transform) with NaN.
+    if (!isFinitePosition(node?.position)) continue;
+    const { x, y } = node.position;
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x + NODE_WIDTH);
+    maxY = Math.max(maxY, y + NODE_HEIGHT);
   }
 
   const graphWidth = Math.max(NODE_WIDTH, maxX - minX);

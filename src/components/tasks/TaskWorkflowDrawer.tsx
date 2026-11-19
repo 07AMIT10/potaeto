@@ -19,6 +19,7 @@ import type {
 } from '@/lib/core/types';
 import { coreBaseUrl, useCore } from '@/components/providers/CoreProvider';
 import type { WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
+import { normalizeDag } from '@/lib/workflow/layout';
 import { CronsTab } from './tabs/CronsTab';
 import { DagTab } from './tabs/DagTab';
 import { SwarmsTab } from './tabs/SwarmsTab';
@@ -144,8 +145,12 @@ export function TaskWorkflowDrawer({
   }, []);
 
   const applyDagDefinition = useCallback((definition: DagWorkflowDefinition | null) => {
-    setDagNodes(definition?.dag?.nodes ?? []);
-    setDagEdges(definition?.dag?.edges ?? []);
+    // Stored definitions may come straight from `POST /v1/workflows/dag`, which
+    // accepts nodes without `position`; normalize at the load boundary so the
+    // canvas, drag math, and edge math always have finite coordinates.
+    const { nodes, edges } = normalizeDag(definition?.dag);
+    setDagNodes(nodes);
+    setDagEdges(edges);
   }, []);
 
   /** Explicit definition switch: reset the previous run and load its canvas. */
@@ -428,8 +433,9 @@ export function TaskWorkflowDrawer({
   useEffect(() => {
     if (dagRunningRef.current) return;
     const definition = dagDefinitions.find((item) => item.id === activeDagIdRef.current) ?? null;
-    setDagNodes(definition?.dag?.nodes ?? []);
-    setDagEdges(definition?.dag?.edges ?? []);
+    const { nodes, edges } = normalizeDag(definition?.dag);
+    setDagNodes(nodes);
+    setDagEdges(edges);
   }, [dagDefinitions]);
 
   // Once a run reaches a terminal state, drop its stream.
