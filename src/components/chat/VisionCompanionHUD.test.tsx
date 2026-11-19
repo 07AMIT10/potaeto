@@ -1,6 +1,6 @@
 import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { VisionCompanionHUD, VISION_UPLOAD_PENDING_KEY } from './VisionCompanionHUD';
 import { captureScreen } from '@/lib/vision/screen';
 import { MAX_UPLOAD_BYTES } from '@/lib/vision/image';
@@ -110,8 +110,22 @@ function installCanvasMock(dataUrl = 'data:image/jpeg;base64,VVBMT0FERUQ=') {
   return { drawImage, toDataURL };
 }
 
+function setVisibility(state: DocumentVisibilityState) {
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => state,
+  });
+  act(() => {
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+}
+
 function installCameraMock(devices: MediaDeviceInfo[] = []) {
-  const track = { stop: vi.fn() };
+  const track = {
+    stop: vi.fn(),
+    onended: null as ((event: Event) => void) | null,
+    onmute: null as ((event: Event) => void) | null,
+  };
   const stream = {
     active: true,
     getTracks: () => [track],
@@ -162,6 +176,7 @@ describe('VisionCompanionHUD', () => {
       // @ts-expect-error test cleanup of an optional browser API
       delete navigator.mediaDevices;
     }
+    delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState;
     if (originalCreateObjectURL) {
       Object.defineProperty(URL, 'createObjectURL', originalCreateObjectURL);
     } else {
@@ -584,6 +599,102 @@ describe('VisionCompanionHUD', () => {
     expect(revoke).toHaveBeenCalledWith(preview.getAttribute('src'));
     expect(track.stop).toHaveBeenCalled();
     expect(video.srcObject).toBeNull();
+  });
+
+  it('stops the camera and clears srcObject before opening the system picker', async () => {
+    const { track, stream } = installCameraMock();
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+    const video = screen.getByTestId('hud-video-element') as HTMLVideoElement;
+    await waitFor(() => expect(video.srcObject).toBe(stream));
+
+    fireEvent.click(screen.getByText(/Upload image/i));
+
+    expect(track.stop).toHaveBeenCalled();
+    expect(video.srcObject).toBeNull();
+  });
+
+  it('stops the camera on hide and resumes it on visible when no file is selected', async () => {
+    const { getUserMedia, stream } = installCameraMock();
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+    const video = screen.getByTestId('hud-video-element') as HTMLVideoElement;
+    await waitFor(() => expect(video.srcObject).toBe(stream));
+
+    setVisibility('hidden');
+    await waitFor(() => expect(video.srcObject).toBeNull());
+
+    setVisibility('visible');
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
+  });
+
+  it('does not restart the camera while an uploaded file is selected', async () => {
+    const { getUserMedia } = installCameraMock();
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile()] },
+    });
+    await screen.findByTestId('upload-preview');
+
+    setVisibility('hidden');
+    setVisibility('visible');
+
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+  });
+
+  it('marks the camera off when the media track ends', async () => {
+    const { track, stream } = installCameraMock();
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+    const video = screen.getByTestId('hud-video-element') as HTMLVideoElement;
+    await waitFor(() => expect(video.srcObject).toBe(stream));
+
+    const status = screen.getByTestId('hud-camera-status');
+    expect(status).toHaveAttribute('aria-label', 'Camera live');
+
+    act(() => track.onended?.(new Event('ended')));
+
+    expect(track.stop).toHaveBeenCalled();
+    expect(status).toHaveAttribute('aria-label', 'Camera off');
+  });
+
+  it('resumes the camera on window focus after a cancelled picker', async () => {
+    const { getUserMedia } = installCameraMock();
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(1));
+
+    fireEvent.click(screen.getByText(/Upload image/i));
+    act(() => {
+      window.dispatchEvent(new Event('focus'));
+    });
+
+    await waitFor(() => expect(getUserMedia).toHaveBeenCalledTimes(2));
+  });
+
+  it('releases the preview image on hide but keeps the selected file', async () => {
+    installCameraMock();
+    installFetch();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile()] },
+    });
+    await screen.findByTestId('upload-preview');
+
+    setVisibility('hidden');
+
+    await waitFor(() => expect(screen.queryByTestId('upload-preview')).toBeNull());
+    expect(screen.getByText(/Analyze uploaded image/i)).toBeDefined();
   });
 
   it('flags a pending picker and clears it when a selection arrives', async () => {

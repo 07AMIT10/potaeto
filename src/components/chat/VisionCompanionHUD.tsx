@@ -13,6 +13,7 @@ import {
 } from '@/lib/vision/image';
 import { CoreClient } from '@/lib/core/client';
 import type { VisionAnalyzeResult } from '@/lib/core/types';
+import { useAppVisibility } from '@/lib/platform/useAppVisibility';
 
 /** Survives a WebView renderer kill so the next mount can explain the failure. */
 export const VISION_UPLOAD_PENDING_KEY = 'potaeto_vision_upload_pending';
@@ -88,6 +89,9 @@ export function VisionCompanionHUD({
   const uploadOpRef = useRef(0);
   const uploadSelectionRef = useRef(0);
 
+  const { hidden } = useAppVisibility();
+  const [cameraResumeToken, setCameraResumeToken] = useState(0);
+
   const client = useMemo(() => new CoreClient(coreBaseUrl), [coreBaseUrl]);
 
   const [devices, setDevices] = useState<VideoDevice[]>([]);
@@ -126,6 +130,15 @@ export function VisionCompanionHUD({
     } catch {
       // Revoking is best-effort.
     }
+  }, []);
+
+  /** Stop the live camera stream and detach it from the <video>. */
+  const stopCamera = useCallback(() => {
+    cameraServiceRef.current?.stop();
+    if (videoRef.current?.srcObject) {
+      videoRef.current.srcObject = null;
+    }
+    setIsStreaming(false);
   }, []);
 
   /** Drop the selected file and its preview (keeps any visible error). */
@@ -214,11 +227,10 @@ export function VisionCompanionHUD({
     };
   }, [isOpen, selectedDeviceId]);
 
-  // Start camera stream when open
+  // Start camera stream when open, visible, and no upload replaces the view.
   useEffect(() => {
-    if (!isOpen) {
-      cameraServiceRef.current?.stop();
-      setIsStreaming(false);
+    if (!isOpen || hidden || uploadFile) {
+      stopCamera();
       return;
     }
 
@@ -231,14 +243,20 @@ export function VisionCompanionHUD({
           deviceId: selectedDeviceId || undefined,
         });
         if (isCancelled) {
-          // The HUD closed while getUserMedia was pending: release it ourselves.
+          // The HUD closed, hid, or an upload replaced the view while
+          // getUserMedia was pending: release the stream ourselves.
           stream?.getTracks().forEach((track) => track.stop());
           return;
         }
         if (videoRef.current && stream) {
-          attachedVideo = videoRef.current;
-          attachedVideo.srcObject = stream;
-          attachedVideo.play().catch(() => {});
+          for (const track of stream.getTracks()) {
+            track.onended = () => stopCamera();
+            track.onmute = () => setIsStreaming(false);
+          }
+          const video = videoRef.current;
+          attachedVideo = video;
+          video.srcObject = stream;
+          video.play().catch(() => {});
           setIsStreaming(true);
         }
       } catch (err: unknown) {
@@ -253,13 +271,29 @@ export function VisionCompanionHUD({
 
     return () => {
       isCancelled = true;
-      cameraServiceRef.current?.stop();
-      if (attachedVideo) {
-        attachedVideo.srcObject = null;
-      }
-      setIsStreaming(false);
+      stopCamera();
+      // React detaches refs before passive cleanup on unmount, so detach the
+      // element captured while it was still live.
+      if (attachedVideo) attachedVideo.srcObject = null;
     };
-  }, [isOpen, selectedDeviceId]);
+  }, [isOpen, selectedDeviceId, hidden, uploadFile, cameraResumeToken, stopCamera]);
+
+  // The system picker may be cancelled without a visibilitychange event; in
+  // that case the viewfinder would stay black, so focus is a resume fallback.
+  useEffect(() => {
+    if (!isOpen) return;
+    const onFocus = () => setCameraResumeToken((value) => value + 1);
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [isOpen]);
+
+  // Drop the decoded preview while the app is hidden. The File stays selected
+  // so the upload is still there when the user comes back.
+  useEffect(() => {
+    if (!isOpen || !hidden) return;
+    releasePreviewUrl();
+    setUploadPreview(null);
+  }, [isOpen, hidden, releasePreviewUrl]);
 
   // Poll sensor telemetry through the authenticated client (cookie or bearer).
   useEffect(() => {
@@ -481,6 +515,12 @@ export function VisionCompanionHUD({
   };
 
   const openUploadPicker = () => {
+    // The preview and camera are not needed while the system picker owns the
+    // screen, and holding them through a background transition is what pushes
+    // the WebView toward a renderer kill.
+    releasePreviewUrl();
+    setUploadPreview(null);
+    stopCamera();
     // Best-effort breadcrumb for the next launch if the renderer is killed
     // while the system picker is in the foreground. This cannot prevent the
     // OS from killing the process.
@@ -514,7 +554,12 @@ export function VisionCompanionHUD({
         className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10 bg-white/5 backdrop-blur-md"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span className="flex h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400 animate-pulse" />
+          <span
+            data-testid="hud-camera-status"
+            role="img"
+            aria-label={isStreaming ? 'Camera live' : 'Camera off'}
+            className="flex h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400 animate-pulse"
+          />
           <span
             data-testid="vision-hud-title"
             title="Vision HUD"
