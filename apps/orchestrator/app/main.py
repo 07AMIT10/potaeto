@@ -15,6 +15,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.agent.factory import build_agent_loop, build_tool_registry, choices_from_state
 from app.agent.loop import TurnQueue
+from app.agent.runner import build_subagent_runner
 from app.agent.swarm import SwarmCoordinator
 from app.agent.tasks import TaskEngine
 from app.api.admin import router as admin_router
@@ -68,18 +69,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await _initialize_agent_state(app)
-        if getattr(app.state, "task_engine", None) is None or app.state.task_engine.conn != app.state.db:
-            app.state.task_engine = TaskEngine(app.state.db, swarm_coordinator=app.state.swarm_coordinator)
+        app.state.task_engine = _build_task_engine(app)
         app.state.task_engine.recover_orphans()
         index_task = _start_memory_indexer(app)
         bot_task = None
         if settings.telegram.enabled:
             bot_task = _start_telegram_bot(app)
         runner_task = _start_job_runner(app) if settings.scheduler_enabled else None
+        # Recovered/queued tasks are claimed by the same background-worker
+        # switch as cron: production runs it, one-off CLI/tests do not.
+        task_poller = (
+            asyncio.create_task(
+                app.state.task_engine.run_poller(), name="task-poller"
+            )
+            if settings.scheduler_enabled
+            else None
+        )
         robot_bridge, robot_task = _start_robot_bridge(app)
         try:
             yield
         finally:
+            if task_poller is not None:
+                task_poller.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task_poller
             if robot_task is not None:
                 robot_task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -245,12 +258,49 @@ def _start_telegram_bot(app: FastAPI) -> asyncio.Task | None:
             queue=state.turn_queue,
             max_tokens=state.settings.max_output_tokens,
             settings=state.settings,
+            task_engine=getattr(state, "task_engine", None),
         ),
         set(state.settings.telegram.allowed_chat_ids),
     )
     state.telegram_bot = bot
     logger.info("telegram: bot started")
     return asyncio.create_task(bot.run_forever(), name="telegram-bot")
+
+
+def _build_task_engine(app: FastAPI) -> TaskEngine:
+    """Build the shared task engine with the live provider and tool registry.
+
+    Goal tasks need the active provider/model; DAG subagent nodes reuse the same
+    real runner through the swarm coordinator. When no provider is configured,
+    both paths fail loudly instead of simulating work.
+    """
+    state = app.state
+    choices = choices_from_state(state)
+    provider = build_provider(choices) if choices else None
+    subagent_runner = (
+        build_subagent_runner(
+            state.db,
+            provider=provider,
+            model=state.model,
+            settings=state.settings,
+        )
+        if provider is not None
+        else None
+    )
+    state.swarm_runner = subagent_runner
+    state.swarm_coordinator.runner = subagent_runner
+    return TaskEngine(
+        state.db,
+        swarm_coordinator=state.swarm_coordinator,
+        registry=build_tool_registry(
+            state.db, memory_scope=state.settings.memory_scope
+        ),
+        provider=provider,
+        model=state.model,
+        settings=state.settings,
+        subagent_runner=subagent_runner,
+        notifier=_telegram_notify(app),
+    )
 
 
 def _build_job_runner(app: FastAPI) -> JobRunner:
@@ -282,26 +332,38 @@ def _start_job_runner(app: FastAPI) -> asyncio.Task:
 
 
 def _telegram_notify(app: FastAPI) -> Notify | None:
-    """Send `notify` steps to the allowlisted Telegram chats, when configured."""
+    """Send notifications to the allowlisted Telegram chats, when configured."""
+    if getattr(app.state, "notify_ready", False):
+        return app.state.notify_fn
     telegram = app.state.settings.telegram
-    if not telegram.enabled:
-        return None
-    client = TelegramClient(telegram.bot_token)
-    app.state.job_notify_client = client
-    chat_ids = tuple(telegram.allowed_chat_ids)
+    notify: Notify | None = None
+    if telegram.enabled:
+        client = TelegramClient(telegram.bot_token)
+        app.state.job_notify_client = client
+        chat_ids = tuple(telegram.allowed_chat_ids)
 
-    async def notify(text: str) -> None:
-        # Chunk at Telegram's UTF-16 limit and keep one bad chat from
-        # suppressing delivery to the remaining chats.
-        await send_notification(client.send_message, chat_ids, text)
+        async def send(text: str) -> None:
+            # Chunk at Telegram's UTF-16 limit and keep one bad chat from
+            # suppressing delivery to the remaining chats.
+            await send_notification(client.send_message, chat_ids, text)
 
+        notify = send
+    app.state.notify_fn = notify
+    app.state.notify_ready = True
     return notify
 
 
 async def _close_job_notifier(app: FastAPI) -> None:
     client = getattr(app.state, "job_notify_client", None)
-    if client is not None:
-        await client.aclose()
+    if client is None:
+        return
+    aclose = getattr(client, "aclose", None)
+    if callable(aclose):
+        await aclose()
+        return
+    close = getattr(client, "close", None)
+    if callable(close):
+        close()
 
 
 async def _close_telegram_bot(app: FastAPI) -> None:

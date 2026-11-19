@@ -82,6 +82,17 @@ from app.tools.vision import (
 # Test Helpers and Mocks
 # ---------------------------------------------------------------------------
 
+def _fake_subagent_runner(profile, scratch_dir, context_vars):
+    """Deterministic test executor; production requires a real runner."""
+    return {
+        "subagent_role": profile.role,
+        "status": "completed",
+        "executive_summary": f"Executed {profile.role} directive",
+        "key_findings": ["test evidence"],
+        "outputs": {"result": "done"},
+    }
+
+
 class MockTransportBridge:
     """Mock bridge simulating either USB CDC or BLE NUS transport."""
 
@@ -209,7 +220,9 @@ async def test_release5_e2e_full_chain_telemetry_vision_tool_dag_memory(api_db, 
 
     # Step 5: Autonomous Task DAG Workflow
     swarm = SwarmCoordinator()
-    engine = TaskEngine(api_db, swarm_coordinator=swarm)
+    engine = TaskEngine(
+        api_db, swarm_coordinator=swarm, subagent_runner=_fake_subagent_runner
+    )
 
     pipeline_dag = {
         "nodes": [
@@ -356,7 +369,9 @@ async def test_release5_security_controls_screen_capture_and_approval_gate(api_d
     assert approval_id is not None
 
     # 4. DAG with Approval Gate - Approved Path
-    engine = TaskEngine(api_db, approval_repo=approval_repo)
+    engine = TaskEngine(
+        api_db, approval_repo=approval_repo, subagent_runner=_fake_subagent_runner
+    )
     dag_with_gate = {
         "nodes": [
             {"id": "step_prep", "type": "trigger", "label": "Prep"},

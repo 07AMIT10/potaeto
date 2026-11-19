@@ -67,6 +67,7 @@ class AgentEvent:
     type: AgentEventType
     data: dict[str, Any] = field(default_factory=dict)
 
+
     @classmethod
     def token(cls, text: str) -> AgentEvent:
         return cls("token", {"text": text})
@@ -99,6 +100,19 @@ class AgentEvent:
     @classmethod
     def error(cls, code: str, message: str) -> AgentEvent:
         return cls("error", {"code": code, "message": message})
+
+
+@dataclass
+class AgentSessionResult:
+    """Outcome of one bounded, non-conversational tool session.
+
+    Used by background tasks: the loop still owns tool execution and usage
+    accounting, but nothing is appended to a chat conversation.
+    """
+
+    text: str
+    transcript: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] = field(default_factory=dict)
 
 
 class TurnQueue:
@@ -235,6 +249,7 @@ class AgentLoop:
         context_budget: int | None = None,
         memory_scope: str = "global",
         approval_repo: ApprovalRepo | None = None,
+        task_engine: Any = None,
     ) -> None:
         self.db = db
         self.provider = provider
@@ -245,6 +260,7 @@ class AgentLoop:
         # The scope must be known before the tools are built: a bare
         # ``memory_search`` call must see the same project nodes as context.
         self.memory_scope = memory_scope
+        self.task_engine = task_engine
         if isinstance(tools, ToolRegistry):
             self.registry = tools
             if self.registry.approval_repo is None:
@@ -256,7 +272,9 @@ class AgentLoop:
                 from app.agent.factory import build_tool_registry
 
                 self.registry = build_tool_registry(
-                    db, memory_scope=self.memory_scope
+                    db,
+                    memory_scope=self.memory_scope,
+                    task_engine=self.task_engine,
                 )
                 # Keep an injected approval repo authoritative (tests and hosts
                 # may supply their own); otherwise the factory's repo stands.
@@ -323,6 +341,151 @@ class AgentLoop:
             ):
                 yield event
 
+    async def run_session(
+        self,
+        *,
+        system_prompt: str,
+        user_message: str,
+        max_turns: int = 6,
+        user_id: str = "local-user",
+        entity_id: str = "",
+        conversation_id: str = "task-agent",
+    ) -> AgentSessionResult:
+        """Run one bounded tool session without touching any conversation.
+
+        This is the background-task entry point: a fresh ``AgentLoop`` is bound
+        to a task-specific registry and prompt, the model may call tools for at
+        most ``max_turns`` rounds, and the final assistant text is returned as
+        the report. Provider failures raise; they never degrade into a fake
+        summary. Tool failures stay in the transcript as structured evidence.
+        """
+        started = time.perf_counter()
+        messages = [
+            ChatMessage(role="system", content=system_prompt),
+            ChatMessage(role="user", content=user_message),
+        ]
+        transcript: list[dict[str, Any]] = []
+        usage_totals: dict[str, Any] = {
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cost": 0.0,
+            "allowance": {},
+        }
+        tool_schemas = self._tool_schemas() if self.tools_enabled else None
+        final_text = ""
+        turns = 0
+        tool_call_count = 0
+
+        for turn in range(max_turns + 1):
+            turns = turn + 1
+            request = ChatRequest(
+                model=self.model,
+                messages=messages,
+                tools=tool_schemas,
+                max_tokens=self.max_tokens,
+            )
+            turn_text: list[str] = []
+            tool_deltas: dict[int, dict[str, Any]] = {}
+            error_event: StreamEvent | None = None
+
+            async for event in self.provider.stream_chat(request):
+                if event.type == "token":
+                    turn_text.append(event.text or "")
+                elif event.type == "tool_call_delta":
+                    index = event.index if event.index is not None else 0
+                    acc = tool_deltas.setdefault(
+                        index, {"id": None, "name": None, "args": ""}
+                    )
+                    if event.id is not None:
+                        acc["id"] = event.id
+                    if event.name is not None:
+                        acc["name"] = event.name
+                    if event.args is not None:
+                        acc["args"] = event.args
+                elif event.type == "done":
+                    if event.usage is not None:
+                        tokens_in, tokens_out, cost, allowance = normalize_usage(
+                            event.usage
+                        )
+                        usage_totals["prompt_tokens"] += tokens_in
+                        usage_totals["completion_tokens"] += tokens_out
+                        usage_totals["cost"] += cost
+                        if allowance:
+                            usage_totals["allowance"] = allowance
+                    break
+                elif event.type == "error":
+                    error_event = event
+                    break
+
+            if error_event is not None:
+                raise RuntimeError(
+                    f"{error_event.code or 'provider_error'}: "
+                    f"{error_event.message or 'provider error'}"
+                )
+
+            if turn_text:
+                transcript.append({"type": "assistant", "text": "".join(turn_text)})
+
+            tool_calls = self._complete_tool_calls(tool_deltas)
+            if tool_calls and turn < max_turns:
+                messages.append(self._assistant_tool_message(tool_calls))
+                for call in tool_calls:
+                    transcript.append(
+                        {
+                            "type": "tool_call",
+                            "id": call["id"],
+                            "name": call["name"],
+                            "arguments": call["arguments"],
+                        }
+                    )
+                    result = await self._execute_tool(
+                        call["name"],
+                        call["arguments"],
+                        user_id=user_id,
+                        entity_id=entity_id,
+                        conversation_id=conversation_id,
+                        message_id=None,
+                    )
+                    transcript.append(
+                        {
+                            "type": "tool_result",
+                            "id": call["id"],
+                            "name": call["name"],
+                            "result": result,
+                        }
+                    )
+                    tool_call_count += 1
+                    messages.append(
+                        ChatMessage(
+                            role="tool",
+                            content=_cap_tool_result(result),
+                            tool_call_id=call["id"],
+                        )
+                    )
+                    messages = self._fit_messages(messages, self._char_budget())
+                continue
+
+            final_text = "".join(turn_text).strip()
+            break
+
+        if not final_text:
+            raise RuntimeError(
+                "agent produced no report text within the tool-turn limit"
+            )
+
+        usage = {
+            "prompt_tokens": usage_totals["prompt_tokens"],
+            "completion_tokens": usage_totals["completion_tokens"],
+            "cost": round(usage_totals["cost"], 6),
+            "allowance": usage_totals["allowance"],
+            "turns": turns,
+            "tool_calls": tool_call_count,
+            "provider": self._provider_name(),
+            "model": self.model or "unknown",
+        }
+        self._record_usage(usage_totals, started, success=True, task_type="task")
+        return AgentSessionResult(text=final_text, transcript=transcript, usage=usage)
+
     async def _run_turn(
         self,
         conversation_id: str,
@@ -351,6 +514,7 @@ class AgentLoop:
             user_message,
             tools_enabled=self.tools_enabled,
             voice_mode=voice_mode,
+            tool_names=set(self.tools),
         )
         chat_messages = [ChatMessage(role=m.role, content=m.content) for m in context]
 
@@ -524,6 +688,7 @@ class AgentLoop:
         started: float,
         *,
         success: bool = True,
+        task_type: str = "chat",
     ) -> None:
         """Persist provider usage for budget/allowance accounting."""
         tokens_in, tokens_out, cost, allowance = normalize_usage(usage)
@@ -531,6 +696,7 @@ class AgentLoop:
             self.usage.record(
                 self._provider_name(),
                 self.model or "unknown",
+                task_type=task_type,
                 tokens_in=tokens_in,
                 tokens_out=tokens_out,
                 cost=cost,

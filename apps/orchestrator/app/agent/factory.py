@@ -30,7 +30,11 @@ from app.tools.vision import VisionTools
 
 
 def build_tool_registry(
-    db: sqlite3.Connection, *, memory_scope: str = "global"
+    db: sqlite3.Connection,
+    *,
+    memory_scope: str = "global",
+    allowed: set[str] | None = None,
+    task_engine: Any = None,
 ) -> ToolRegistry:
     """Build the standard agent tool set for a connection and memory scope.
 
@@ -39,19 +43,27 @@ def build_tool_registry(
     embodiment, vision, and the sandboxed `run_command` (approval-gated). The
     approval repo is bound to the same connection, so a scheduled tool call is
     governed exactly like a chat tool call.
+
+    ``allowed`` restricts the result to a read-only profile's allowlist. When a
+    ``task_engine`` is supplied, the background-task tools are registered too;
+    without one they are omitted rather than advertised and failing.
     """
-    return ToolRegistry.from_tool_map(
-        {
-            **MemoryTools(db, default_scope=memory_scope).as_tool_map(),
-            **MonitorTools(db).as_tool_map(),
-            **LensResearchTools().as_tool_map(),
-            **ArduinoTools().as_tool_map(),
-            **RobotTools().as_tool_map(),
-            **VisionTools().as_tool_map(),
-            "run_command": run_command,
-        },
-        approval_repo=ApprovalRepo(db),
-    )
+    tools: dict[str, Any] = {
+        **MemoryTools(db, default_scope=memory_scope).as_tool_map(),
+        **MonitorTools(db).as_tool_map(),
+        **LensResearchTools().as_tool_map(),
+        **ArduinoTools().as_tool_map(),
+        **RobotTools().as_tool_map(),
+        **VisionTools().as_tool_map(),
+        "run_command": run_command,
+    }
+    if task_engine is not None:
+        from app.tools.tasks import TaskTools
+
+        tools.update(TaskTools(task_engine).as_tool_map())
+    if allowed is not None:
+        tools = {name: fn for name, fn in tools.items() if name in allowed}
+    return ToolRegistry.from_tool_map(tools, approval_repo=ApprovalRepo(db))
 
 
 def choices_from_state(state: Any) -> list[ProviderChoice]:
@@ -81,6 +93,7 @@ def build_agent_loop(
     queue: TurnQueue | None = None,
     max_tokens: int | None = None,
     settings: Settings | None = None,
+    task_engine: Any = None,
 ) -> AgentLoop:
     """Construct a loop for the selected model, honoring its catalog entry."""
     if not choices:
@@ -102,4 +115,5 @@ def build_agent_loop(
         context_budget=context_budget,
         memory_scope=resolved.memory_scope,
         supports_tools=None if info is None else info.supports_tools,
+        task_engine=task_engine,
     )

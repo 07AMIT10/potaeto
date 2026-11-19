@@ -220,11 +220,15 @@ class SwarmCoordinator:
         max_concurrency: int = DEFAULT_SUBAGENT_CONCURRENCY,
         profiles: dict[str, SubagentProfile] | None = None,
         scratch_base: str = "/tmp/potaeto-scratch",
+        runner: Callable[[SubagentProfile, Path, dict[str, Any]], Any] | None = None,
     ) -> None:
         self.max_concurrency = max_concurrency
         self.semaphore = asyncio.Semaphore(max_concurrency)
         self.profiles = dict(profiles or DEFAULT_PROFILES)
         self.scratch_base = scratch_base
+        #: Default executor for subagents. ``None`` means spawning is refused:
+        #: a subagent may never "complete" with canned output.
+        self.runner = runner
         self._active_instances: dict[str, dict[str, Any]] = {}
         self._lock = asyncio.Lock()
 
@@ -255,7 +259,18 @@ class SwarmCoordinator:
         timeout_sec: float | None = None,
         runner_fn: Callable[[SubagentProfile, Path, dict[str, Any]], Any] | None = None,
     ) -> DelegationArtifact:
-        """Spawn a subagent to execute an instruction within bounded host concurrency."""
+        """Spawn a subagent to execute an instruction within bounded host concurrency.
+
+        A ``runner_fn`` (or the coordinator's default ``runner``) is mandatory.
+        Without one the coordinator refuses to spawn instead of returning a
+        fabricated "completed" artifact.
+        """
+        effective_runner = runner_fn or self.runner
+        if effective_runner is None:
+            raise RuntimeError(
+                "subagent runner is not configured; refusing to simulate execution"
+            )
+
         profile = self.profiles.get(role)
         if not profile:
             raise ValueError(f"Unknown subagent role: {role!r}. Allowed: {list(self.profiles.keys())}")
@@ -290,7 +305,7 @@ class SwarmCoordinator:
                         instruction=instruction,
                         scratch_dir=scratch_dir,
                         context_vars=context_variables or {},
-                        runner_fn=runner_fn,
+                        runner_fn=effective_runner,
                     ),
                     timeout=effective_timeout,
                 )
@@ -347,55 +362,30 @@ class SwarmCoordinator:
         instruction: str,
         scratch_dir: Path,
         context_vars: dict[str, Any],
-        runner_fn: Callable[[SubagentProfile, Path, dict[str, Any]], Any] | None,
+        runner_fn: Callable[[SubagentProfile, Path, dict[str, Any]], Any],
     ) -> DelegationArtifact:
-        """Internal worker executing custom runner or default simulated tool loop."""
+        """Internal worker executing the injected real runner."""
         start_time = time.time()
 
-        if runner_fn is not None:
-            raw_res = runner_fn(profile, scratch_dir, context_vars)
-            if asyncio.iscoroutine(raw_res):
-                raw_res = await raw_res
+        runner_vars = dict(context_vars)
+        runner_vars.setdefault("instruction", instruction)
+        raw_res = runner_fn(profile, scratch_dir, runner_vars)
+        if asyncio.iscoroutine(raw_res):
+            raw_res = await raw_res
 
-            if isinstance(raw_res, DelegationArtifact):
-                return raw_res
-            if isinstance(raw_res, dict):
-                return DelegationArtifact.from_dict(raw_res)
-
-            return ContextCompactor.compact(
-                task_id=task_id,
-                subagent_role=profile.role,
-                status="completed",
-                raw_text=str(raw_res),
-                resource_metrics={
-                    "turns": 1,
-                    "elapsed_seconds": round(time.time() - start_time, 2),
-                    "provider": profile.preferred_providers[0] if profile.preferred_providers else "local",
-                },
-            )
-
-        # Default subagent execution behavior when no custom runner is provided
-        elapsed = round(time.time() - start_time, 2)
-        summary = (
-            f"Executed directive for {profile.name}: {instruction[:80]}."
-            if len(instruction) > 80
-            else f"Executed directive for {profile.name}: {instruction}."
-        )
-        findings = [
-            f"Subagent {profile.role} initialized tools: {', '.join(profile.allowed_tools[:3])}",
-            f"Completed instructions adhering to {profile.name} safety constraints.",
-        ]
+        if isinstance(raw_res, DelegationArtifact):
+            return raw_res
+        if isinstance(raw_res, dict):
+            return DelegationArtifact.from_dict(raw_res)
 
         return ContextCompactor.compact(
             task_id=task_id,
             subagent_role=profile.role,
             status="completed",
-            raw_text=summary,
-            key_findings=findings,
-            outputs={"result": "success", "instruction_echo": instruction, "role": profile.role},
+            raw_text=str(raw_res),
             resource_metrics={
                 "turns": 1,
-                "elapsed_seconds": elapsed,
+                "elapsed_seconds": round(time.time() - start_time, 2),
                 "provider": profile.preferred_providers[0] if profile.preferred_providers else "local",
             },
         )

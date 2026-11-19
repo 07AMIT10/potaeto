@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import sqlite3
+from pathlib import Path
 from typing import Annotated, Any
 
 from fastapi import (
@@ -19,13 +20,18 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from app.agent.swarm import ContextCompactor, DelegationArtifact, SwarmCoordinator
-from app.agent.tasks import TaskEngine, TaskEvent
+from app.agent.swarm import SwarmCoordinator
+from app.agent.tasks import TaskEngine
 from app.auth.dependencies import AuthContext, get_db, require_device
-from app.db.repositories.tasks import TaskRepo, TaskStepRepo, WorkflowDefinitionRepo
+from app.db.repositories.tasks import (
+    TaskArtifactRepo,
+    TaskRepo,
+    TaskStepRepo,
+    WorkflowDefinitionRepo,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -38,10 +44,37 @@ def get_task_engine(
 ) -> TaskEngine:
     """Retrieve or construct the TaskEngine singleton from app state."""
     engine = getattr(request.app.state, "task_engine", None)
-    if engine is None or engine.conn != db:
-        swarm = getattr(request.app.state, "swarm_coordinator", None) or SwarmCoordinator()
-        engine = TaskEngine(db, swarm_coordinator=swarm)
-        request.app.state.task_engine = engine
+    if engine is not None and engine.conn == db:
+        return engine
+
+    state = request.app.state
+    swarm = getattr(state, "swarm_coordinator", None) or SwarmCoordinator()
+    provider = None
+    registry = None
+    try:
+        from app.agent.factory import build_tool_registry, choices_from_state
+        from app.providers.registry import build_provider
+
+        choices = choices_from_state(state)
+        provider = build_provider(choices) if choices else None
+        registry = build_tool_registry(
+            db, memory_scope=getattr(state.settings, "memory_scope", "global")
+        )
+    except Exception:  # noqa: BLE001 - the engine still fails goal tasks honestly
+        provider = None
+        registry = None
+
+    engine = TaskEngine(
+        db,
+        swarm_coordinator=swarm,
+        registry=registry,
+        provider=provider,
+        model=getattr(state, "model", "") or "",
+        settings=getattr(state, "settings", None),
+        subagent_runner=getattr(state, "swarm_runner", None),
+        notifier=getattr(state, "notify_fn", None),
+    )
+    state.task_engine = engine
     return engine
 
 
@@ -57,7 +90,10 @@ def get_swarm_coordinator(request: Request) -> SwarmCoordinator:
 # --- Request & Response Models ---
 
 class CreateTaskRequest(BaseModel):
-    title: str = Field(min_length=1)
+    title: str | None = None
+    goal: str | None = None
+    profile: str | None = None
+    autonomy: str = "read_only"
     workflow_id: str | None = None
     priority: int = Field(default=1, ge=0, le=2)
     metadata: dict[str, Any] = Field(default_factory=dict)
@@ -89,16 +125,43 @@ async def create_task(
     ctx: Annotated[AuthContext, Depends(require_device)],
     engine: Annotated[TaskEngine, Depends(get_task_engine)],
 ) -> dict[str, Any]:
-    """Create and enqueue a new asynchronous background task run."""
-    task = await engine.enqueue_task(
-        title=req.title,
-        workflow_id=req.workflow_id,
-        dag=req.dag,
-        inputs=req.inputs,
-        priority=req.priority,
-        metadata=req.metadata,
-        user_id=ctx.user_id,
-    )
+    """Create and enqueue a new asynchronous background task run.
+
+    ``goal`` and ``dag``/``workflow_id`` are mutually exclusive. A goal task is
+    one real read-only agent run; its title defaults to the first part of the
+    goal when omitted.
+    """
+    if req.goal and (req.dag or req.workflow_id):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="goal and dag/workflow_id are mutually exclusive",
+        )
+    title = (req.title or "").strip()
+    if not title:
+        if req.goal:
+            title = req.goal.strip()[:80]
+        elif req.workflow_id:
+            title = f"Execute: {req.workflow_id}"
+        else:
+            title = "Background task"
+
+    try:
+        task = await engine.enqueue_task(
+            title=title,
+            workflow_id=req.workflow_id,
+            dag=req.dag,
+            inputs=req.inputs,
+            priority=req.priority,
+            metadata=req.metadata,
+            user_id=ctx.user_id,
+            goal=req.goal,
+            profile=req.profile,
+            autonomy=req.autonomy,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)
+        ) from exc
     return task
 
 
@@ -119,12 +182,50 @@ def get_task(
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> dict[str, Any]:
-    """Fetch task run details and granular steps."""
+    """Fetch a task run with its plan-less v1 steps, artifacts, usage and result."""
     task = TaskRepo(db).get_task(task_id)
     if not task:
         raise HTTPException(status_code=404, detail=f"Task {task_id!r} not found")
     steps = TaskStepRepo(db).list_steps(task_id)
-    return {**task, "steps": steps}
+    artifacts = TaskArtifactRepo(db).list_artifacts(task_id)
+    return {**task, "steps": steps, "artifacts": artifacts}
+
+
+@router.get("/v1/tasks/{task_id}/artifacts")
+def list_task_artifacts(
+    task_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> list[dict[str, Any]]:
+    """List artifacts produced by a task (metadata only)."""
+    if TaskRepo(db).get_task(task_id) is None:
+        raise HTTPException(status_code=404, detail=f"Task {task_id!r} not found")
+    return TaskArtifactRepo(db).list_artifacts(task_id)
+
+
+@router.get("/v1/tasks/{task_id}/artifacts/{artifact_id}")
+def get_task_artifact(
+    task_id: str,
+    artifact_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> Response:
+    """Return one artifact's content with its stored media type."""
+    artifact = TaskArtifactRepo(db).get_artifact(task_id, artifact_id)
+    if artifact is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Artifact {artifact_id!r} not found for task {task_id!r}",
+        )
+    filename = Path(str(artifact["name"])).name.replace('"', "")
+    return Response(
+        content=artifact["content"],
+        media_type=artifact["mime_type"],
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "X-Artifact-Id": str(artifact["id"]),
+        },
+    )
 
 
 @router.post("/v1/tasks/{task_id}/cancel")
@@ -234,17 +335,28 @@ async def tasks_websocket(
 @router.post("/v1/swarms/spawn")
 async def spawn_subagent(
     req: SpawnSubagentRequest,
+    request: Request,
     ctx: Annotated[AuthContext, Depends(require_device)],
     swarm: Annotated[SwarmCoordinator, Depends(get_swarm_coordinator)],
 ) -> dict[str, Any]:
-    """Spawn an ephemeral subagent within host concurrency limits."""
-    artifact = await swarm.spawn_subagent(
-        role=req.subagent_role,
-        instruction=req.instruction,
-        parent_task_id=req.parent_task_id,
-        context_variables=req.context_variables,
-        timeout_sec=req.timeout_sec,
-    )
+    """Spawn an ephemeral subagent within host concurrency limits.
+
+    A real runner must be configured (app state or coordinator default). Without
+    one this returns 503 instead of a canned "completed" artifact.
+    """
+    try:
+        artifact = await swarm.spawn_subagent(
+            role=req.subagent_role,
+            instruction=req.instruction,
+            parent_task_id=req.parent_task_id,
+            context_variables=req.context_variables,
+            timeout_sec=req.timeout_sec,
+            runner_fn=getattr(request.app.state, "swarm_runner", None),
+        )
+    except RuntimeError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+        ) from exc
     return artifact.to_dict()
 
 

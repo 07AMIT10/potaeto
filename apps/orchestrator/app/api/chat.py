@@ -76,6 +76,7 @@ def _resolve_loop(request: Request) -> AgentLoop:
             queue=state.turn_queue,
             max_tokens=state.settings.max_output_tokens,
             settings=state.settings,
+            task_engine=getattr(state, "task_engine", None),
         )
     except LookupError as exc:
         raise HTTPException(status_code=503, detail="no provider configured") from exc

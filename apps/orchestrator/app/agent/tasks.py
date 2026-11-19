@@ -1,29 +1,40 @@
 """Asynchronous Long-Running Task Engine and Visual DAG Pipeline Runner.
 
 Features:
+- Real goal-driven agent runs (read-only tools, markdown artifact, evidence)
 - Lease-based conditional claiming and periodic heartbeat renewals
-- Startup crash recovery for orphaned tasks (`recover_orphans`)
+- Startup crash recovery for orphaned tasks (`recover_orphans`) plus a
+  queued-task poller so recovered work is actually claimed
 - Fine-grained approval checkpointing (`paused_approval`) and resume
-- Topological DAG workflow execution with variable interpolation
+- Topological DAG workflow execution with real action tools and subagents
 - Event streaming with Last-Event-ID replay for SSE and WebSockets
 """
 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
 import sqlite3
 import time
 import uuid
-from collections.abc import AsyncIterator
-from dataclasses import asdict, dataclass, field
-from typing import Any, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
 
-from app.agent.swarm import ContextCompactor, DelegationArtifact, SwarmCoordinator
+from app.agent.profiles import resolve_profile
+from app.agent.runner import AgentTaskResult, run_agent_task
+from app.agent.swarm import DelegationArtifact, SwarmCoordinator
+from app.config import Settings
 from app.db.repositories.approvals import ApprovalRepo
-from app.db.repositories.tasks import TaskRepo, TaskStepRepo, WorkflowDefinitionRepo
+from app.db.repositories.tasks import (
+    TaskArtifactRepo,
+    TaskRepo,
+    TaskStepRepo,
+    WorkflowDefinitionRepo,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -68,13 +79,37 @@ class TaskEngine:
         worker_id: str | None = None,
         heartbeat_interval: float = 10.0,
         lease_duration: float = 40.0,
+        *,
+        registry: Any = None,
+        subagent_runner: Callable[[Any, Any, dict[str, Any]], Any] | None = None,
+        provider: Any = None,
+        model: str = "",
+        settings: Settings | None = None,
+        runner: Callable[..., Any] | None = None,
+        notifier: Callable[[str], Awaitable[None]] | None = None,
+        max_turns: int = 6,
     ) -> None:
         self.conn = db_conn
         self.task_repo = TaskRepo(db_conn)
         self.step_repo = TaskStepRepo(db_conn)
+        self.artifact_repo = TaskArtifactRepo(db_conn)
         self.wf_repo = WorkflowDefinitionRepo(db_conn)
         self.approval_repo = approval_repo or ApprovalRepo(db_conn)
         self.swarm = swarm_coordinator or SwarmCoordinator()
+        #: Registry used by ``action`` DAG nodes. ``None`` means the engine
+        #: refuses to execute an action instead of pretending it succeeded.
+        self.registry = registry
+        #: Executor for ``subagent`` DAG nodes. ``None`` makes those nodes fail
+        #: with ``runner_required`` rather than return canned text.
+        self.subagent_runner = subagent_runner
+        #: Provider/model/settings for real goal tasks. Injected from app state
+        #: and overridable in tests; a missing provider fails the task.
+        self.provider = provider
+        self.model = model
+        self.settings = settings or Settings()
+        self.runner = runner or run_agent_task
+        self.notifier = notifier
+        self.max_turns = max_turns
         self.worker_id = worker_id or f"worker_{uuid.uuid4().hex[:8]}"
         self.heartbeat_interval = heartbeat_interval
         self.lease_duration = lease_duration
@@ -196,8 +231,31 @@ class TaskEngine:
         priority: int = 1,
         metadata: dict[str, Any] | None = None,
         user_id: str = "local-user",
+        goal: str | None = None,
+        profile: str | None = None,
+        autonomy: str = "read_only",
     ) -> dict[str, Any]:
-        """Create and start background execution of a task."""
+        """Create and start background execution of a task.
+
+        A task is either a natural-language ``goal`` (real agent run) or a
+        ``dag``/``workflow_id``; passing both is a programming error. Goal tasks
+        are read-only in v1 and must name a known profile.
+        """
+        if goal and (dag or workflow_id):
+            raise ValueError("goal and dag/workflow_id are mutually exclusive")
+        goal_text: str | None = None
+        profile_name: str | None = None
+        if goal is not None:
+            goal_text = goal.strip()
+            if not goal_text:
+                raise ValueError("goal must be non-empty")
+            if autonomy != "read_only":
+                raise ValueError(
+                    f"unsupported autonomy {autonomy!r}; v1 only supports 'read_only'"
+                )
+            profile_name = (profile or "ops").strip()
+            resolve_profile(self.conn, profile_name)  # validate before persisting
+
         meta = dict(metadata or {})
         if dag:
             meta["dag"] = dag
@@ -210,16 +268,49 @@ class TaskEngine:
             user_id=user_id,
             priority=priority,
             metadata=meta,
+            goal=goal_text,
+            profile=profile_name,
+            autonomy=autonomy,
         )
         task_id = task["id"]
 
-        # Launch execution in background
+        # Launch execution in background. ``_run_task_lifecycle`` routes a goal
+        # task to the real agent runner and a DAG task to the graph executor.
         bg_task = asyncio.create_task(
             self._run_task_lifecycle(task_id, dag=dag, inputs=inputs),
             name=f"task-engine-{task_id}",
         )
         self._running_tasks[task_id] = bg_task
         return task
+
+    async def run_queued_once(self, limit: int = 20) -> list[str]:
+        """Claim and start every queued task (including recovered orphans).
+
+        The poller is what makes ``recover_orphans`` durable: a requeued task
+        would otherwise sit in ``queued`` forever because only the enqueue call
+        used to start the lifecycle. Returns the ids started by this sweep.
+        """
+        started: list[str] = []
+        for task in self.task_repo.list_queued(limit=limit):
+            task_id = task["id"]
+            if task_id in self._running_tasks:
+                continue
+            bg_task = asyncio.create_task(
+                self._run_task_lifecycle(task_id),
+                name=f"task-engine-{task_id}",
+            )
+            self._running_tasks[task_id] = bg_task
+            started.append(task_id)
+        return started
+
+    async def run_poller(self, interval: float = 2.0) -> None:
+        """Poll for queued tasks until cancelled; one bad sweep never stops it."""
+        while True:
+            try:
+                await self.run_queued_once()
+            except Exception:
+                logger.exception("task poller sweep failed")
+            await asyncio.sleep(interval)
 
     async def cancel_task(self, task_id: str) -> bool:
         """Cancel an in-flight background task."""
@@ -265,6 +356,7 @@ class TaskEngine:
         claimed = self.task_repo.claim_task(task_id, self.worker_id, self.lease_duration)
         if not claimed:
             logger.warning("Worker %s failed to claim task %s", self.worker_id, task_id)
+            self._running_tasks.pop(task_id, None)
             return
 
         self.emit_event(
@@ -277,9 +369,19 @@ class TaskEngine:
         heartbeat_task = asyncio.create_task(self._lease_heartbeat(task_id))
 
         try:
-            # If DAG is provided or task has workflow_id, execute DAG
             task = self.task_repo.get_task(task_id)
+            if task and task.get("goal"):
+                await self._execute_goal_task(task, inputs or {})
+                return
+
+            # DAG from the caller, from the persisted task metadata (recovered
+            # tasks), or from the referenced workflow definition.
             active_dag = dag
+            task_meta = (task or {}).get("metadata") or {}
+            if not active_dag:
+                active_dag = task_meta.get("dag")
+            if not inputs and isinstance(task_meta.get("inputs"), dict):
+                inputs = task_meta["inputs"]
             if not active_dag and task and task.get("workflow_id"):
                 wf_def = self.wf_repo.get_definition(task["workflow_id"])
                 if wf_def:
@@ -288,14 +390,10 @@ class TaskEngine:
             if active_dag:
                 await self._execute_dag(task_id, active_dag, inputs or {})
             else:
-                # Default single-step simulation
-                self.task_repo.update_progress(task_id, 50)
-                await asyncio.sleep(0.5)
-                self.task_repo.complete_task(task_id, metadata={"summary": "Default task finished"})
-                self.emit_event(
-                    task_id,
-                    "task_completed",
-                    {"task_id": task_id, "status": "completed", "progress_pct": 100},
+                # Nothing was requested that can actually run. Never complete a
+                # task with a placeholder summary: that is fake success.
+                raise RuntimeError(
+                    "task has no goal and no DAG/workflow to execute"
                 )
 
         except asyncio.CancelledError:
@@ -313,9 +411,140 @@ class TaskEngine:
                 "task_failed",
                 {"task_id": task_id, "status": "failed", "error": str(e)},
             )
+            failed = self.task_repo.get_task(task_id) or {}
+            await self._notify(
+                f"❌ Task failed — {failed.get('title', task_id)}\n{e}"
+            )
         finally:
             heartbeat_task.cancel()
             self._running_tasks.pop(task_id, None)
+
+    async def _call_runner(self, *, goal: str, profile: str) -> AgentTaskResult:
+        """Invoke the injected runner (real by default) and validate its shape."""
+        raw = self.runner(
+            self.conn,
+            goal=goal,
+            profile=profile,
+            provider=self.provider,
+            model=self.model,
+            settings=self.settings,
+            max_turns=self.max_turns,
+        )
+        if inspect.isawaitable(raw):
+            raw = await raw
+        if isinstance(raw, AgentTaskResult):
+            return raw
+        if isinstance(raw, dict):
+            try:
+                return AgentTaskResult(**raw)
+            except TypeError as exc:
+                raise RuntimeError(f"runner returned an invalid result: {exc}") from exc
+        raise RuntimeError(
+            f"runner returned {type(raw).__name__}, expected AgentTaskResult"
+        )
+
+    async def _execute_goal_task(
+        self, task: dict[str, Any], inputs: dict[str, Any]
+    ) -> None:
+        """Run one real agent session and persist its evidence, result and usage."""
+        task_id = task["id"]
+        goal = task.get("goal") or ""
+        profile = task.get("profile") or "ops"
+        step_key = "agent"
+
+        step = self.step_repo.create_step(
+            task_id=task_id,
+            node_id="agent",
+            step_key=step_key,
+            subagent_role=profile,
+            inputs={"goal": goal, **({"inputs": inputs} if inputs else {})},
+        )
+        step_id = step["id"]
+        self.step_repo.start_step(step_id)
+        self.task_repo.update_progress(task_id, 10)
+        self.emit_event(
+            task_id,
+            "step_progress",
+            {
+                "step_key": step_key,
+                "subagent_role": profile,
+                "progress_pct": 10,
+                "message": "Starting background agent",
+            },
+            step_key=step_key,
+            subagent_role=profile,
+        )
+
+        try:
+            result = await self._call_runner(goal=goal, profile=profile)
+            if not result.evidence:
+                raise RuntimeError(
+                    "agent task produced no evidence; refusing to mark it complete"
+                )
+
+            outputs = {
+                "summary": result.summary,
+                "evidence": result.evidence,
+                "transcript": result.transcript,
+                "usage": result.usage,
+            }
+            artifact = self.artifact_repo.create_artifact(
+                task_id,
+                "report.md",
+                result.artifact_markdown,
+                mime_type="text/markdown",
+            )
+            outputs["artifacts"] = [artifact]
+            self.step_repo.complete_step(step_id, outputs=outputs)
+            self.task_repo.set_result(
+                task_id, result=result.summary, usage=result.usage
+            )
+            meta = dict(task.get("metadata") or {})
+            meta.update(
+                {
+                    "summary": result.summary,
+                    "profile": profile,
+                    "goal": goal,
+                    "evidence_count": len(result.evidence),
+                    "artifact_count": 1,
+                }
+            )
+            self.task_repo.complete_task(task_id, metadata=meta)
+            self.emit_event(
+                task_id,
+                "task_completed",
+                {
+                    "task_id": task_id,
+                    "status": "completed",
+                    "progress_pct": 100,
+                    "executive_summary": result.summary,
+                    "result": result.summary,
+                    "usage": result.usage,
+                    "artifacts": [artifact],
+                },
+                step_key=step_key,
+                subagent_role=profile,
+            )
+            await self._notify(
+                f"✅ Task complete — {task.get('title', task_id)}\n"
+                f"{result.summary}\n\n"
+                f"Artifact: {artifact['name']} ({artifact['size_bytes']} bytes)"
+            )
+        except asyncio.CancelledError:
+            self.step_repo.cancel_step(step_id, "Task cancelled by user")
+            raise
+        except Exception as exc:
+            self.step_repo.fail_step(step_id, str(exc))
+            raise
+
+    async def _notify(self, text: str) -> None:
+        """Deliver one notification; a transport error never fails the task."""
+        if self.notifier is None:
+            return
+        try:
+            await self.notifier(text)
+        except Exception:
+            logger.exception("task notification failed")
 
     async def _lease_heartbeat(self, task_id: str) -> None:
         """Periodically renew lease for running task."""
@@ -427,7 +656,11 @@ class TaskEngine:
                 )
 
             # Execute node logic
-            node_output = await self._execute_node(node, node_outputs, task_id)
+            try:
+                node_output = await self._execute_node(node, node_outputs, task_id)
+            except Exception as exc:
+                self.step_repo.fail_step(step_id, str(exc))
+                raise
             node_outputs[node_id] = node_output
             self.step_repo.complete_step(step_id, outputs=node_output)
 
@@ -471,19 +704,47 @@ class TaskEngine:
                 parent_task_id=task_id,
                 context_variables=self._interpolate(config.get("context_variables", {}), context),
                 timeout_sec=config.get("timeout_sec"),
+                runner_fn=self.subagent_runner,
             )
+            if artifact.status != "completed":
+                raise RuntimeError(
+                    artifact.error
+                    or f"Subagent {role!r} finished with status {artifact.status!r}"
+                )
+            if not artifact.executive_summary.strip() and not artifact.key_findings:
+                raise RuntimeError(
+                    f"Subagent {role!r} returned no evidence; refusing to mark the step complete"
+                )
             return artifact.to_dict()
 
         if node_type == "action":
-            # Tool invocation or simulated action
-            tool_name = config.get("tool_name", "noop")
+            # Real tool invocation through the injected registry. There is no
+            # simulated path: a missing registry or tool fails the step.
+            tool_name = config.get("tool_name")
+            if not tool_name:
+                raise ValueError(f"action node {node.get('id')!r} has no tool_name")
             args = self._interpolate(config.get("arguments", {}), context)
-            return {"action": tool_name, "result": "ok", "inputs": args}
+            if self.registry is None:
+                raise RuntimeError(
+                    f"tool registry is not configured; refusing to simulate action {tool_name!r}"
+                )
+            tool_def = self.registry.get(tool_name)
+            if tool_def is None:
+                raise RuntimeError(f"tool {tool_name!r} is not registered")
+            if inspect.iscoroutinefunction(tool_def.handler):
+                result = await self.registry.execute_async(tool_name, args)
+            else:
+                result = await asyncio.to_thread(
+                    self.registry.execute, tool_name, args
+                )
+                if inspect.isawaitable(result):
+                    result = await result
+            return {"action": tool_name, "inputs": args, "result": result}
 
         if node_type == "approval_gate":
             return {"gate": node["id"], "decision": "approved"}
 
-        return {"result": "ok"}
+        raise ValueError(f"unsupported DAG node type: {node_type!r}")
 
     @staticmethod
     def _topological_sort(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> list[dict[str, Any]]:

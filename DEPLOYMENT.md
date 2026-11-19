@@ -93,7 +93,9 @@ Both can be deployed on Render using the included `render.yaml` blueprint.
   steps are delivered to every comma-separated `TELEGRAM_ALLOWED_CHAT_IDS`
   entry, which also requires `TELEGRAM_BOT_TOKEN`. Without the flag, jobs are
   stored but never fire. The runner polls every 30 seconds and Telegram messages
-  are split at 4096 UTF-16 units.
+  are split at 4096 UTF-16 units. The same flag runs the background-task poller
+  (every 2 seconds), which claims `queued` tasks — including tasks requeued after
+  a crash. Without it, recovered tasks stay queued.
 - **Proactive messaging**: Call `POST https://<your-web-url>/api/proactive/trigger` with header `X-Admin-Secret: <ADMIN_SECRET>` from a cron (e.g. Render Cron Job, or external scheduler). See README “Proactive messaging”.
 - **Admin**: Release 1 has **no default admin credentials** and no admin UI.
   `/v1/admin/*` is fail-closed: it returns 503 unless `ADMIN_SECRET` is set and
