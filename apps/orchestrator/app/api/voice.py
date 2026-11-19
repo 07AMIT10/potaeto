@@ -15,20 +15,22 @@ from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
+    Depends,
     File,
     HTTPException,
     Request,
+    Response,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
 )
 from fastapi.responses import (
     FileResponse,  # noqa: F401 - monkeypatched by tests to prove the route never uses it
-    Response,
     StreamingResponse,
 )
 from pydantic import BaseModel, Field
 
+from app.auth.voice import MAX_SYNTH_TEXT_CHARS, require_voice_http_device
 from app.voice.duplex import DuplexSession
 from app.voice.kokoro_tts import (
     DEFAULT_VOICE,
@@ -63,7 +65,11 @@ router = APIRouter(prefix="/v1/voice", tags=["voice"])
 class SynthesizeRequest(BaseModel):
     """Payload for text-to-speech synthesis."""
 
-    text: str = Field(min_length=1, description="Text to synthesize to speech")
+    text: str = Field(
+        min_length=1,
+        max_length=MAX_SYNTH_TEXT_CHARS,
+        description="Text to synthesize to speech",
+    )
     voice: str | None = Field(default=None, description="Voice identifier or blend formula")
     engine: str | None = Field(default=None, description="Voice engine: 'kokoro', 'supertonic', or 'piper'")
     steps: int | None = Field(default=None, description="Steps for SuperTonic (2 for fast, 5 for quality)")
@@ -283,7 +289,7 @@ def prewarm_tts() -> float:
     return elapsed_ms
 
 
-@router.post("/synthesize")
+@router.post("/synthesize", dependencies=[Depends(require_voice_http_device)])
 def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
     """Synthesize text to speech using Kokoro, SuperTonic, or Piper TTS with SHA-256 hash caching and parallel sentence synthesis."""
     started = time.perf_counter()
@@ -371,7 +377,7 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
         headers["ETag"] = f'W/"{cache_key}"'
     else:  # pragma: no cover - defensive fallback
         headers["ETag"] = f'W/"{hashlib.sha256(content).hexdigest()}"'
-    headers["Cache-Control"] = "public, max-age=86400"
+    headers["Cache-Control"] = "private, max-age=86400"
 
     # Optional wire compression: only when the client asks for Ogg/Opus and the
     # host has ffmpeg with libopus. WAV remains the guaranteed fallback.
@@ -389,8 +395,10 @@ def synthesize(request: SynthesizeRequest, http_request: Request) -> Response:
     return Response(content=response_body, media_type=media_type, headers=headers)
 
 
-@router.post("/transcribe")
+@router.post("/transcribe", dependencies=[Depends(require_voice_http_device)])
 async def transcribe(
+    request: Request,
+    response: Response,
     file: Annotated[UploadFile | None, File()] = None,
     audio: Annotated[UploadFile | None, File()] = None,
 ) -> dict[str, str]:
@@ -399,12 +407,17 @@ async def transcribe(
     if upload is None:
         raise HTTPException(status_code=400, detail="Missing audio file upload")
 
+    limit = int(request.app.state.settings.voice_max_upload_bytes)
+    content = await upload.read(limit + 1)
+    if len(content) > limit:
+        raise HTTPException(status_code=413, detail="audio upload exceeds limit")
+
     suffix = Path(upload.filename or "audio.wav").suffix or ".wav"
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp_path = Path(tmp.name)
-        content = await upload.read()
         tmp.write(content)
 
+    response.headers["Cache-Control"] = "no-store"
     try:
         stt = get_stt()
         text = stt.transcribe(str(tmp_path))
@@ -573,7 +586,7 @@ async def websocket_tts_stream(websocket: WebSocket) -> None:
             active_worker_task.cancel()
 
 
-@router.post("/stream/tts")
+@router.post("/stream/tts", dependencies=[Depends(require_voice_http_device)])
 async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> StreamingResponse:
     """Sentence-streaming HTTP endpoint yielding raw PCM audio chunks."""
     setup_started = time.perf_counter()
@@ -621,6 +634,7 @@ async def stream_tts_post(request: SynthesizeRequest, http_request: Request) -> 
         "X-Audio-Format": "s16le",
         "X-TTS-Engine": _engine_label(engine_name, _manager_engine(manager)),
         "Server-Timing": f"tts_setup;dur={(time.perf_counter() - setup_started) * 1000.0:.1f}",
+        "Cache-Control": "private",
     }
     if request_id:
         headers["X-Request-Id"] = request_id
