@@ -95,7 +95,7 @@ class LibraryIngestWorker:
         self.events.append(import_id, "stage", {"stage": "scanning"})
         plan = scan_roots(roots, caps=self.caps, probe_fn=self.probe_fn)
         for group in plan.groups:
-            self._persist_group(group)
+            self._persist_group(group, row["user_id"])
         counts = {
             "groups": len(plan.groups),
             "chapters": sum(len(group.files) for group in plan.groups),
@@ -104,8 +104,9 @@ class LibraryIngestWorker:
         self.imports.finish(import_id, counts=counts)
         self.events.append(import_id, "done", counts)
 
-    def _persist_group(self, group: ScanGroup) -> str:
+    def _persist_group(self, group: ScanGroup, user_id: str) -> str:
         work_id = self.works.create(
+            user_id=user_id,
             title=group.title,
             author=group.author,
             narrator=group.narrator,
@@ -162,7 +163,9 @@ class LibraryIngestWorker:
         author = params.get("author")
         probe = self.probe_fn(staged, self.caps)
 
-        work_id = self.works.create(title=title, author=author, source="personal")
+        work_id = self.works.create(
+            title=title, author=author, source="personal", user_id=row["user_id"]
+        )
         recording_id = self.recordings.create(
             work_id, source="personal", title=title
         )
@@ -218,7 +221,9 @@ class LibraryIngestWorker:
                 base_url=self.settings.librivox_api_base,
                 timeout=self.settings.librivox_timeout_sec,
             )
-            work_id = LibriVoxImportAdapter(self.db, client).import_book(str(remote_id))
+            work_id = LibriVoxImportAdapter(self.db, client).import_book(
+                str(remote_id), user_id=row["user_id"]
+            )
         counts = {"work_id": work_id}
         self.imports.finish(import_id, work_id=work_id, counts=counts)
         self.events.append(import_id, "done", counts)

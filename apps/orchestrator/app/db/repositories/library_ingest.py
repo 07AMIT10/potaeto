@@ -116,6 +116,17 @@ class ImportRepo(BaseRepo):
                     (error, import_id),
                 )
 
+    def retry(self, import_id: str) -> bool:
+        with self.write_transaction():
+            cursor = self.conn.execute(
+                "UPDATE imports SET status = 'queued', stage = 'queued', progress = 0, "
+                "error = NULL, next_attempt_at = datetime('now'), lease_owner = NULL, "
+                "lease_until = NULL, updated_at = datetime('now') "
+                "WHERE id = ? AND status IN ('failed', 'cancelled')",
+                (import_id,),
+            )
+            return cursor.rowcount > 0
+
     def cancel(self, import_id: str) -> None:
         with self.write_transaction():
             self.conn.execute(
@@ -124,6 +135,12 @@ class ImportRepo(BaseRepo):
                 "WHERE id = ? AND status IN ('queued', 'running')",
                 (import_id,),
             )
+
+    def counts(self) -> dict[str, int]:
+        rows = self._all(
+            "SELECT status, COUNT(*) AS n FROM imports GROUP BY status"
+        )
+        return {str(row["status"]): int(row["n"]) for row in rows}
 
     def list(
         self, *, status: str | None = None, limit: int = 50, offset: int = 0

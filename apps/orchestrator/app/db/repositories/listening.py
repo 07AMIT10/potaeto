@@ -94,6 +94,13 @@ class ProgressRepo(BaseRepo):
             (user_id, asset_id),
         )
 
+    def latest_for_work(self, user_id: str, work_id: str) -> sqlite3.Row | None:
+        return self._one(
+            "SELECT * FROM listening_progress WHERE user_id = ? AND work_id = ? "
+            "ORDER BY updated_at DESC LIMIT 1",
+            (user_id, work_id),
+        )
+
     def recent(self, user_id: str, *, limit: int = 20) -> list[sqlite3.Row]:
         return self._all(
             "SELECT * FROM listening_progress WHERE user_id = ? "

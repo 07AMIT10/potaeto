@@ -87,3 +87,18 @@ def test_upload_import_moves_file_and_creates_asset(db, tmp_path):
 def test_no_queued_import_returns_zero(db, tmp_path):
     worker = _worker(db, tmp_path, [])
     assert worker.run_once() == 0
+
+
+def test_import_respects_requesting_user(db, tmp_path):
+    root = tmp_path / "recordings"
+    book = root / "Scoped Book"
+    book.mkdir(parents=True)
+    (book / "01.mp3").write_bytes(b"x" * 2048)
+    imports = ImportRepo(db)
+    import_id = imports.create(
+        "scan", params={"roots": [str(root)]}, user_id="u1"
+    )
+    _worker(db, tmp_path, [root]).run_once()
+    work = WorkRepo(db).list(user_id="u1")[0]
+    assert work["user_id"] == "u1"
+    assert imports.get(import_id)["status"] == "succeeded"

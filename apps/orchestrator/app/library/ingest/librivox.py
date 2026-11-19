@@ -201,7 +201,7 @@ class LibriVoxImportAdapter:
         self.assets = AssetRepo(db)
         self.sources = BookSourceRepo(db)
 
-    def import_book(self, remote_id: str) -> str:
+    def import_book(self, remote_id: str, *, user_id: str = "u_local") -> str:
         remote_id = str(remote_id)
         existing = self.sources.get("librivox", remote_id)
         if existing is not None:
@@ -212,6 +212,7 @@ class LibriVoxImportAdapter:
             raise LookupError(f"LibriVox book {remote_id} was not found")
 
         work_id = self.works.create(
+            user_id=user_id,
             title=book.title,
             author=book.author,
             narrator=book.narrator,
