@@ -33,6 +33,14 @@ Follow `FLASH_RUNBOOK.md` §3–§4. Expected: app header at `0x10000` is
 Record the port, `bossac -i` output, probe bytes, and readback hash in the
 maintenance log.
 
+**Verified limitation (2026-11-19):** the deployed Arduino SAM-BA extended 2.0
+bootloader rejects `--read` at `0x0` and `0x10000` with `SAM-BA operation
+failed` (partial and page-sized reads, both CLI syntaxes). `-i` and `-R` work.
+The readback therefore cannot be produced on this board; the flash gate stays
+closed until image identity is established another way (for example a physical
+SWD read) or the owner decides otherwise. An unavailable readback is not a
+matching readback.
+
 ## D. Raw serial capture (core stopped, board in app mode)
 
 Use the core host's venv Python (pyserial is installed there):

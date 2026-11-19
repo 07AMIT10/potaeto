@@ -103,6 +103,19 @@ Expected: `dba42a664b3d52abe62677bbea5f71b666130a7456c038bbfc37080148739197`.
 **Abort** on any other hash. Do not proceed with a best-effort restore; an
 unverified restore is not authorized.
 
+### Readback capability (verified on the deployed board, 2026-11-19)
+
+The deployed Arduino SAM-BA extended 2.0 bootloader rejects `--read` at both
+`0x0` and `0x10000` with `SAM-BA operation failed`, for partial and page-sized
+reads, with both `--read=`/`--offset=` and the legacy `-r`/`-o` syntax. `-i`
+(device info) and `-R` (reset) work; nothing is written by any of these.
+
+Consequently the readback above cannot be produced on this board.
+**Stop at the flash gate.** Do not treat an unavailable readback as a matching
+one, do not infer identity from telemetry alone, and do not flash. Establish
+image identity another way (for example a physical SWD read) or take an explicit
+owner decision before any write.
+
 Reset back to the app and restart the core for now:
 
 ```bash
@@ -184,6 +197,9 @@ Expected: app enumerates as `2341:805a` within 15 s; the core starts.
 
 - Readback hash is not `dba42a66…`, or the offset probes are ambiguous → stop
   before the write.
+- `--read` fails with `SAM-BA operation failed` (the deployed bootloader does
+  not support readback) → stop. No readback hash means the restore is
+  unverified; do not flash.
 - Artifact hash/size does not match the manifest, or the path contains
   `with_bootloader` → stop.
 - `bossac` hash is not `eacaa540…` → stop.
