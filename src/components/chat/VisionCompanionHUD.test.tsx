@@ -693,6 +693,29 @@ describe('VisionCompanionHUD', () => {
     expect(screen.getByText(/Analyze uploaded image/i)).toBeDefined();
   });
 
+  it('does not use mobile backdrop blur on the HUD, header, or badges', async () => {
+    installFetch();
+    const { container } = render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    await waitFor(() => expect(screen.getByTestId('hud-badge-temp')).toBeDefined());
+
+    const bareBlurTokens = Array.from(container.querySelectorAll('[class*="backdrop-blur"]'))
+      .flatMap((element) => Array.from(element.classList))
+      .filter((token) => /^backdrop-blur-/.test(token));
+    expect(bareBlurTokens).toEqual([]);
+
+    expect(screen.getByTestId('vision-companion-hud').className).toContain(
+      'sm:backdrop-blur-xl',
+    );
+    expect(screen.getByTestId('hud-header').className).toContain('sm:backdrop-blur-md');
+
+    for (const id of ['hud-badge-temp', 'hud-badge-light', 'hud-badge-hum', 'hud-badge-state']) {
+      const badge = screen.getByTestId(id);
+      expect(badge.className).not.toMatch(/(^|\s)backdrop-blur-md(\s|$)/);
+      expect(badge.className).toContain('bg-black/75');
+    }
+  });
+
   it('flags a pending picker and clears it when a selection arrives', async () => {
     installFetch();
     render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);

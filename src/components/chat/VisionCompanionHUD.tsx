@@ -516,13 +516,13 @@ export function VisionCompanionHUD({
     <div
       ref={containerRef}
       data-testid="vision-companion-hud"
-      className="fixed bottom-24 right-4 z-50 w-80 sm:w-96 rounded-2xl overflow-hidden shadow-2xl backdrop-blur-xl bg-black/60 dark:bg-black/75 border border-white/20 dark:border-white/10 text-white transition-all duration-300 animate-fade-in"
+      className="fixed bottom-24 right-4 z-50 w-80 sm:w-96 rounded-2xl overflow-hidden shadow-2xl bg-black/85 dark:bg-black/90 sm:bg-black/60 sm:dark:bg-black/75 sm:backdrop-blur-xl border border-white/20 dark:border-white/10 text-white transition-all duration-300 animate-fade-in"
       style={{ minHeight: '340px' }}
     >
       {/* Top HUD Header */}
       <div
         data-testid="hud-header"
-        className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10 bg-white/5 backdrop-blur-md"
+        className="flex items-center justify-between gap-2 px-3.5 py-2.5 border-b border-white/10 bg-white/5 sm:backdrop-blur-md"
       >
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span
@@ -640,22 +640,22 @@ export function VisionCompanionHUD({
         {/* Floating Sensor Badges Overlaid on Viewfinder */}
         <div className="absolute bottom-2 left-2 right-2 flex flex-wrap items-center gap-1.5 pointer-events-none">
           {tempVal !== undefined && tempVal !== null && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium backdrop-blur-md bg-black/60 border border-white/20 text-orange-200">
+            <span data-testid="hud-badge-temp" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-black/75 sm:bg-black/60 sm:backdrop-blur-md border border-white/20 text-orange-200">
               🌡️ {typeof tempVal === 'number' ? tempVal.toFixed(1) : tempVal}°C
             </span>
           )}
           {lightVal !== undefined && lightVal !== null && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium backdrop-blur-md bg-black/60 border border-white/20 text-yellow-200">
+            <span data-testid="hud-badge-light" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-black/75 sm:bg-black/60 sm:backdrop-blur-md border border-white/20 text-yellow-200">
               💡 {lightVal} lx
             </span>
           )}
           {humVal !== undefined && humVal !== null && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium backdrop-blur-md bg-black/60 border border-white/20 text-sky-200">
+            <span data-testid="hud-badge-hum" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-black/75 sm:bg-black/60 sm:backdrop-blur-md border border-white/20 text-sky-200">
               💧 {typeof humVal === 'number' ? humVal.toFixed(0) : humVal}%
             </span>
           )}
           {telemetry?.robot_state && (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium backdrop-blur-md bg-black/60 border border-white/20 text-purple-200">
+            <span data-testid="hud-badge-state" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-mono font-medium bg-black/75 sm:bg-black/60 sm:backdrop-blur-md border border-white/20 text-purple-200">
               🤖 {telemetry.robot_state}
             </span>
           )}
