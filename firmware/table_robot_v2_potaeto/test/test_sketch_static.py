@@ -123,3 +123,57 @@ def test_ping_is_activity_and_does_not_hold():
     ping_end = handler.index("} else", ping_start)
     assert "noteSerialActivity(false);" in handler[ping_start:ping_end]
     assert "potaeto::LedHold ledHold;" in text
+
+
+def test_led_branch_applies_then_acks_with_wire_values():
+    text = SKETCH.read_text()
+    handler = body(text, "void handleCommandLine(const char* line)")
+    assert 'strcmp(cmd, "led") == 0' in handler
+    assert "potaeto::parse_pattern" in handler
+    assert "noteSerialActivity(true);" in handler
+    assert "potaeto::build_led_ack" in handler
+    assert handler.index("applyManualLedFrame(") < handler.index("build_led_ack")
+    assert "manualLed.r = constrain(" in handler
+    assert "manualLed.pattern = pattern;" in handler
+
+
+def test_manual_led_frame_writes_raw_active_low_values():
+    text = SKETCH.read_text()
+    apply_frame = body(text, "void applyManualLedFrame(uint32_t now)")
+    assert "potaeto::led_frame(manualLed" in apply_frame
+    assert "analogWrite(PIN_LED_R, r);" in apply_frame
+    assert "analogWrite(PIN_LED_G, g);" in apply_frame
+    assert "analogWrite(PIN_LED_B, b);" in apply_frame
+    # v2 status colours remain on the digital active-low path.
+    assert "digitalWrite(PIN_LED_R, !r);" in text
+
+
+def test_hold_is_five_minutes_and_refreshed_only_by_led():
+    text = SKETCH.read_text()
+    header = HEADER.read_text()
+    assert re.search(r"kManualLedHoldMs\s*=\s*300000UL", header)
+    handler = body(text, "void handleCommandLine(const char* line)")
+    ping_start = handler.index('strcmp(cmd, "ping") == 0')
+    ping_end = handler.index("} else", ping_start)
+    assert "manualLed" not in handler[ping_start:ping_end]
+    assert "noteSerialActivity(false);" in handler[ping_start:ping_end]
+
+
+def test_hold_gates_status_and_sleep_writes():
+    text = SKETCH.read_text()
+    loop = body(text, "void loop()")
+    assert "ledHold.active(now)" in loop
+    assert "applyManualLedFrame(now);" in loop
+    assert "updateStatusLED();" in loop
+
+    idle = body(text, "void checkIdleTimeout()")
+    assert "ledHold.active(now)" in idle
+    assert "lastActivityTime = now;" in idle
+
+    sleep = body(text, "void enterSleep()")
+    assert "if (!ledHold.active(millis()))" in sleep
+    assert "setRGB(0, 0, 0);" in sleep
+
+    events = body(text, "void handleEvent(EventType evt)")
+    timeout_block = events[events.index("EVT_IDLE_TIMEOUT"):]
+    assert "ledHold.active" in timeout_block

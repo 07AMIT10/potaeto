@@ -684,6 +684,18 @@ void updateStatusLED() {
   }
 }
 
+// Manual LED hold: serial `led` commands own the RGB LED until the hold expires.
+potaeto::LedState manualLed;   // defaults: 255,255,255 = off, solid
+uint32_t ledPatternStartMs = 0;
+
+void applyManualLedFrame(uint32_t now) {
+  int r = 255, g = 255, b = 255;
+  potaeto::led_frame(manualLed, now - ledPatternStartMs, &r, &g, &b);
+  analogWrite(PIN_LED_R, r);
+  analogWrite(PIN_LED_G, g);
+  analogWrite(PIN_LED_B, b);
+}
+
 // =============================================================================
 // POWER MANAGEMENT
 // =============================================================================
@@ -698,7 +710,9 @@ void enterSleep() {
   tmDisplayUpdate(off, true);
   
   // Turn off LED
-  setRGB(0, 0, 0);
+  if (!ledHold.active(millis())) {
+    setRGB(0, 0, 0);
+  }
   
   // Enter low power mode (keeps BLE active for wake)
   // The nRF52840 will wake on BLE event or PIR interrupt
@@ -714,10 +728,17 @@ void exitSleep() {
 }
 
 void checkIdleTimeout() {
+  uint32_t now = millis();
+
+  // A manual LED hold keeps the board awake and suppresses the idle timeout.
+  if (ledHold.active(now)) {
+    lastActivityTime = now;
+    return;
+  }
+
   if (currentState == STATE_SLEEPING) return;
   if (currentState == STATE_ERROR) return;
-  
-  uint32_t now = millis();
+
   if (now - lastActivityTime > IDLE_TIMEOUT_MS) {
     pushEvent(EVT_IDLE_TIMEOUT);
   }
@@ -770,8 +791,10 @@ void handleEvent(EventType evt) {
         currentState = STATE_WAVING;
         resetActionFlags();
       } else if (evt == EVT_IDLE_TIMEOUT) {
-        currentState = STATE_SLEEPING;
-        enterSleep();
+        if (!ledHold.active(millis())) {
+          currentState = STATE_SLEEPING;
+          enterSleep();
+        }
       } else if (evt == EVT_BLE_COMMAND) {
         // Handled in BLE callback
       }
@@ -1135,6 +1158,35 @@ void handleCommandLine(const char* line) {
   if (strcmp(cmd, "ping") == 0) {
     noteSerialActivity(false);
     n = potaeto::build_ping_ack(id, ack, sizeof(ack));
+  } else if (strcmp(cmd, "led") == 0) {
+    potaeto::Pattern pattern = manualLed.pattern;
+    if (doc.hasOwnProperty("pattern")) {
+      const char* requested = (JSON.typeof(doc["pattern"]) == "string")
+                                  ? (const char*)doc["pattern"] : "";
+      if (!potaeto::parse_pattern(requested, &pattern)) {
+        noteSerialActivity(false);  // a malformed led still counts as activity
+        char msg[96];
+        snprintf(msg, sizeof(msg), "Unknown pattern: %s", requested);
+        n = potaeto::build_error_ack(id, msg, ack, sizeof(ack));
+        sendLine(ack, n);
+        return;
+      }
+    }
+
+    int rr = manualLed.r, gg = manualLed.g, bb = manualLed.b;
+    if (doc.hasOwnProperty("r") && JSON.typeof(doc["r"]) == "number") rr = (int)doc["r"];
+    if (doc.hasOwnProperty("g") && JSON.typeof(doc["g"]) == "number") gg = (int)doc["g"];
+    if (doc.hasOwnProperty("b") && JSON.typeof(doc["b"]) == "number") bb = (int)doc["b"];
+
+    manualLed.r = constrain(rr, 0, 255);
+    manualLed.g = constrain(gg, 0, 255);
+    manualLed.b = constrain(bb, 0, 255);
+    manualLed.pattern = pattern;
+
+    noteSerialActivity(true);
+    ledPatternStartMs = millis();
+    applyManualLedFrame(ledPatternStartMs);   // apply before ACK
+    n = potaeto::build_led_ack(id, manualLed, ack, sizeof(ack));
   } else {
     char msg[96];
     snprintf(msg, sizeof(msg), "Unknown command: %s", cmd);
@@ -1235,7 +1287,12 @@ void loop() {
   runActions();
   
   // 5. Update outputs
-  updateStatusLED();
+  uint32_t now = millis();
+  if (ledHold.active(now)) {
+    applyManualLedFrame(now);
+  } else {
+    updateStatusLED();
+  }
   updateDisplay();
   updateBLE();
   updateEnvSensors();
