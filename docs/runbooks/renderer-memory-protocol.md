@@ -129,7 +129,7 @@ POTAETO_MEM|POTAETO_RENDERER_GONE|AwBrowserTerminator|Render process|lowmemoryki
 | `analyze:start` / `analyze:end` | Vision analysis request |
 | `gl:create` / `gl:dispose` | WebGL renderer created / disposed |
 | `trim:<level>` | JS received `potaeto:trim` (receive point only) |
-| `chat:mounted:<n>` | Classic chat bubble count changed |
+| `chat:mounted:<n>` | Classic chat mounted-row window changed (last 100 by default, +100 per "Show earlier") |
 | `graph:nodes:<n>` | Memory graph node count changed |
 
 `trim:<level>` cannot come from the OS yet. The native `onTrimMemory` bridge is
