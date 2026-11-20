@@ -125,6 +125,7 @@ Classification:
 | `uncontrolled_app_death` | host PID changed/lost, host LMKD kill, `am_proc_died`, FGS timeout | `3` |
 | `app_or_js_fatal` | app/JS `FATAL EXCEPTION` / uncaught error | `4` |
 | `renderer_death_without_recovery` | `AwBrowserTerminator`/`Render process` with no marker | `5` |
+| `tile_memory_exceeded` | `tile memory limits` line present | `6` |
 
 A controlled recovery is accepted only when the marker is present and the host
 PID did not change. It is printed and counted; it is never hidden. Logcat is

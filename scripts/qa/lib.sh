@@ -332,6 +332,7 @@ qa_foreground_app() {
 #   3  uncontrolled app death (host LMKD kill, am_proc_died, FGS timeout)
 #   4  app/JS fatal exception
 #   5  renderer death without a recovery marker
+#   6  renderer tile-memory limit exceeded
 qa_runtime_classify() {
   local file="$1" host_pid="${2:-}" counts
   if [[ ! -f "$file" ]]; then
@@ -348,6 +349,7 @@ qa_runtime_classify() {
     /Uncaught (Error|\(in promise\))/ { js_fatal++ }
     /AwBrowserTerminator/ { browser_terminator++ }
     /[Rr]ender [Pp]rocess.*([Gg]one|[Dd]ied|[Kk]ill)/ { render_death++ }
+    /tile memory limits/ { tile_limits++ }
     /am_proc_died/ {
       if (index($0, pkg) > 0) { proc_died++ }
     }
@@ -357,9 +359,10 @@ qa_runtime_classify() {
       else { lmk_other++ }
     }
     END {
-      printf "renderer_gone=%d browser_terminator=%d render_death=%d app_fatal=%d runtime_error=%d js_fatal=%d fgs_timeout=%d proc_died=%d lmk_host=%d lmk_other=%d\n",
-        gone + 0, browser_terminator + 0, render_death + 0, fatal + 0, runtime_error + 0,
-        js_fatal + 0, fgs_timeout + 0, proc_died + 0, lmk_host + 0, lmk_other + 0
+      printf "renderer_gone=%d browser_terminator=%d render_death=%d tile_limits=%d app_fatal=%d runtime_error=%d js_fatal=%d fgs_timeout=%d proc_died=%d lmk_host=%d lmk_other=%d\n",
+        gone + 0, browser_terminator + 0, render_death + 0, tile_limits + 0, fatal + 0,
+        runtime_error + 0, js_fatal + 0, fgs_timeout + 0, proc_died + 0, lmk_host + 0,
+        lmk_other + 0
     }
   ' "$file")" || {
     printf 'ERROR: could not parse %s\n' "$file" >&2
@@ -367,7 +370,7 @@ qa_runtime_classify() {
   }
 
   local classification rc
-  local fgs proc lmk fatal runtime js gone rdeath
+  local fgs proc lmk fatal runtime js gone rdeath tiles
   fgs="${counts#*fgs_timeout=}"; fgs="${fgs%% *}"
   proc="${counts#*proc_died=}"; proc="${proc%% *}"
   lmk="${counts#*lmk_host=}"; lmk="${lmk%% *}"
@@ -376,6 +379,7 @@ qa_runtime_classify() {
   js="${counts#*js_fatal=}"; js="${js%% *}"
   gone="${counts#*renderer_gone=}"; gone="${gone%% *}"
   rdeath="${counts#*render_death=}"; rdeath="${rdeath%% *}"
+  tiles="${counts#*tile_limits=}"; tiles="${tiles%% *}"
 
   if (( fgs > 0 || proc > 0 || lmk > 0 || fatal > 0 || runtime > 0 || js > 0 )); then
     classification="uncontrolled_app_death"
@@ -390,6 +394,9 @@ qa_runtime_classify() {
   elif (( rdeath > 0 )); then
     classification="renderer_death_without_recovery"
     rc=5
+  elif (( tiles > 0 )); then
+    classification="tile_memory_exceeded"
+    rc=6
   else
     classification="clean"
     rc=0

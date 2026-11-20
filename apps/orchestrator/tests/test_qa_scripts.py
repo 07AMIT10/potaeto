@@ -417,6 +417,12 @@ def test_runtime_unrelated_lmk_is_not_a_host_kill(tmp_path):
     assert "classification=clean" in proc.stdout
 
 
+def test_runtime_tile_memory_limit(tmp_path):
+    proc = _classify(tmp_path, "E/chromium: tile memory limits exceeded\n")
+    assert proc.returncode == 6, proc.stderr
+    assert "classification=tile_memory_exceeded" in proc.stdout
+
+
 def test_runtime_check_accepts_controlled_recovery(tmp_path):
     log = tmp_path / "capture.log"
     log.write_text("E/PotaetoRecovery: POTAETO_RENDERER_GONE\n")

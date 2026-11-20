@@ -16,6 +16,7 @@
 #   3  uncontrolled app death (host pid changed/lost, LMKD kill, FGS timeout)
 #   4  app or JS fatal exception
 #   5  renderer death without POTAETO_RENDERER_GONE
+#   6  renderer tile-memory limit exceeded
 #   64 bad usage
 set -euo pipefail
 
@@ -58,6 +59,7 @@ Exit codes:
   3   uncontrolled app death
   4   app or JS fatal exception
   5   renderer death without a recovery marker
+  6   renderer tile-memory limit exceeded
   64  bad usage
 
 Limitations:
@@ -221,6 +223,11 @@ case "$classify_rc" in
     printf 'RESULT FAIL renderer_death_without_recovery\n' >&2
     qa_marker FAIL "runtime-check renderer_death_without_recovery"
     exit 5
+    ;;
+  6)
+    printf 'RESULT FAIL tile_memory_exceeded\n' >&2
+    qa_marker FAIL "runtime-check tile_memory_exceeded"
+    exit 6
     ;;
   *)
     printf 'ERROR: could not classify the capture\n' >&2
