@@ -78,6 +78,18 @@ export interface ChatBaseProps {
 
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🥰'];
 
+/**
+ * Off-screen message rows skip layout/paint until they scroll into the
+ * messages viewport. `contain-intrinsic-size` supplies a placeholder height so
+ * the scrollbar and `scrollIntoView` stay stable before a row is measured; the
+ * `auto` keyword remembers the real height after the first render.
+ *
+ * This is a rendering hint only: every message stays mounted, in order, and
+ * fully selectable once visible.
+ */
+const OFFSCREEN_MESSAGE_CLASS =
+  '[content-visibility:auto] [contain-intrinsic-size:auto_120px]';
+
 // ---------------------------------------------------------------------------
 // Component
 // ---------------------------------------------------------------------------
@@ -269,7 +281,7 @@ export function ChatBase({
                 key={i}
                 data-role={msg.role}
                 data-testid="chat-message"
-                className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-fade-in group relative`}
+                className={`chat-message flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-fade-in group relative ${OFFSCREEN_MESSAGE_CLASS}`}
                 onMouseEnter={() => setHoveredMessage(i)}
                 onMouseLeave={() => setHoveredMessage(null)}
               >

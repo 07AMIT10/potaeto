@@ -18,6 +18,14 @@ export interface FrameCaptureResult {
   mimeType: string;
 }
 
+/**
+ * Viewfinder resolution. The HUD only displays a small preview and analyses at
+ * most 1024 px frames, so asking the camera for 720p made every WebView frame
+ * texture pay for pixels that were never shown or sent.
+ */
+export const VIEWFINDER_WIDTH = 640;
+export const VIEWFINDER_HEIGHT = 480;
+
 export async function listVideoDevices(): Promise<VideoDevice[]> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
     return [];
@@ -52,8 +60,8 @@ export class CameraService {
     const constraints: MediaStreamConstraints = {
       video: {
         deviceId: options?.deviceId ? { exact: options.deviceId } : undefined,
-        width: { ideal: options?.idealWidth ?? 1280 },
-        height: { ideal: options?.idealHeight ?? 720 },
+        width: { ideal: options?.idealWidth ?? VIEWFINDER_WIDTH },
+        height: { ideal: options?.idealHeight ?? VIEWFINDER_HEIGHT },
       },
       audio: false,
     };
