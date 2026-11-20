@@ -27,6 +27,30 @@ afterEach(() => {
   cleanup();
 });
 
+describe('ChatBase message rows', () => {
+  it('marks every row offscreen-skippable without dropping any message', () => {
+    const messages = [
+      { role: 'user' as const, parts: 'hello' },
+      { role: 'model' as const, parts: 'hi there' },
+      { role: 'user' as const, parts: 'again' },
+    ];
+
+    render(<ChatBase {...baseProps} messages={messages} />);
+
+    const rows = screen.getAllByTestId('chat-message');
+    expect(rows).toHaveLength(messages.length);
+    expect(rows[0]).toHaveAttribute('data-role', 'user');
+    expect(rows[1]).toHaveAttribute('data-role', 'model');
+
+    for (const row of rows) {
+      expect(row).toHaveClass('chat-message');
+      // Renders only when near the viewport, with a remembered/first-paint height.
+      expect(row).toHaveClass('[content-visibility:auto]');
+      expect(row).toHaveClass('[contain-intrinsic-size:auto_120px]');
+    }
+  });
+});
+
 describe('ChatBase composer focus', () => {
   it('focuses the composer once loading settles', () => {
     render(<ChatBase {...baseProps} />);
