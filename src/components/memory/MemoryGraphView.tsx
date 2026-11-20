@@ -43,6 +43,31 @@ export interface MemoryGraphViewProps {
   data?: MemoryGraphData;
 }
 
+export interface GraphQuality {
+  /** Device-pixel ratio the WebGL renderer is allowed to use. */
+  pixelRatio: number;
+  /** Unit-sphere tessellation shared by every node mesh. */
+  sphereSegments: { width: number; height: number };
+}
+
+/** Tailwind's `sm` breakpoint: below this the graph is treated as a phone. */
+export const GRAPH_PHONE_MAX_CSS_WIDTH = 640;
+
+/**
+ * Pick the cheapest WebGL settings that still look sharp on the current
+ * viewport. Phones pay for every extra device pixel and every sphere triangle,
+ * and the 3D graph renders hundreds of spheres at once, so both are reduced
+ * below 640 CSS px. Desktop keeps the original quality.
+ */
+export function graphQuality(width: number, dpr: number): GraphQuality {
+  const phone = width < GRAPH_PHONE_MAX_CSS_WIDTH;
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return {
+    pixelRatio: Math.min(safeDpr, phone ? 1 : 2),
+    sphereSegments: phone ? { width: 12, height: 10 } : { width: 16, height: 16 },
+  };
+}
+
 function isRetracted(node: GraphNode): boolean {
   return node.status === 'retracted';
 }
@@ -301,6 +326,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     const container = container3dRef.current;
     const width = container.clientWidth || 800;
     const height = container.clientHeight || 550;
+    const quality = graphQuality(width, window.devicePixelRatio || 1);
 
     // 1. Scene & Depth Fog
     const scene = new THREE.Scene();
@@ -318,10 +344,9 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
       renderer.setSize(width, height);
-      // Phones pay for every extra device pixel; 1.5 keeps the graph sharp
-      // without tripling the fragment work on a 1.875 dpr WebView.
-      const maxPixelRatio = width < 640 ? 1.5 : 2;
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPixelRatio));
+      // Phones render at CSS resolution (1.0) instead of paying for every
+      // device pixel; desktop keeps the 2x cap for sharpness.
+      renderer.setPixelRatio(quality.pixelRatio);
       container.replaceChildren();
       container.appendChild(renderer.domElement);
       rendererRef.current = renderer;
@@ -359,7 +384,11 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       // Retracted memories stay in the graph for context, but render dimmed so
       // they never look like active knowledge.
       const dimmed = isRetracted(node);
-      const geo = new THREE.SphereGeometry(node.radius, 16, 16);
+      const geo = new THREE.SphereGeometry(
+        node.radius,
+        quality.sphereSegments.width,
+        quality.sphereSegments.height
+      );
       const mat = new THREE.MeshStandardMaterial({
         color: dimmed ? 0x334155 : typeCfg.three,
         emissive: dimmed ? 0x0f172a : typeCfg.emissive,
@@ -458,6 +487,8 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      // A rotation across the 640px breakpoint must not inherit the old ratio.
+      renderer.setPixelRatio(graphQuality(w, window.devicePixelRatio || 1).pixelRatio);
     };
     window.addEventListener('resize', handleResize);
 

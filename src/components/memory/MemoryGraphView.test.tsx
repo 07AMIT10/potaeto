@@ -2,9 +2,11 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import {
+  GRAPH_PHONE_MAX_CSS_WIDTH,
   MemoryGraphView,
   disposeGraphRenderer,
   disposeSceneGraph,
+  graphQuality,
 } from './MemoryGraphView';
 import type { MemoryGraphData } from '@/lib/core/types';
 
@@ -113,6 +115,56 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+});
+
+describe('graphQuality', () => {
+  it('renders phones at CSS resolution with 12x10 spheres', () => {
+    expect(graphQuality(384, 3)).toEqual({
+      pixelRatio: 1,
+      sphereSegments: { width: 12, height: 10 },
+    });
+    // A 1.875 dpr WebView still reports 1.0, not 1.5.
+    expect(graphQuality(412, 1.875).pixelRatio).toBe(1);
+  });
+
+  it('keeps desktop at the 2x cap with 16x16 spheres', () => {
+    expect(graphQuality(1280, 2)).toEqual({
+      pixelRatio: 2,
+      sphereSegments: { width: 16, height: 16 },
+    });
+    expect(graphQuality(1280, 1).pixelRatio).toBe(1);
+    // Never upscale beyond the device's own ratio.
+    expect(graphQuality(1280, 3).pixelRatio).toBe(2);
+  });
+
+  it('treats exactly 640 CSS px as desktop, matching the sm breakpoint', () => {
+    expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH - 0.5, 2).pixelRatio).toBe(1);
+    expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH, 2).pixelRatio).toBe(2);
+    expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH, 2).sphereSegments).toEqual({
+      width: 16,
+      height: 16,
+    });
+  });
+
+  it('falls back to a 1.0 ratio for a missing or invalid dpr', () => {
+    for (const dpr of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(graphQuality(1280, dpr).pixelRatio).toBe(1);
+    }
+  });
+
+  it('makes the phone budget strictly cheaper than desktop', () => {
+    const phone = graphQuality(384, 3);
+    const desktop = graphQuality(1280, 3);
+
+    expect(phone.pixelRatio).toBeLessThan(desktop.pixelRatio);
+
+    // SphereGeometry costs width * height * 2 triangles per unit sphere.
+    const triangles = (q: typeof phone) =>
+      q.sphereSegments.width * q.sphereSegments.height * 2;
+    expect(triangles(phone)).toBeLessThan(triangles(desktop));
+    expect(triangles(phone)).toBe(240);
+    expect(triangles(desktop)).toBe(512);
+  });
 });
 
 describe('MemoryGraphView', () => {
