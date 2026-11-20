@@ -110,6 +110,66 @@ describe('CameraService', () => {
     expect(service.getStream()).toBeNull();
   });
 
+  it('requests a 640x480 viewfinder by default', async () => {
+    const stream = { active: true, getTracks: () => [] } as unknown as MediaStream;
+    const getUserMedia = vi.fn().mockResolvedValue(stream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: { getUserMedia },
+      configurable: true,
+    });
+
+    await new CameraService().start();
+
+    expect(getUserMedia).toHaveBeenCalledWith(
+      expect.objectContaining({
+        video: expect.objectContaining({
+          width: { ideal: 640 },
+          height: { ideal: 480 },
+        }),
+      }),
+    );
+  });
+
+  it('still honours explicit ideal dimensions', async () => {
+    const stream = { active: true, getTracks: () => [] } as unknown as MediaStream;
+    const getUserMedia = vi.fn().mockResolvedValue(stream);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      value: { getUserMedia },
+      configurable: true,
+    });
+
+    await new CameraService().start({ idealWidth: 1920, idealHeight: 1080 });
+
+    expect(getUserMedia).toHaveBeenCalledWith(
+      expect.objectContaining({
+        video: expect.objectContaining({
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+        }),
+      }),
+    );
+  });
+
+  it('captureFrame still caps at 1024 px by default', () => {
+    const service = new CameraService();
+    const video = { videoWidth: 4000, videoHeight: 3000 } as HTMLVideoElement;
+    const ctx = { drawImage: vi.fn() };
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ctx,
+      toDataURL: vi.fn().mockReturnValue('data:image/jpeg;base64,FRAME'),
+    };
+    vi.spyOn(document, 'createElement').mockReturnValue(
+      canvas as unknown as HTMLElement,
+    );
+
+    const result = service.captureFrame(video);
+    expect(result?.width).toBe(1024);
+    expect(result?.height).toBe(768);
+  });
+
+
   it('captureFrame returns null when the video has no dimensions', () => {
     const service = new CameraService();
     const video = { videoWidth: 0, videoHeight: 0 } as HTMLVideoElement;
