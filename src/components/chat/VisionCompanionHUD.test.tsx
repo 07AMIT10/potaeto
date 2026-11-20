@@ -4,11 +4,25 @@ import { act, render, screen, fireEvent, cleanup, waitFor } from '@testing-libra
 import { VisionCompanionHUD, VISION_UPLOAD_PENDING_KEY } from './VisionCompanionHUD';
 import { captureScreen } from '@/lib/vision/screen';
 import { MAX_UPLOAD_BYTES } from '@/lib/vision/image';
+import { CoreClient } from '@/lib/core/client';
+import type { VisionAnalyzeResult } from '@/lib/core/types';
 
 vi.mock('@/lib/vision/screen', () => ({
   captureScreen: vi.fn(),
   ScreenCaptureUnavailableError: class extends Error {},
 }));
+
+const imageMocks = vi.hoisted(() => ({ prepareImageForUpload: vi.fn() }));
+
+vi.mock('@/lib/vision/image', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/vision/image')>();
+  return {
+    ...actual,
+    // The upload path must stream the File to the core; any call here means a
+    // full-resolution decode slipped back into the renderer.
+    prepareImageForUpload: imageMocks.prepareImageForUpload,
+  };
+});
 
 const markerMocks = vi.hoisted(() => ({ memMark: vi.fn() }));
 
@@ -163,6 +177,7 @@ describe('VisionCompanionHUD', () => {
     cleanup();
     vi.clearAllMocks();
     markerMocks.memMark.mockReset();
+    imageMocks.prepareImageForUpload.mockReset();
     localStorage.clear();
     sessionStorage.clear();
     vi.mocked(captureScreen).mockResolvedValue('data:image/png;base64,U0NSRUVO');
@@ -445,10 +460,12 @@ describe('VisionCompanionHUD', () => {
     expect(calls.some(([url]) => url.includes('/vision/analyze'))).toBe(false);
   });
 
-  it('downscales and sends bounded base64 on Analyze, then releases the preview', async () => {
+  it('uploads the original file with analyzeVisionFile and never re-encodes it', async () => {
     const handleAnalyze = vi.fn();
     const calls = installFetch();
-    const canvas = installCanvasMock();
+    installCanvasMock();
+    const analyzeVisionFile = vi.spyOn(CoreClient.prototype, 'analyzeVisionFile');
+    const analyzeVision = vi.spyOn(CoreClient.prototype, 'analyzeVision');
 
     render(
       <VisionCompanionHUD
@@ -458,75 +475,163 @@ describe('VisionCompanionHUD', () => {
       />
     );
 
+    const file = makeImageFile();
     fireEvent.change(screen.getByLabelText('Upload image'), {
-      target: { files: [makeImageFile()] },
+      target: { files: [file] },
     });
     await screen.findByTestId('upload-preview');
 
-    let resolveBitmap: (bitmap: ImageBitmap) => void = () => {};
-    createImageBitmapMock.mockReturnValueOnce(
-      new Promise<ImageBitmap>((resolve) => {
-        resolveBitmap = resolve;
-      }),
-    );
-
     fireEvent.click(screen.getByText(/Analyze uploaded image/i));
-
-    const processing = await screen.findByRole('button', { name: /Processing image/i });
-    expect(processing).toBeDisabled();
-    expect(handleAnalyze).not.toHaveBeenCalled();
-
-    resolveBitmap(makeBitmap(1600, 600));
 
     await waitFor(() => {
       expect(handleAnalyze).toHaveBeenCalledWith(
         expect.objectContaining({
           description: 'Identified a silver laptop and coffee cup on table',
+          imageBase64: '',
         })
       );
     });
 
+    expect(analyzeVisionFile).toHaveBeenCalledTimes(1);
+    expect(analyzeVisionFile.mock.calls[0][0]).toBe(file);
+    expect(analyzeVisionFile.mock.calls[0][1]).toEqual({
+      prompt: 'Describe what you see in detail.',
+      includeTelemetry: true,
+    });
+    expect(analyzeVision).not.toHaveBeenCalled();
+    expect(imageMocks.prepareImageForUpload).not.toHaveBeenCalled();
+
     const analyzeCall = calls.find(([url]) => url.includes('/vision/analyze'));
     expect(analyzeCall).toBeDefined();
-    const body = JSON.parse(String(analyzeCall![1]?.body));
-    expect(body.image_base64).toBe('VVBMT0FERUQ=');
-    expect(body.image_base64.startsWith('data:')).toBe(false);
+    const form = analyzeCall![1]?.body as FormData;
+    expect(form).toBeInstanceOf(FormData);
+    const uploaded = form.get('file') as File;
+    expect(uploaded).toBeInstanceOf(File);
+    expect(uploaded.name).toBe(file.name);
+    expect(uploaded.size).toBe(file.size);
+    expect(form.get('prompt')).toBe('Describe what you see in detail.');
+    expect(form.get('include_telemetry')).toBe('true');
+    expect((analyzeCall![1]?.headers as Record<string, string>).Authorization).toBeUndefined();
 
-    expect(canvas.toDataURL).toHaveBeenCalledWith('image/jpeg', 0.85);
-    expect(canvas.drawImage).toHaveBeenCalledWith(expect.anything(), 0, 0, 1600, 600);
+    // The File and its preview do not outlive the analysis.
     expect(screen.queryByTestId('upload-preview')).toBeNull();
     expect(screen.queryByText(/Analyze uploaded image/i)).toBeNull();
     expect(screen.getByText(/Identified a silver laptop and coffee cup on table/i)).toBeDefined();
   });
 
-  it('releases the preview and shows an error when an upload cannot be decoded', async () => {
-    const calls = installFetch();
-    createImageBitmapMock.mockRejectedValue(new Error('bad data'));
-    class FailingImage {
-      onload: (() => void) | null = null;
-      onerror: (() => void) | null = null;
-      naturalWidth = 0;
-      naturalHeight = 0;
-      set src(_value: string) {
-        queueMicrotask(() => this.onerror?.());
-      }
+  it('does not decode a 48 MP upload in the renderer', async () => {
+    installFetch();
+    const canvas = installCanvasMock();
+    const readAsDataUrl = vi.spyOn(FileReader.prototype, 'readAsDataURL');
+    const ImageConstructor = vi.fn();
+    vi.stubGlobal('Image', ImageConstructor);
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    const file = new File([new Uint8Array([0xff, 0xd8, 0xff])], '48mp.jpg', {
+      type: 'image/jpeg',
+    });
+    // The size is irrelevant to decoding; what matters is that no code path
+    // asks the decoder for the source dimensions.
+    Object.defineProperty(file, 'size', { value: 6 * 1024 * 1024 });
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [file] },
+    });
+    await screen.findByTestId('upload-preview');
+
+    fireEvent.click(screen.getByText(/Analyze uploaded image/i));
+
+    await waitFor(() =>
+      expect(screen.getByText(/Identified a silver laptop and coffee cup on table/i)).toBeDefined(),
+    );
+
+    // Exactly one decode: the bounded 320 px preview. There is no second,
+    // full-resolution bitmap and no canvas re-encode for upload.
+    expect(createImageBitmapMock).toHaveBeenCalledTimes(1);
+    expect(createImageBitmapMock).toHaveBeenCalledWith(file, {
+      resizeWidth: 320,
+      resizeQuality: 'low',
+    });
+    for (const call of createImageBitmapMock.mock.calls) {
+      expect(call[1]).toMatchObject({ resizeWidth: 320 });
     }
-    vi.stubGlobal('Image', FailingImage);
+    expect(canvas.toDataURL).toHaveBeenCalledTimes(1);
+    expect(canvas.toDataURL).toHaveBeenCalledWith('image/jpeg', 0.6);
+    expect(canvas.drawImage).toHaveBeenCalledTimes(1);
+    expect(canvas.drawImage).not.toHaveBeenCalledWith(expect.anything(), 0, 0, 1600, 600);
+    expect(ImageConstructor).not.toHaveBeenCalled();
+    expect(readAsDataUrl).not.toHaveBeenCalled();
+    expect(imageMocks.prepareImageForUpload).not.toHaveBeenCalled();
+  });
+
+  it('keeps the bounded preview while the multipart upload is in flight', async () => {
+    const calls = installFetch();
+    installCanvasMock();
+
+    let resolveUpload: (value: VisionAnalyzeResult) => void = () => {};
+    vi.spyOn(CoreClient.prototype, 'analyzeVisionFile').mockReturnValueOnce(
+      new Promise<VisionAnalyzeResult>((resolve) => {
+        resolveUpload = resolve;
+      }),
+    );
 
     render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
 
     fireEvent.change(screen.getByLabelText('Upload image'), {
-      target: { files: [makeImageFile('broken.png')] },
+      target: { files: [makeImageFile()] },
     });
-    await screen.findByTestId('upload-preview-fallback');
+    await screen.findByTestId('upload-preview');
+
+    fireEvent.click(screen.getByText(/Analyze uploaded image/i));
+
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Analyzing…/i })).toBeDisabled(),
+    );
+    expect(screen.getByTestId('upload-preview')).toBeDefined();
+    expect(calls.some(([url]) => url.includes('/vision/analyze'))).toBe(false);
+
+    resolveUpload({
+      ok: true,
+      description: 'Uploaded frame analyzed',
+      telemetry: null,
+      provider: 'openrouter',
+      model: 'test/vision',
+      dimensions: {
+        original_width: 100,
+        original_height: 100,
+        processed_width: 100,
+        processed_height: 100,
+      },
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText(/Uploaded frame analyzed/i)).toBeDefined(),
+    );
+    expect(screen.queryByTestId('upload-preview')).toBeNull();
+  });
+
+  it('surfaces a server error for an upload without a local decode', async () => {
+    const calls = installFetch({ analyzeOk: false, analyzeStatus: 503 });
+    installCanvasMock();
+
+    render(<VisionCompanionHUD isOpen={true} onClose={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText('Upload image'), {
+      target: { files: [makeImageFile('unreadable-by-client.png')] },
+    });
+    await screen.findByTestId('upload-preview');
 
     fireEvent.click(screen.getByText(/Analyze uploaded image/i));
 
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent(/Could not decode this image/i);
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /Vision analysis is not configured/i,
+      );
     });
-    expect(screen.queryByTestId('upload-preview-fallback')).toBeNull();
-    expect(calls.some(([url]) => url.includes('/vision/analyze'))).toBe(false);
+    expect(screen.queryByTestId('upload-preview')).toBeNull();
+    expect(calls.some(([url]) => url.includes('/vision/analyze'))).toBe(true);
+    expect(imageMocks.prepareImageForUpload).not.toHaveBeenCalled();
   });
 
   it('rejects non-image uploads with a visible error', async () => {

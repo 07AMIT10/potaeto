@@ -314,6 +314,43 @@ describe('ChatUI approval resume', () => {
     expect(screen.getAllByText('Run pwd')).toHaveLength(1);
     expect(mocks.chatStream).toHaveBeenCalledTimes(2);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await waitFor(
+      () => expect(screen.getByPlaceholderText(/message potaeto/i)).not.toBeDisabled(),
+      { timeout: 5000 },
+    );
+  });
+
+  it('keeps the composer disabled and unfocused while an approval is active, then re-enables it after Later', async () => {
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield approvalEvent('appr-focus');
+      yield { type: 'done', data: { message_id: 'asst-pending' } };
+    });
+
+    renderClassicChat();
+    await sendFirstTurn('Run pwd');
+
+    const input = await screen.findByPlaceholderText(/message potaeto/i);
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toBeInTheDocument();
+
+    // The modal mount blur must survive ChatBase's "focus after loading"
+    // effect: with inputDisabled the composer cannot reclaim focus and the
+    // Android IME stays down.
+    await waitFor(() => expect(input).toBeDisabled());
+    expect(input).not.toHaveFocus();
+    expect(document.activeElement).not.toBe(input);
+
+    fireEvent.click(screen.getByRole('button', { name: /^later$/i }));
+
+    await waitFor(
+      () => expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+      { timeout: 5000 },
+    );
+    await waitFor(
+      () => expect(input).not.toBeDisabled(),
+      { timeout: 5000 },
+    );
+    await waitFor(() => expect(input).toHaveFocus(), { timeout: 5000 });
   });
 
   it('removes the empty approval placeholder before resuming', async () => {
@@ -389,6 +426,10 @@ describe('ChatUI approval resume', () => {
 
     expect(mocks.chatStream).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('approval-status')).toHaveTextContent(/not run/i);
+    await waitFor(
+      () => expect(screen.getByPlaceholderText(/message potaeto/i)).not.toBeDisabled(),
+      { timeout: 5000 },
+    );
 
     // The rejected turn never produced assistant text, so its placeholder is
     // dropped instead of lingering as a blank bubble.
