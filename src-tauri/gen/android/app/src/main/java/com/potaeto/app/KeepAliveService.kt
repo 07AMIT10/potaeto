@@ -31,16 +31,42 @@ import androidx.core.content.ContextCompat
  * the app, at which point a cached host is acceptable again.
  *
  * Threading: every callback runs on the main thread.
+ *
+ * Promotion happens in [onCreate], not [onStartCommand]. `startForegroundService`
+ * arms a platform deadline (`ForegroundServiceDidNotStartInTimeException`) that
+ * only `startForeground` clears; the service is also stopped from
+ * `MainActivity.onResume` after a quick Home/picker round trip. Promoting first
+ * thing in `onCreate` closes both races: the deadline is met even under load, and
+ * a stop that lands before `onStartCommand` cannot leave an un-promoted start
+ * behind. [onStartCommand] stays idempotent for a re-created service.
  */
 class KeepAliveService : Service() {
+    /** True once `startForeground` succeeded for this instance. Main thread only. */
+    private var promoted = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
+        // First statement after the channel exists: the FGS deadline is already
+        // counting down from startForegroundService. Failure stops the service
+        // quietly so the host simply stays cached as it was before.
+        promoteToForeground()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Idempotent: onCreate normally promoted already. Re-created or repeated
+        // starts still satisfy the FGS contract instead of relying on this call
+        // being the first one to arrive.
+        if (!promoted) promoteToForeground()
+        if (!promoted) stopSelf(startId)
+        return START_NOT_STICKY
+    }
+
+    /** Promotes this instance; logs the verification marker. Never throws. */
+    private fun promoteToForeground() {
+        if (promoted) return
         val notification = buildNotification()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -52,15 +78,17 @@ class KeepAliveService : Service() {
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
+            promoted = true
             Log.i(TAG, "$MARKER foreground")
         } catch (t: Throwable) {
             // Missing type permission, blocked start, or a platform refusal.
             // Give up quietly: the host simply stays cached as it was before.
+            // Stopping also cancels the pending FGS deadline, so no
+            // ForegroundServiceDidNotStartInTimeException follows.
+            promoted = false
             Log.w(TAG, "$MARKER startForeground failed: ${t.javaClass.simpleName}", t)
-            stopSelf(startId)
-            return START_NOT_STICKY
+            runCatching { stopSelf() }
         }
-        return START_NOT_STICKY
     }
 
     /**
@@ -153,11 +181,16 @@ class KeepAliveService : Service() {
             }
         }
 
-        /** Stops the keep-alive; safe to call when nothing is running. */
+        /**
+         * Stops the keep-alive; safe to call when nothing is running, when the
+         * service was never promoted, or when a stop races `onCreate` (for
+         * example a quick pause/resume). Never throws: the worst case is that
+         * the platform dozes the service on its own.
+         */
         fun stop(context: Context) {
             try {
                 context.stopService(Intent(context, KeepAliveService::class.java))
-            } catch (t: RuntimeException) {
+            } catch (t: Throwable) {
                 Log.w(TAG, "$MARKER stop failed: ${t.javaClass.simpleName}")
             }
         }

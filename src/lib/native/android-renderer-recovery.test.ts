@@ -169,11 +169,86 @@ describe('foreground-service keep-alive', () => {
     expect(mainActivityKt).toMatch(
       /override fun onPause\(\) \{[\s\S]*?RendererRecovery\.setVisible\(this, false\)[\s\S]*?if \(isFinishing\) \{[\s\S]*?KeepAliveService\.stop\(this\)[\s\S]*?else \{[\s\S]*?KeepAliveService\.start\(this\)/,
     );
-    expect(mainActivityKt).toMatch(
-      /override fun onResume\(\) \{[\s\S]*?RendererRecovery\.setVisible\(this, true\)[\s\S]*?KeepAliveService\.stop\(this\)/,
-    );
+    // onResume only schedules the stop; it never stops inline (see the race
+    // tests below).
+    const onResumeBody =
+      mainActivityKt.match(/override fun onResume\(\) \{[\s\S]*?\n  \}/)?.[0] ?? '';
+    expect(onResumeBody).toContain('RendererRecovery.setVisible(this, true)');
+    expect(onResumeBody).toContain('scheduleStop()');
+    expect(onResumeBody).not.toContain('KeepAliveService.stop');
     // The keep-alive must never be able to take the Activity down.
     expect(keepAliveKt).toMatch(/catch \(t: IllegalStateException\)/);
     expect(keepAliveKt).toMatch(/catch \(t: SecurityException\)/);
+  });
+});
+
+describe('foreground-service start/stop race', () => {
+  it('promotes to foreground inside onCreate, before onStartCommand', () => {
+    const onCreateBody =
+      keepAliveKt.match(/override fun onCreate\(\) \{[\s\S]*?\n    \}/)?.[0] ?? '';
+    expect(onCreateBody).toContain('super.onCreate()');
+    expect(onCreateBody).toContain('createChannel()');
+    expect(onCreateBody).toContain('promoteToForeground()');
+    // startForeground must run after the channel exists and before onCreate
+    // returns; onStartCommand can arrive late (or never, if a racing stop wins).
+    expect(onCreateBody.indexOf('createChannel()')).toBeLessThan(
+      onCreateBody.indexOf('promoteToForeground()'),
+    );
+
+    const promoteBody =
+      keepAliveKt.match(/private fun promoteToForeground\(\) \{[\s\S]*?\n    \}/)?.[0] ?? '';
+    expect(promoteBody).toContain('if (promoted) return');
+    expect(promoteBody).toContain('startForeground(');
+    expect(promoteBody).toContain('ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE');
+    expect(promoteBody).toContain('startForeground(NOTIFICATION_ID, notification)');
+    // Marker only after a successful promotion, and a failure stops the
+    // service so the platform deadline is cancelled instead of crashing.
+    expect(promoteBody).toMatch(/promoted = true\s*\n\s*Log\.i\(TAG, "\$MARKER foreground"\)/);
+    expect(promoteBody).toContain('promoted = false');
+    expect(promoteBody).toContain('runCatching { stopSelf() }');
+  });
+
+  it('keeps onStartCommand idempotent and non-sticky', () => {
+    const onStartBody =
+      keepAliveKt.match(
+        /override fun onStartCommand\(intent: Intent\?, flags: Int, startId: Int\): Int \{[\s\S]*?\n    \}/,
+      )?.[0] ?? '';
+    expect(onStartBody).toContain('if (!promoted) promoteToForeground()');
+    expect(onStartBody).toContain('stopSelf(startId)');
+    expect(onStartBody).toContain('START_NOT_STICKY');
+    // onStartCommand is no longer the only promotion point.
+    expect(onStartBody).not.toContain('ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE');
+  });
+
+  it('delays the resume stop and cancels it on pause and destroy', () => {
+    expect(mainActivityKt).toContain('Handler(Looper.getMainLooper())');
+    expect(mainActivityKt).toMatch(/private var pendingStop: Runnable\? = null/);
+    expect(mainActivityKt).toContain('const val STOP_DELAY_MS = 1_000L');
+    expect(mainActivityKt).toMatch(/mainHandler\.postDelayed\(stop, STOP_DELAY_MS\)/);
+
+    // The runnable is tracked, cleared before posting, and removed on cancel.
+    const scheduleBody =
+      mainActivityKt.match(/private fun scheduleStop\(\) \{[\s\S]*?\n  \}/)?.[0] ?? '';
+    expect(scheduleBody).toContain('cancelPendingStop()');
+    expect(scheduleBody).toContain('pendingStop = stop');
+    expect(scheduleBody).toMatch(/pendingStop = null\s*\n\s*KeepAliveService\.stop\(this\)/);
+
+    const cancelBody =
+      mainActivityKt.match(/private fun cancelPendingStop\(\) \{[\s\S]*?\n  \}/)?.[0] ?? '';
+    expect(cancelBody).toContain('mainHandler.removeCallbacks(it)');
+    expect(cancelBody).toContain('pendingStop = null');
+
+    // Both teardown paths cancel first, so a stale stop cannot land on the
+    // service started by the following onPause.
+    expect(mainActivityKt).toMatch(/override fun onPause\(\) \{\s*\n\s*cancelPendingStop\(\)/);
+    expect(mainActivityKt).toMatch(/override fun onDestroy\(\) \{\s*\n\s*cancelPendingStop\(\)/);
+  });
+
+  it('makes stop safe when the service was never promoted', () => {
+    const stopBody =
+      keepAliveKt.match(/fun stop\(context: Context\) \{[\s\S]*?\n        \}/)?.[0] ?? '';
+    expect(stopBody).toContain('context.stopService(');
+    expect(stopBody).toMatch(/catch \(t: Throwable\)/);
+    expect(stopBody).toContain('Log.w(TAG, "$MARKER stop failed');
   });
 });
