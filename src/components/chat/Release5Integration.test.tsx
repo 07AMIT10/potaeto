@@ -283,6 +283,22 @@ describe('Release 5 End-to-End Frontend Integration', () => {
         expect(screen.queryByTestId('vision-companion-hud')).toBeNull();
       });
     });
+
+    it('closes the Vision HUD before opening the Executive Center', async () => {
+      render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+      fireEvent.click(screen.getByTitle('Toggle Vision HUD'));
+      expect(await screen.findByTestId('vision-companion-hud')).toBeInTheDocument();
+
+      // The header ⚡ button mounts the graph/Crons tabs; the camera stream
+      // must be released first so both are not decoding at once.
+      fireEvent.click(screen.getByTestId('open-executive-drawer-btn'));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('vision-companion-hud')).toBeNull();
+      });
+      expect(await screen.findByTestId('task-workflow-drawer')).toBeInTheDocument();
+    });
   });
 
   describe('Pillar 3: Interactive Visual DAG Workflow Canvas', () => {
