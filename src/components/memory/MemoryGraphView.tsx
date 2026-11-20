@@ -57,14 +57,15 @@ export const GRAPH_PHONE_MAX_CSS_WIDTH = 640;
  * Pick the cheapest WebGL settings that still look sharp on the current
  * viewport. Phones pay for every extra device pixel and every sphere triangle,
  * and the 3D graph renders hundreds of spheres at once, so both are reduced
- * below 640 CSS px. Desktop keeps the original quality.
+ * below 640 CSS px: three-quarter-resolution rendering (0.75 device pixels per
+ * CSS pixel) and 8x6 sphere tessellation. Desktop keeps the original quality.
  */
 export function graphQuality(width: number, dpr: number): GraphQuality {
   const phone = width < GRAPH_PHONE_MAX_CSS_WIDTH;
   const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
   return {
-    pixelRatio: Math.min(safeDpr, phone ? 1 : 2),
-    sphereSegments: phone ? { width: 12, height: 10 } : { width: 16, height: 16 },
+    pixelRatio: phone ? 0.75 : Math.min(safeDpr, 2),
+    sphereSegments: phone ? { width: 8, height: 6 } : { width: 16, height: 16 },
   };
 }
 
@@ -344,8 +345,8 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
       renderer.setSize(width, height);
-      // Phones render at CSS resolution (1.0) instead of paying for every
-      // device pixel; desktop keeps the 2x cap for sharpness.
+      // Phones render at 0.75 device pixels per CSS pixel instead of paying for
+      // every device pixel; desktop keeps the 2x cap for sharpness.
       renderer.setPixelRatio(quality.pixelRatio);
       container.replaceChildren();
       container.appendChild(renderer.domElement);
