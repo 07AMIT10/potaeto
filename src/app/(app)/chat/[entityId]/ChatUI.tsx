@@ -1260,6 +1260,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
             input={input}
             onInputChange={setInput}
             onSend={send}
+            inputDisabled={Boolean(activeApproval)}
             onReaction={handleReaction}
             onRegenerate={regenerate}
             onSpeak={(text) => { void speechPlayer.speak(text, { voice: selectedVoice }); }}

@@ -148,12 +148,16 @@ export function ChatBase({
     memMark('chat:mounted', messages.length);
   }, [messages.length]);
 
-  // Focus input after loading completes.
+  // Focus input after loading completes, unless the composer is disabled.
+  //
+  // The approval modal blurs the composer on mount to close the on-screen
+  // keyboard; focusing it here while that modal is up would immediately show
+  // the IME again and push the action row off-screen on phones.
   useEffect(() => {
-    if (!loading && !initialLoading) {
+    if (!loading && !initialLoading && !inputDisabled) {
       inputRef.current?.focus();
     }
-  }, [loading, initialLoading]);
+  }, [loading, initialLoading, inputDisabled]);
 
   // -----------------------------------------------------------------------
   // Render
