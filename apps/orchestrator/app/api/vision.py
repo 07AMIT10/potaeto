@@ -15,12 +15,15 @@ import base64
 import json
 import logging
 import os
+import warnings
+from collections.abc import AsyncIterator
 from io import BytesIO
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from PIL import Image
 from pydantic import BaseModel
+from starlette.datastructures import FormData
 
 from app.auth.dependencies import AuthContext, require_device
 from app.hardware.unified_bridge import get_unified_bridge
@@ -36,14 +39,17 @@ DEFAULT_TARGET_DIMENSION = 768
 #: Hard cap on the raw HTTP request body (JSON base64 or multipart upload).
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 #: Hard cap on decoded image pixels, checked from the header before decoding.
-MAX_IMAGE_PIXELS = 40_000_000
+#: 50 MP accepts a full-resolution 8000x6000 (48 MP) phone photo while still
+#: refusing anything larger before the core allocates a decode buffer.
+MAX_IMAGE_PIXELS = 50_000_000
 
 #: The free, vision-capable OpenRouter model used when ``POTAETO_VISION_MODEL``
 #: is unset. Discovered from ``GET https://openrouter.ai/api/v1/models``.
 DEFAULT_VISION_MODEL = "nvidia/nemotron-3.5-super-vl:free"
 
 # Let Pillow refuse decompression bombs. The explicit header-size check below
-# rejects anything above ``MAX_IMAGE_PIXELS`` before pixels are decoded.
+# rejects anything above ``MAX_IMAGE_PIXELS`` before pixels are decoded; Pillow
+# itself only hard-fails above twice that, so the explicit check is the guard.
 Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
 
 
@@ -178,6 +184,35 @@ def parse_include_telemetry(value: Any, *, form_value: bool = False) -> bool:
     )
 
 
+def _open_image_header(raw_bytes: bytes) -> Image.Image:
+    """Open an image and read its header, without decoding pixels.
+
+    ``Image.open`` only parses the container, so this is safe for 48 MP inputs.
+    Images above ``MAX_IMAGE_PIXELS`` are left to the explicit caller check;
+    Pillow's own warning would fire for 50-100 MP inputs that we deliberately
+    handle ourselves.
+    """
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+        return Image.open(BytesIO(raw_bytes))
+
+
+def _draft_to_target(img: Image.Image, target: int) -> None:
+    """Ask JPEG decoders for a DCT-scaled decode no smaller than ``target``.
+
+    A 48 MP JPEG is 144 MB as raw RGB. ``draft`` lets libjpeg decode at 1/2,
+    1/4, or 1/8 scale, so the full-resolution buffer never materializes. The
+    chosen scale always keeps both sides >= ``target``, so the subsequent
+    ``thumbnail`` still produces the exact same output dimensions.
+    """
+    if getattr(img, "format", None) != "JPEG":
+        return
+    try:
+        img.draft("RGB", (target, target))
+    except Exception:  # draft is an optimisation, never a failure
+        logger.debug("JPEG draft downscale unavailable", exc_info=True)
+
+
 def process_and_downsample_image(
     raw_bytes: bytes,
     target_dimension: int = DEFAULT_TARGET_DIMENSION,
@@ -197,7 +232,7 @@ def process_and_downsample_image(
         )
 
     try:
-        img = Image.open(BytesIO(raw_bytes))
+        img = _open_image_header(raw_bytes)
         orig_w, orig_h = img.size
     except Image.DecompressionBombError as exc:
         raise HTTPException(
@@ -216,7 +251,7 @@ def process_and_downsample_image(
     try:
         img.verify()
         # verify() invalidates file pointer; reopen for processing
-        img = Image.open(BytesIO(raw_bytes))
+        img = _open_image_header(raw_bytes)
     except Image.DecompressionBombError as exc:
         raise HTTPException(
             status_code=400,
@@ -227,9 +262,19 @@ def process_and_downsample_image(
 
     clamped_target = clamp_dimension(target_dimension)
 
-    # Downsample if exceeds target
+    # Downsample if exceeds target. The draft keeps the decode buffer small for
+    # large JPEGs; thumbnail() still lands on the requested dimensions.
     if max(orig_w, orig_h) > clamped_target:
-        img.thumbnail((clamped_target, clamped_target), Image.Resampling.LANCZOS)
+        _draft_to_target(img, clamped_target)
+        try:
+            img.thumbnail((clamped_target, clamped_target), Image.Resampling.LANCZOS)
+        except Image.DecompressionBombError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Image exceeds the {MAX_IMAGE_PIXELS} pixel limit",
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid image format: {exc}") from exc
 
     proc_w, proc_h = img.size
 
@@ -264,7 +309,13 @@ def _decode_base64_image(value: str, *, detail: str) -> bytes:
 
 
 async def _read_limited_body(request: Request) -> bytes:
-    """Read the request body, rejecting anything above ``MAX_REQUEST_BYTES``."""
+    """Read the request body, rejecting anything above ``MAX_REQUEST_BYTES``.
+
+    The body is accumulated in bounded chunks instead of ``request.body()`` so a
+    chunked upload without a ``Content-Length`` cannot grow the core's buffer
+    past the cap. The stream is consumed exactly once; multipart parsing replays
+    the bytes we already hold (see ``_parse_multipart_form``).
+    """
     declared = request.headers.get("content-length")
     if declared:
         try:
@@ -277,13 +328,36 @@ async def _read_limited_body(request: Request) -> bytes:
                 detail=f"Request body exceeds the {MAX_REQUEST_BYTES} byte limit",
             )
 
-    body = await request.body()
-    if len(body) > MAX_REQUEST_BYTES:
-        raise HTTPException(
-            status_code=413,
-            detail=f"Request body exceeds the {MAX_REQUEST_BYTES} byte limit",
-        )
-    return body
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_REQUEST_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Request body exceeds the {MAX_REQUEST_BYTES} byte limit",
+            )
+    return bytes(body)
+
+
+async def _parse_multipart_form(request: Request, body: bytes) -> FormData:
+    """Parse an already-read multipart body exactly once.
+
+    ``request.form()`` would replay Starlette's cached body, which duplicates
+    the whole upload in memory. Feeding the parser the bytes we already hold
+    keeps one copy of the (max 8 MB) body; file parts above 1 MB spool to a
+    temporary file, so a 48 MP JPEG never sits in memory twice.
+    """
+    from starlette.formparsers import MultiPartException, MultiPartParser
+
+    async def _iter_body() -> AsyncIterator[bytes]:
+        yield body
+        yield b""
+
+    parser = MultiPartParser(request.headers, _iter_body())
+    try:
+        return await parser.parse()
+    except MultiPartException as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid form payload: {exc}") from exc
 
 
 def _mock_vision_enabled(request: Request) -> bool:
@@ -438,36 +512,52 @@ async def analyze_image(
     raw_body = await _read_limited_body(request)
 
     if "multipart/form-data" in content_type:
+        # The body was already read (and capped) above, so the form parser is
+        # fed those bytes instead of re-reading the request. File parts larger
+        # than 1 MB spool to disk and the 8 MB cap bounds the whole body, so
+        # the multipart route is safe as the primary upload path. Close the
+        # form before the (slow) provider call so the spool is released
+        # promptly.
         try:
-            form = await request.form()
+            form = await _parse_multipart_form(request, raw_body)
+        except HTTPException:
+            raise
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid form payload: {exc}") from exc
 
-        file_item = form.get("file") or form.get("image")
-        if file_item and hasattr(file_item, "read"):
-            raw_bytes = await file_item.read()
-        elif "image_base64" in form:
-            raw_bytes = _decode_base64_image(
-                str(form["image_base64"]),
-                detail="Invalid base64 encoding in form",
-            )
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail="Missing 'file', 'image', or 'image_base64' in form body",
-            )
+        try:
+            file_item = form.get("file") or form.get("image")
+            if file_item and hasattr(file_item, "read"):
+                raw_bytes = await file_item.read()
+                if len(raw_bytes) > MAX_REQUEST_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Image payload exceeds the {MAX_REQUEST_BYTES} byte limit",
+                    )
+            elif "image_base64" in form:
+                raw_bytes = _decode_base64_image(
+                    str(form["image_base64"]),
+                    detail="Invalid base64 encoding in form",
+                )
+            else:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Missing 'file', 'image', or 'image_base64' in form body",
+                )
 
-        if "prompt" in form and form["prompt"]:
-            prompt_value = form["prompt"]
-            if not isinstance(prompt_value, str):
-                raise HTTPException(status_code=400, detail="prompt must be a string")
-            prompt = prompt_value
-        if "include_telemetry" in form:
-            include_telemetry = parse_include_telemetry(
-                form["include_telemetry"], form_value=True
-            )
-        if "max_dimension" in form:
-            max_dimension = parse_max_dimension(form["max_dimension"], form_value=True)
+            if "prompt" in form and form["prompt"]:
+                prompt_value = form["prompt"]
+                if not isinstance(prompt_value, str):
+                    raise HTTPException(status_code=400, detail="prompt must be a string")
+                prompt = prompt_value
+            if "include_telemetry" in form:
+                include_telemetry = parse_include_telemetry(
+                    form["include_telemetry"], form_value=True
+                )
+            if "max_dimension" in form:
+                max_dimension = parse_max_dimension(form["max_dimension"], form_value=True)
+        finally:
+            await form.close()
     else:
         try:
             body = json.loads(raw_body) if raw_body else None

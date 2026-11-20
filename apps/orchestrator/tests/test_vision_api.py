@@ -23,6 +23,28 @@ def create_test_image_bytes(width: int = 100, height: int = 100, color: tuple[in
     return buf.getvalue()
 
 
+@pytest.fixture(scope="module")
+def image_48mp_jpeg() -> bytes:
+    """A real 8000x6000 (48 MP) JPEG, ~0.5 MB on the wire.
+
+    Grayscale keeps the fixture's transient encode buffer at 48 MB instead of
+    144 MB; the endpoint converts to RGB during processing either way.
+    """
+    img = Image.new("L", (8000, 6000), 90)
+    buf = BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return buf.getvalue()
+
+
+@pytest.fixture(scope="module")
+def image_54mp_png() -> bytes:
+    """A 9000x6000 (54 MP) PNG header, above the 50 MP cap."""
+    img = Image.new("L", (9000, 6000), 90)
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
 @pytest.fixture(autouse=True)
 def clean_bridge(monkeypatch):
     """Ensure clean bridge state and explicit test-only mock around every test."""
@@ -114,6 +136,37 @@ def test_process_and_downsample_rejects_oversized_pixels(monkeypatch):
     assert "pixel limit" in getattr(exc_info.value, "detail", "")
 
 
+def test_pixel_cap_accepts_48mp_and_rejects_above_50mp():
+    """The guard is 50 MP: 8000x6000 is accepted, 54 MP is a 400."""
+    assert vision_module.MAX_IMAGE_PIXELS == 50_000_000
+    assert 8000 * 6000 <= vision_module.MAX_IMAGE_PIXELS
+    assert 9000 * 6000 > vision_module.MAX_IMAGE_PIXELS
+
+
+def test_process_and_downsample_accepts_48mp(image_48mp_jpeg):
+    """A full-resolution 48 MP JPEG is decoded and downsampled in the core."""
+    proc_bytes, mime, orig_w, orig_h, proc_w, proc_h = process_and_downsample_image(
+        image_48mp_jpeg, target_dimension=1024
+    )
+    assert (orig_w, orig_h) == (8000, 6000)
+    assert mime == "image/jpeg"
+    assert max(proc_w, proc_h) <= 1024
+    # 4:3 at the 1024 clamp.
+    assert (proc_w, proc_h) == (1024, 768)
+
+    with Image.open(BytesIO(proc_bytes)) as out:
+        assert out.size == (1024, 768)
+        assert out.mode == "RGB"
+
+
+def test_process_and_downsample_rejects_above_50mp(image_54mp_png):
+    """A 54 MP image is refused by the real 50 MP guard, before decode."""
+    with pytest.raises(Exception) as exc_info:
+        process_and_downsample_image(image_54mp_png, target_dimension=1024)
+    assert getattr(exc_info.value, "status_code", None) == 400
+    assert "pixel limit" in getattr(exc_info.value, "detail", "")
+
+
 def test_process_and_downsample_invalid_image():
     """Invalid image data raises 400 Bad Request."""
     with pytest.raises(Exception):
@@ -184,6 +237,51 @@ def test_vision_analyze_multipart_success(client, auth_headers):
     assert data["ok"] is True
     assert data["dimensions"]["original_width"] == 150
     assert data["dimensions"]["original_height"] == 150
+
+
+def test_vision_analyze_multipart_48mp(client, auth_headers, image_48mp_jpeg):
+    """The primary multipart route accepts a 48 MP upload and bounds the output."""
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        data={"prompt": "Describe the photo", "include_telemetry": "false", "max_dimension": "1024"},
+        files={"file": ("potaeto-48mp.jpg", image_48mp_jpeg, "image/jpeg")},
+    )
+
+    assert res.status_code == 200, res.text
+    data = res.json()
+    assert data["ok"] is True
+    assert data["provider"] == "mock-vision"
+    dims = data["dimensions"]
+    assert dims["original_width"] == 8000
+    assert dims["original_height"] == 6000
+    # Regression: the downsampled response never exceeds the 1024 clamp.
+    assert dims["processed_width"] <= 1024
+    assert dims["processed_height"] <= 1024
+    assert (dims["processed_width"], dims["processed_height"]) == (1024, 768)
+
+
+def test_vision_analyze_multipart_image_field(client, auth_headers):
+    """The legacy 'image' field name still works for multipart uploads."""
+    raw_bytes = create_test_image_bytes(96, 96)
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        files={"image": ("test.png", raw_bytes, "image/png")},
+    )
+    assert res.status_code == 200
+    assert res.json()["dimensions"]["original_width"] == 96
+
+
+def test_vision_analyze_multipart_rejects_oversized_body(client, auth_headers):
+    """The 8 MB request cap applies to the multipart route too (413)."""
+    big = b"\xff" * (vision_module.MAX_REQUEST_BYTES + 1024)
+    res = client.post(
+        "/v1/vision/analyze",
+        headers=auth_headers,
+        files={"file": ("big.jpg", big, "image/jpeg")},
+    )
+    assert res.status_code == 413
 
 
 def test_vision_analyze_invalid_payload(client, auth_headers):
