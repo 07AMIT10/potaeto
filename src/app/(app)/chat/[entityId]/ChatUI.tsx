@@ -827,6 +827,16 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   }, []);
 
   // -----------------------------------------------------------------------
+  // Executive Center
+  // -----------------------------------------------------------------------
+  // Opening the drawer mounts the graph/Crons tabs, so release the camera
+  // stream first: the Vision HUD must not keep decoding alongside them.
+  const openExecutiveDrawer = useCallback(() => {
+    setIsVisionHUDOpen(false);
+    setIsExecutiveDrawerOpen(true);
+  }, []);
+
+  // -----------------------------------------------------------------------
   // Scroll to message (for search and timeline)
   // -----------------------------------------------------------------------
   const scrollToMessage = useCallback((index: number) => {
@@ -879,7 +889,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       <div className="flex items-center gap-1.5 min-w-0 shrink-0">
         <button
           type="button"
-          onClick={() => setIsExecutiveDrawerOpen(true)}
+          onClick={openExecutiveDrawer}
           className="btn-ghost p-1.5 text-[var(--muted)] hover:text-potato-600 transition-colors shrink-0 text-base rounded-lg"
           title="Executive Center & Workflows"
           aria-label="Potaeto Executive Center"
@@ -1253,6 +1263,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
             messages={messages}
             entityName={entityName}
             avatarTemplate={avatarTemplate}
+            conversationId={conversationId ?? entityId}
             loading={loading}
             streaming={streaming}
             initialLoading={initialLoading}
