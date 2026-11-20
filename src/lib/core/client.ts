@@ -44,6 +44,7 @@ import type {
   TelemetryData,
   TelemetryHistory,
   UpdateJobPatch,
+  VisionAnalyzeFileInput,
   VisionAnalyzeInput,
   VisionAnalyzeResult,
   WorkflowExecutionResponse,
@@ -536,6 +537,27 @@ export class CoreClient {
           : {}),
       }),
     });
+  }
+
+  /**
+   * Analyze an uploaded image as multipart/form-data.
+   *
+   * The File is sent as-is: the renderer never decodes the original pixels, so
+   * a multi-megapixel photo costs the WebView only the request streams. The
+   * browser must set the multipart boundary, so no Content-Type header is set.
+   */
+  async analyzeVisionFile(
+    file: File,
+    options: VisionAnalyzeFileInput = {},
+  ): Promise<VisionAnalyzeResult> {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    if (options.prompt !== undefined) form.append('prompt', options.prompt);
+    form.append('include_telemetry', String(options.includeTelemetry ?? true));
+    if (options.maxDimension !== undefined) {
+      form.append('max_dimension', String(options.maxDimension));
+    }
+    return this.requestForm<VisionAnalyzeResult>('/v1/vision/analyze', form);
   }
 
   /** Fetch connection, transport, and firmware handshake status. */
@@ -1039,6 +1061,34 @@ export class CoreClient {
       credentials: 'include',
       headers,
     });
+  }
+
+  /**
+   * Authenticated multipart request.
+   *
+   * Content-Type is deliberately omitted: the browser sets it with the
+   * generated boundary, and overriding it with `application/json` would make
+   * the core parse the body as JSON and fail.
+   */
+  private async requestForm<T>(path: string, form: FormData): Promise<T> {
+    const headers: Record<string, string> = {};
+    if (typeof window !== 'undefined') {
+      const token = localStorage.getItem('potaeto_device_token');
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+    }
+    const response = await fetch(`${this.baseUrl}${path}`, {
+      method: 'POST',
+      body: form,
+      credentials: 'include',
+      headers,
+    });
+    if (!response.ok) {
+      throw new CoreError(
+        await serverErrorMessage(response, `${path} failed (${response.status})`),
+        response.status,
+      );
+    }
+    return (await response.json()) as T;
   }
 
   private async requestJson<T>(path: string, init?: RequestInit): Promise<T> {
