@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import {
+  MAX_PREVIEW_PIXELS,
   MAX_UPLOAD_BYTES,
   MAX_UPLOAD_DIMENSION,
   MAX_UPLOAD_PIXELS,
@@ -196,6 +197,70 @@ describe('createUploadPreview', () => {
 
     expect(UPLOAD_PREVIEW_MAX_BYTES).toBe(40 * 1024);
     expect(preview).toEqual({ kind: 'fallback', reason: 'too_large' });
+  });
+
+  it('skips the decoder entirely for a 48 MP JPEG', async () => {
+    const createImageBitmap = vi.fn(async () => makeBitmap(320, 240));
+    vi.stubGlobal('createImageBitmap', createImageBitmap);
+    const canvas = installCanvasMock();
+    const file = jpegFile(8000, 6000, 'IMG_4800.jpg');
+    expect(8000 * 6000).toBe(48_000_000);
+    expect(MAX_PREVIEW_PIXELS).toBe(24_000_000);
+
+    const preview = await createUploadPreview(file);
+
+    expect(preview).toEqual({ kind: 'fallback', reason: 'too_large' });
+    // The header alone is enough; decoding is the memory spike we are avoiding.
+    expect(createImageBitmap).not.toHaveBeenCalled();
+    expect(canvas.toDataURL).not.toHaveBeenCalled();
+  });
+
+  it('skips the decoder entirely for a 48 MP PNG', async () => {
+    const createImageBitmap = vi.fn(async () => makeBitmap(320, 240));
+    vi.stubGlobal('createImageBitmap', createImageBitmap);
+    installCanvasMock();
+
+    const preview = await createUploadPreview(pngFile(8000, 6000, 'shot-48mp.png'));
+
+    expect(preview).toEqual({ kind: 'fallback', reason: 'too_large' });
+    expect(createImageBitmap).not.toHaveBeenCalled();
+  });
+
+  it('still previews a 12 MP photo', async () => {
+    const createImageBitmap = vi.fn(async () => makeBitmap(320, 240));
+    vi.stubGlobal('createImageBitmap', createImageBitmap);
+    const canvas = installCanvasMock('data:image/jpeg;base64,UFJFVklFVw==');
+
+    const preview = await createUploadPreview(jpegFile(4000, 3000, 'IMG_1200.jpg'));
+
+    expect(4000 * 3000).toBe(12_000_000);
+    expect(createImageBitmap).toHaveBeenCalledTimes(1);
+    expect(canvas.calls).toEqual([expect.objectContaining({ width: 320, height: 240 })]);
+    expect(preview).toEqual({
+      kind: 'image',
+      src: 'data:image/jpeg;base64,UFJFVklFVw==',
+      width: 320,
+      height: 240,
+    });
+  });
+
+  it('keeps the old behaviour for an unknown header format', async () => {
+    const createImageBitmap = vi.fn(async () => makeBitmap(320, 180));
+    vi.stubGlobal('createImageBitmap', createImageBitmap);
+    installCanvasMock('data:image/jpeg;base64,VU5LTk9XTg==');
+
+    // No PNG/JPEG signature, so dimensions are unparseable and we proceed.
+    const preview = await createUploadPreview(
+      new File([new Uint8Array([1, 2, 3, 4])], 'mystery.heic', { type: 'image/heic' }),
+    );
+
+    expect(createImageBitmap).toHaveBeenCalledTimes(1);
+    expect(preview).toEqual({
+      kind: 'image',
+      src: 'data:image/jpeg;base64,VU5LTk9XTg==',
+      width: 320,
+      height: 180,
+    });
   });
 
   it('formats filename tile sizes in KB and MB', () => {

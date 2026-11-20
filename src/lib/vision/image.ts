@@ -29,6 +29,18 @@ export const UPLOAD_PREVIEW_MAX_PX = 320;
 export const UPLOAD_PREVIEW_JPEG_QUALITY = 0.6;
 export const UPLOAD_PREVIEW_MAX_BYTES = 40 * 1024;
 
+/**
+ * Largest source we are willing to hand to the preview decoder at all.
+ *
+ * `createImageBitmap(file, {resizeWidth})` bounds the *output*, but Chromium's
+ * JPEG decoder still materialises the full-size bitmap before downscaling. A
+ * 48 MP photo therefore costs ~190 MB of transient RGBA inside the WebView
+ * renderer for a 320 px thumbnail. The preview is a nicety, so above this
+ * (decimal) megapixel budget we show the filename/size tile and never decode;
+ * analysis is unaffected because it uploads the file as multipart.
+ */
+export const MAX_PREVIEW_PIXELS = 24_000_000;
+
 export type UploadPreview =
   | { kind: 'image'; src: string; width: number; height: number }
   | { kind: 'fallback'; reason: 'unsupported' | 'too_large' | 'decode_failed' };
@@ -37,6 +49,8 @@ export interface UploadPreviewOptions {
   maxPx?: number;
   quality?: number;
   maxBytes?: number;
+  /** Source pixel budget above which the preview is skipped entirely. */
+  maxPixels?: number;
 }
 
 const UNDECODABLE_MESSAGE = 'Could not decode this image. Try a JPEG or PNG.';
@@ -333,13 +347,15 @@ async function decodeWithImageElement(file: File): Promise<DecodedImage | null> 
 
 /**
  * Build a cheap preview for the picker result: a 320 px JPEG thumbnail, or a
- * filename tile when the WebView cannot resize during decode or the encoded
- * thumbnail is still too large.
+ * filename tile when the image is too large to decode safely, the WebView
+ * cannot resize during decode, or the encoded thumbnail is still too large.
  *
  * This path never decodes the full-resolution source. A plain single-argument
  * `createImageBitmap(file)` or `<img>` decode on a 48 MP photo is exactly the
  * spike the renderer cannot survive, so unsupported resize means "no preview",
- * not "decode it anyway".
+ * not "decode it anyway". The same reasoning applies before we call the
+ * decoder at all: when the header already says the source is enormous, the
+ * decode itself is the spike, so we skip it and keep the filename tile.
  */
 export async function createUploadPreview(
   file: File,
@@ -348,9 +364,17 @@ export async function createUploadPreview(
   const maxPx = options.maxPx ?? UPLOAD_PREVIEW_MAX_PX;
   const quality = options.quality ?? UPLOAD_PREVIEW_JPEG_QUALITY;
   const maxBytes = options.maxBytes ?? UPLOAD_PREVIEW_MAX_BYTES;
+  const maxPixels = options.maxPixels ?? MAX_PREVIEW_PIXELS;
 
   if (typeof createImageBitmap !== 'function') {
     return { kind: 'fallback', reason: 'unsupported' };
+  }
+
+  // Cheap header read (no pixels). Unknown formats report null and keep the
+  // existing behaviour; a known oversized image is never decoded.
+  const dimensions = await readImageDimensions(file);
+  if (dimensions && dimensions.width * dimensions.height > maxPixels) {
+    return { kind: 'fallback', reason: 'too_large' };
   }
 
   let bitmap: ImageBitmap | null = null;
