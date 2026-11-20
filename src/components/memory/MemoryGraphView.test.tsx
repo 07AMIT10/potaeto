@@ -118,13 +118,13 @@ afterEach(() => {
 });
 
 describe('graphQuality', () => {
-  it('renders phones at CSS resolution with 12x10 spheres', () => {
+  it('renders phones below CSS resolution with 8x6 spheres', () => {
     expect(graphQuality(384, 3)).toEqual({
-      pixelRatio: 1,
-      sphereSegments: { width: 12, height: 10 },
+      pixelRatio: 0.75,
+      sphereSegments: { width: 8, height: 6 },
     });
-    // A 1.875 dpr WebView still reports 1.0, not 1.5.
-    expect(graphQuality(412, 1.875).pixelRatio).toBe(1);
+    // A 1.875 dpr WebView still reports 0.75, not 1.0 or 1.5.
+    expect(graphQuality(412, 1.875).pixelRatio).toBe(0.75);
   });
 
   it('keeps desktop at the 2x cap with 16x16 spheres', () => {
@@ -138,7 +138,7 @@ describe('graphQuality', () => {
   });
 
   it('treats exactly 640 CSS px as desktop, matching the sm breakpoint', () => {
-    expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH - 0.5, 2).pixelRatio).toBe(1);
+    expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH - 0.5, 2).pixelRatio).toBe(0.75);
     expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH, 2).pixelRatio).toBe(2);
     expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH, 2).sphereSegments).toEqual({
       width: 16,
@@ -149,6 +149,10 @@ describe('graphQuality', () => {
   it('falls back to a 1.0 ratio for a missing or invalid dpr', () => {
     for (const dpr of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(graphQuality(1280, dpr).pixelRatio).toBe(1);
+    }
+    // Phones do not depend on dpr at all.
+    for (const dpr of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(graphQuality(384, dpr).pixelRatio).toBe(0.75);
     }
   });
 
@@ -162,7 +166,7 @@ describe('graphQuality', () => {
     const triangles = (q: typeof phone) =>
       q.sphereSegments.width * q.sphereSegments.height * 2;
     expect(triangles(phone)).toBeLessThan(triangles(desktop));
-    expect(triangles(phone)).toBe(240);
+    expect(triangles(phone)).toBe(96);
     expect(triangles(desktop)).toBe(512);
   });
 });
