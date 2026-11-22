@@ -128,6 +128,12 @@ describe('LibraryPlayerApi', () => {
     expect(state.positionSeconds).toBe(12.5);
   });
 
+  it('serializes an omitted-state heartbeat as device_id only', async () => {
+    const mock = fetchMock({ active: true, status: 'idle' });
+    await new LibraryPlayerApi(client()).putState({ deviceId: 'chat' });
+    expect(JSON.parse(mock.mock.calls[0][1].body)).toEqual({ device_id: 'chat' });
+  });
+
   it('passes after_id and normalizes the pending queue', async () => {
     const mock = fetchMock({
       commands: [

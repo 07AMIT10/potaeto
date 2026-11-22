@@ -171,6 +171,41 @@ def test_put_state_derives_chapter_from_single_file_position(db):
     assert chapter_id == chapters[1]
 
 
+def test_heartbeat_only_preserves_playing_state_and_progress(db):
+    work_id, _, chapters, asset_id = _seed_single(db)
+    client = _client(db)
+    headers = _auth(db)
+    client.put(
+        "/v1/library/player",
+        headers=headers,
+        json={
+            "work_id": work_id,
+            "chapter_id": chapters[0],
+            "asset_id": asset_id,
+            "position_seconds": 40,
+            "status": "playing",
+            "rate": 1.25,
+            "device_id": "phone",
+        },
+    )
+
+    body = client.put(
+        "/v1/library/player",
+        headers=headers,
+        json={"device_id": "tablet-chat"},
+    ).json()
+
+    assert body["position_seconds"] == 40
+    assert body["status"] == "playing"
+    assert body["work"]["id"] == work_id
+    assert body["device_id"] == "tablet-chat"
+
+    progress = db.execute(
+        "SELECT position_seconds FROM listening_progress WHERE user_id='u1'"
+    ).fetchone()
+    assert progress["position_seconds"] == 40
+
+
 def test_play_resumes_from_progress_before_chapter_start(db):
     work_id, _, chapters, asset_id = _seed_single(db)
     client = _client(db)

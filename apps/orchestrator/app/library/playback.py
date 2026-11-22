@@ -496,22 +496,60 @@ class PlaybackService:
         work_id: str | None = None,
         chapter_id: str | None = None,
         asset_id: str | None = None,
-        position_seconds: float = 0.0,
-        status: str = "idle",
-        rate: float = 1.0,
-        volume: float = 1.0,
+        position_seconds: float | None = None,
+        status: str | None = None,
+        rate: float | None = None,
+        volume: float | None = None,
         device_id: str | None = None,
     ) -> dict[str, Any]:
-        """Upsert the heartbeat/state and mirror the position into progress."""
-        if status not in {"idle", "playing", "paused"}:
+        """Upsert the heartbeat/state and mirror the position into progress.
+
+        Omitted fields preserve the stored value. In particular a heartbeat
+        from a surface with no loaded book (the chat screen) must not reset the
+        position of a native player that is still running. `heartbeat()` is the
+        explicit version of that no-op-state case.
+        """
+        if status is not None and status not in {"idle", "playing", "paused"}:
             raise ValueError("invalid_status")
 
         existing = self.playback.get_state(user_id)
+        work_changed = (
+            work_id is not None
+            and existing is not None
+            and str(existing["work_id"] or "") != work_id
+        )
         resolved_work = work_id or (existing["work_id"] if existing else None)
         resolved_chapter = chapter_id or (
-            existing["chapter_id"] if existing else None
+            None if work_changed else (existing["chapter_id"] if existing else None)
         )
-        resolved_asset = asset_id or (existing["asset_id"] if existing else None)
+        resolved_asset = asset_id or (
+            None if work_changed else (existing["asset_id"] if existing else None)
+        )
+        resolved_position = (
+            float(position_seconds)
+            if position_seconds is not None
+            else (
+                0.0
+                if work_changed
+                else float(existing["position_seconds"] if existing else 0.0)
+            )
+        )
+        resolved_status = status or (existing["status"] if existing else "idle")
+        resolved_rate = (
+            float(rate)
+            if rate is not None
+            else float(existing["rate"] if existing else 1.0)
+        )
+        resolved_volume = (
+            float(volume)
+            if volume is not None
+            else float(existing["volume"] if existing else 1.0)
+        )
+        resolved_device = (
+            device_id
+            if device_id is not None
+            else (existing["device_id"] if existing else None)
+        )
 
         work = (
             self._work_for_user(user_id, str(resolved_work))
@@ -552,7 +590,7 @@ class PlaybackService:
             if chapter is None:
                 chapter = self._chapter_at(
                     self.chapters.list_for_recording(str(asset["recording_id"])),
-                    max(0.0, float(position_seconds)),
+                    max(0.0, resolved_position),
                 )
         elif chapter is not None:
             if work is not None and str(chapter["work_id"]) != str(work["id"]):
@@ -578,11 +616,11 @@ class PlaybackService:
             work_id=resolved_work_id,
             chapter_id=resolved_chapter_id,
             asset_id=resolved_asset_id,
-            position_seconds=max(0.0, float(position_seconds)),
-            status=status,
-            volume=min(1.0, max(0.0, float(volume))),
-            rate=min(3.0, max(0.5, float(rate))),
-            device_id=device_id,
+            position_seconds=max(0.0, resolved_position),
+            status=resolved_status,
+            volume=min(1.0, max(0.0, resolved_volume)),
+            rate=min(3.0, max(0.5, resolved_rate)),
+            device_id=resolved_device,
         )
 
         if work is not None and asset is not None:
@@ -590,13 +628,39 @@ class PlaybackService:
                 user_id,
                 str(work["id"]),
                 str(asset["id"]),
-                max(0.0, float(position_seconds)),
+                max(0.0, resolved_position),
                 duration_seconds=float(asset["duration_seconds"] or 0.0),
                 chapter_id=resolved_chapter_id,
-                device_id=device_id,
+                device_id=resolved_device,
                 client_updated_at=_utc_stamp(),
             )
 
+        stored = self.playback.get_state(user_id)
+        assert stored is not None
+        return self._state_payload(user_id, stored)
+
+    def heartbeat(
+        self, user_id: str, *, device_id: str | None = None
+    ) -> dict[str, Any]:
+        """Refresh the heartbeat without changing playback state or progress.
+
+        A surface that has no loaded book (for example the chat page) keeps the
+        player reachable for agent commands without rewinding a native player.
+        """
+        existing = self.playback.get_state(user_id)
+        if existing is None:
+            return self.put_state(user_id, device_id=device_id)
+        self.playback.upsert_state(
+            user_id,
+            work_id=existing["work_id"],
+            chapter_id=existing["chapter_id"],
+            asset_id=existing["asset_id"],
+            position_seconds=existing["position_seconds"],
+            status=existing["status"],
+            volume=existing["volume"],
+            rate=existing["rate"],
+            device_id=device_id if device_id is not None else existing["device_id"],
+        )
         stored = self.playback.get_state(user_id)
         assert stored is not None
         return self._state_payload(user_id, stored)

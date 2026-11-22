@@ -36,10 +36,10 @@ class PlayerStatePut(BaseModel):
     work_id: str | None = None
     chapter_id: str | None = None
     asset_id: str | None = None
-    position_seconds: float = Field(default=0, ge=0)
-    status: Literal["idle", "playing", "paused"] = "idle"
-    rate: float = Field(default=1.0, ge=0.5, le=3.0)
-    volume: float = Field(default=1.0, ge=0, le=1)
+    position_seconds: float | None = Field(default=None, ge=0)
+    status: Literal["idle", "playing", "paused"] | None = None
+    rate: float | None = Field(default=None, ge=0.5, le=3.0)
+    volume: float | None = Field(default=None, ge=0, le=1)
     device_id: str | None = None
 
 
@@ -86,8 +86,15 @@ def put_player_state(
     db=Depends(get_db),
 ) -> dict[str, Any]:
     """Upsert the client heartbeat/state and mirror the position into progress."""
+    provided = body.model_dump(exclude_unset=True)
+    service = _service(db)
     try:
-        return _service(db).put_state(
+        # A surface with no loaded book only needs to say "I am here"; it must
+        # not reset the position/status of a native player that is still
+        # running in the background.
+        if not (set(provided) - {"device_id"}):
+            return service.heartbeat(auth.user_id, device_id=body.device_id)
+        return service.put_state(
             auth.user_id,
             work_id=body.work_id,
             chapter_id=body.chapter_id,

@@ -206,12 +206,18 @@ export function PlaybackCommandBridge({
       lastReportAt.current = at;
       lastReportKey.current = key;
 
+      // A player-less surface (the chat page) only refreshes the heartbeat: it
+      // must not reset a native player's book, status, or position.
+      if (!request) {
+        void api
+          .putState({ deviceId: deviceRef.current })
+          .catch(() => undefined);
+        return;
+      }
+
       void api
         .putState({
-          workId: request?.workId ?? null,
-          // The local Chapter type has no id; the core derives the chapter from
-          // the asset id (chapter-per-file) or the position (single-file).
-          chapterId: null,
+          workId: request.workId ?? null,
           assetId,
           positionSeconds: Math.max(0, store.getPosition()) / 1000,
           status,

@@ -123,8 +123,8 @@ export interface PlayerStateInput {
   workId?: string | null;
   chapterId?: string | null;
   assetId?: string | null;
-  positionSeconds: number;
-  status: PlayerTransportStatus;
+  positionSeconds?: number;
+  status?: PlayerTransportStatus;
   rate?: number;
   volume?: number;
   deviceId?: string | null;
@@ -286,8 +286,10 @@ export class LibraryPlayerApi {
           ...(input.workId !== undefined ? { work_id: input.workId } : {}),
           ...(input.chapterId !== undefined ? { chapter_id: input.chapterId } : {}),
           ...(input.assetId !== undefined ? { asset_id: input.assetId } : {}),
-          position_seconds: Math.max(0, input.positionSeconds),
-          status: input.status,
+          ...(input.positionSeconds !== undefined
+            ? { position_seconds: Math.max(0, input.positionSeconds) }
+            : {}),
+          ...(input.status !== undefined ? { status: input.status } : {}),
           ...(input.rate !== undefined ? { rate: input.rate } : {}),
           ...(input.volume !== undefined ? { volume: input.volume } : {}),
           ...(input.deviceId !== undefined ? { device_id: input.deviceId } : {}),
