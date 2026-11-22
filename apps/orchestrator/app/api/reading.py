@@ -661,7 +661,7 @@ async def kindle_sync(
 
     kindle_time = _parse_time(captured_at)
     audio_time = _parse_time(audio.captured_at)
-    if kindle_time is not None and audio_time is not None and audio_time <= kindle_time:
+    if kindle_time is not None and audio_time is not None and audio_time < kindle_time:
         sidecar_url, annotation_url = _sync_urls(
             request, settings, ctx.user_id, resolved_work_id, sidecar_bytes, annotation_bytes
         )
