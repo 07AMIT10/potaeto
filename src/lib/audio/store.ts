@@ -60,7 +60,7 @@ export interface SleepTimerState {
 export interface PlayerStoreOptions {
   engine?: AudioEngine;
   progress?: ProgressSink | null;
-  onBookmark?: (bookmark: Bookmark) => void;
+  onBookmark?: (bookmark: Bookmark, request: PlayRequest | null) => void;
   now?: () => number;
   storage?: StorageLike | null;
   localIntervalMs?: number;
@@ -183,7 +183,9 @@ export class PlayerStore {
   private readonly storage: StorageLike | null;
   private readonly localIntervalMs: number;
   private readonly serverIntervalMs: number;
-  private readonly onBookmark: ((bookmark: Bookmark) => void) | null;
+  private readonly onBookmark:
+    | ((bookmark: Bookmark, request: PlayRequest | null) => void)
+    | null;
   private readonly resolveChapterUrl: ((assetId: string) => Promise<string>) | null;
 
   private state: PlayerState = idlePlayerState();
@@ -530,7 +532,7 @@ export class PlayerStore {
     };
     this.bookmarks = [...this.bookmarks, bookmark];
     this.saveBookmarksToStorage(this.request.mediaId);
-    this.onBookmark?.(bookmark);
+    this.onBookmark?.(bookmark, this.request);
     return bookmark;
   }
 

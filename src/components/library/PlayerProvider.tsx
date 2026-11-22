@@ -12,7 +12,7 @@ import {
 } from 'react';
 import type { CoreClient } from '@/lib/core/client';
 import { createProgressSink, type ProgressSink } from '@/lib/audio/progress';
-import { PlayerStore, type SleepTimerState } from '@/lib/audio/store';
+import { PlayerStore, type Bookmark, type SleepTimerState } from '@/lib/audio/store';
 import { type Book, type Chapter, type PlayRequest, type PlayerState } from '@/lib/audio/types';
 import { MiniPlayer } from './MiniPlayer';
 import { PlayerSheet } from './PlayerSheet';
@@ -23,7 +23,7 @@ export interface PlayerProviderProps {
   progressClient?: Pick<CoreClient, 'fetch'>;
   /** Pre-built sink (tests, or a caller that already owns one). */
   progress?: ProgressSink | null;
-  onBookmark?: (positionMs: number) => void;
+  onBookmark?: (bookmark: Bookmark, request: PlayRequest | null) => void;
   /**
    * Resolve a chapter asset's ticket URL. Chapter-per-file books need this to
    * advance between files; single-file playback works without it.
@@ -86,7 +86,7 @@ export function PlayerProvider({
     if (injectedStore) return injectedStore;
     return new PlayerStore({
       progress: progress ?? (progressClient ? createProgressSink(progressClient) : null),
-      onBookmark: (bookmark) => onBookmark?.(bookmark.positionMs),
+      onBookmark: (bookmark, request) => onBookmark?.(bookmark, request),
       ...(resolveChapterUrl ? { resolveChapterUrl } : {}),
     });
   });

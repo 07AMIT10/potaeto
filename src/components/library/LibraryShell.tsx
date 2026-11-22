@@ -2,6 +2,8 @@
 
 import { useCallback, useMemo, type ReactNode } from 'react';
 import { useCore } from '@/components/providers/CoreProvider';
+import type { Bookmark } from '@/lib/audio/store';
+import type { PlayRequest } from '@/lib/audio/types';
 import { LibraryApi } from '@/lib/library/api';
 import { PlayerProvider } from './PlayerProvider';
 
@@ -26,9 +28,28 @@ export function LibraryShell({ children }: { children: ReactNode }) {
     (assetId: string) => api.getTicket(assetId, 'm4b').then((ticket) => ticket.url),
     [api],
   );
+  const onBookmark = useCallback(
+    (bookmark: Bookmark, request: PlayRequest | null) => {
+      const workId = request?.workId;
+      if (!workId) return;
+      void api
+        .createBookmark(workId, {
+          positionSeconds: Math.max(0, Math.round(bookmark.positionMs / 1000)),
+          assetId: request?.assetId ?? null,
+        })
+        .catch(() => {
+          // Keep the local bookmark when the core is offline.
+        });
+    },
+    [api],
+  );
 
   return (
-    <PlayerProvider progressClient={client} resolveChapterUrl={resolveChapterUrl}>
+    <PlayerProvider
+      progressClient={client}
+      resolveChapterUrl={resolveChapterUrl}
+      onBookmark={onBookmark}
+    >
       {children}
     </PlayerProvider>
   );
