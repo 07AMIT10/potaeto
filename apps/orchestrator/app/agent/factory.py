@@ -24,6 +24,7 @@ from app.tools.arduino import ArduinoTools
 from app.tools.lens_mcp import LensResearchTools
 from app.tools.monitor import MonitorTools
 from app.tools.notes import NoteTools
+from app.tools.polestar import PolestarTools
 from app.tools.registry import ToolRegistry
 from app.tools.robot import RobotTools
 from app.tools.run_command import run_command
@@ -52,6 +53,7 @@ def build_tool_registry(
     tools: dict[str, Any] = {
         **MemoryTools(db, default_scope=memory_scope).as_tool_map(),
         **NoteTools(db).as_tool_map(),
+        **PolestarTools(db).as_tool_map(),
         **MonitorTools(db).as_tool_map(),
         **LensResearchTools().as_tool_map(),
         **ArduinoTools().as_tool_map(),
