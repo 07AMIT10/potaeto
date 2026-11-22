@@ -2,9 +2,7 @@ package com.potaeto.audiobook
 
 import android.content.Intent
 import androidx.annotation.OptIn
-import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.session.CommandButton
 import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
@@ -41,7 +39,6 @@ class AudiobookService : MediaSessionService() {
     setMediaNotificationProvider(notificationProvider)
 
     val player = AudiobookPlayer.getInstance(this)
-    applyMediaButtons(player.session)
     addSession(player.session)
   }
 
@@ -55,24 +52,5 @@ class AudiobookService : MediaSessionService() {
       return
     }
     super.onTaskRemoved(rootIntent)
-  }
-
-  /**
-   * Replaces the default previous/next buttons with -30s/+30s, matching the
-   * increments configured on the ExoPlayer builder.
-   */
-  private fun applyMediaButtons(session: MediaSession) {
-    session.setMediaButtonPreferences(
-      listOf(
-        CommandButton.Builder(R.drawable.ic_audiobook_replay_30)
-          .setPlayerCommand(Player.COMMAND_SEEK_BACK)
-          .setDisplayName(getString(R.string.audiobook_seek_back))
-          .build(),
-        CommandButton.Builder(R.drawable.ic_audiobook_forward_30)
-          .setPlayerCommand(Player.COMMAND_SEEK_FORWARD)
-          .setDisplayName(getString(R.string.audiobook_seek_forward))
-          .build(),
-      )
-    )
   }
 }

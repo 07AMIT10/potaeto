@@ -1080,6 +1080,15 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
               <span aria-hidden>🔌</span>
               <span className="truncate">Hardware</span>
             </Link>
+            <Link
+              href="/library"
+              onClick={() => setIsOverflowOpen(false)}
+              className="col-span-2 flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
+              title="Audiobooks"
+            >
+              <span aria-hidden>🎧</span>
+              <span className="truncate">Audiobooks</span>
+            </Link>
           </div>
         </div>
       </div>

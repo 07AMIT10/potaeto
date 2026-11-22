@@ -67,6 +67,23 @@ describe('LibraryApi reads', () => {
     ]);
   });
 
+  it('resolves a relative ticket URL against the core base', async () => {
+    fetchMock({
+      asset_id: 'a1',
+      token: 't',
+      url: '/v1/library/media/a1?t=t',
+      expires_at: 123,
+      mime_type: 'audio/mpeg',
+      bytes: 10,
+      duration_seconds: 1,
+    });
+    const api = new LibraryApi(client());
+
+    const ticket = await api.getTicket('a1');
+
+    expect(ticket.url).toBe('http://core/v1/library/media/a1?t=t');
+  });
+
   it('flattens work detail and exposes asset/version/chapter/progress', async () => {
     fetchMock({
       work: {
@@ -269,7 +286,7 @@ describe('LibraryApi writes', () => {
     expect(url).toBe('http://core/v1/library/assets/a1/ticket');
     expect(init.method).toBe('POST');
     expect(JSON.parse(init.body as string)).toEqual({ variant: 'hls' });
-    expect(ticket.url).toBe('/v1/library/hls/tok/index.m3u8');
+    expect(ticket.url).toBe('http://core/v1/library/hls/tok/index.m3u8');
     expect(ticket.expiresAt).toBe(999);
   });
 

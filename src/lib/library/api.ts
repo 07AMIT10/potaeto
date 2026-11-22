@@ -237,6 +237,14 @@ export interface ListWorksParams {
   offset?: number;
 }
 
+function absoluteMediaUrl(client: CoreClient, url: string): string {
+  // The core returns a relative /v1/... URL. A browser resolves it against the
+  // current origin, but a native media engine treats it as a local file path.
+  if (/^https?:\/\//i.test(url) || !url.startsWith('/')) return url;
+  const base = client.getBaseUrl();
+  return base ? `${base}${url}` : url;
+}
+
 export class LibraryApi {
   constructor(private readonly client: CoreClient) {}
 
@@ -347,7 +355,8 @@ export class LibraryApi {
         body: JSON.stringify({ variant }),
       },
     );
-    return normalizeTicket(raw);
+    const ticket = normalizeTicket(raw);
+    return { ...ticket, url: absoluteMediaUrl(this.client, ticket.url) };
   }
 
   /** Queue a LibriVox import by its remote (archive.org) identifier. */
