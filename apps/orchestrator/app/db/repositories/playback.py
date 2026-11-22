@@ -127,11 +127,14 @@ class PlaybackRepo(BaseRepo):
         return self._all(
             "SELECT * FROM playback_commands WHERE user_id = ? AND status = 'pending' "
             "AND expires_at > datetime('now') AND ("
-            "created_at > COALESCE((SELECT created_at FROM playback_commands WHERE id = ?), '') "
-            "OR (created_at = COALESCE((SELECT created_at FROM playback_commands WHERE id = ?), '') "
-            "AND rowid > COALESCE((SELECT rowid FROM playback_commands WHERE id = ?), 0))) "
+            "created_at > COALESCE((SELECT created_at FROM playback_commands "
+            "WHERE id = ? AND user_id = ?), '') "
+            "OR (created_at = COALESCE((SELECT created_at FROM playback_commands "
+            "WHERE id = ? AND user_id = ?), '') "
+            "AND rowid > COALESCE((SELECT rowid FROM playback_commands "
+            "WHERE id = ? AND user_id = ?), 0))) "
             "ORDER BY created_at, rowid",
-            (user_id, after_id, after_id, after_id),
+            (user_id, after_id, user_id, after_id, user_id, after_id, user_id),
         )
 
     def get_command(self, command_id: str) -> sqlite3.Row | None:

@@ -357,6 +357,27 @@ def test_after_id_does_not_skip_same_second_commands(db):
     assert [row["id"] for row in body["commands"]] == [second]
 
 
+def test_foreign_after_id_does_not_hide_own_commands(db):
+    work_id, _, _, asset_id = _seed_single(db, user_id="u1")
+    other_work, _, _, other_asset = _seed_single(db, user_id="u2")
+    from app.db.repositories.playback import PlaybackRepo
+
+    repo = PlaybackRepo(db)
+    repo.upsert_state("u1", work_id=work_id, asset_id=asset_id, status="playing")
+    repo.upsert_state(
+        "u2", work_id=other_work, asset_id=other_asset, status="playing"
+    )
+    foreign = repo.enqueue_command(
+        "u2", "pause", work_id=other_work, asset_id=other_asset
+    )
+    own = repo.enqueue_command("u1", "pause", work_id=work_id, asset_id=asset_id)
+
+    body = _client(db).get(
+        f"/v1/library/player/commands?after_id={foreign}", headers=_auth(db)
+    ).json()
+    assert [row["id"] for row in body["commands"]] == [own]
+
+
 def test_ack_is_idempotent_and_user_scoped(db):
     work_id, _, _, asset_id = _seed_single(db)
     client = _client(db)
