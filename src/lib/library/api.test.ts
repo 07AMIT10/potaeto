@@ -87,6 +87,7 @@ describe('LibraryApi reads', () => {
           start_seconds: 0,
           end_seconds: 1800,
           duration_seconds: 1800,
+          asset_id: 'a1',
         },
       ],
       progress: {
@@ -118,11 +119,36 @@ describe('LibraryApi reads', () => {
     expect(detail.assetId).toBe('a1');
     expect(detail.variants).toEqual({ m4b: true, hls: true });
     expect(detail.chapters[0].startSeconds).toBe(0);
+    expect(detail.chapters[0].assetId).toBe('a1');
     expect(detail.progress?.positionSeconds).toBe(3723);
     expect(detail.recordings[0].id).toBe('r1');
     // Missing total seconds are filled from the chapter list.
     expect(detail.totalSeconds).toBe(1800);
     expect(detail.chapterCount).toBe(1);
+  });
+
+  it('normalizes a null chapter asset for single-file recordings', async () => {
+    fetchMock({
+      work: { id: 'w1', title: 'One File' },
+      asset_id: 'recording-asset',
+      chapters: [
+        {
+          id: 'c1',
+          chapter_no: 1,
+          title: 'Only',
+          start_seconds: 0,
+          end_seconds: 3600,
+          duration_seconds: 3600,
+          asset_id: null,
+        },
+      ],
+    });
+    const api = new LibraryApi(client());
+
+    const detail = await api.getWork('w1');
+
+    expect(detail.assetId).toBe('recording-asset');
+    expect(detail.chapters[0].assetId).toBeNull();
   });
 
   it('returns null progress for a 404 instead of throwing', async () => {

@@ -12,11 +12,21 @@ vi.mock('@/lib/audio/engine', () => ({
 }));
 
 import { PlayerStore } from '@/lib/audio/store';
+import type { PlayRequest } from '@/lib/audio/types';
 import { FakeEngine, makeRequest, memoryStorage } from '@/lib/audio/fake-engine.test-helper';
-import { PlayerProvider } from './PlayerProvider';
+import { PlayerProvider, usePlayer } from './PlayerProvider';
 
 const stores: PlayerStore[] = [];
 const engines: FakeEngine[] = [];
+
+function StartButton({ request }: { request: PlayRequest }) {
+  const { play } = usePlayer();
+  return (
+    <button type="button" onClick={() => void play(request)}>
+      start chapter book
+    </button>
+  );
+}
 
 function setup() {
   const engine = new FakeEngine();
@@ -34,7 +44,10 @@ afterEach(() => {
   cleanup();
   for (const store of stores.splice(0)) store.dispose();
   engines.splice(0);
-  mocks.createAudioEngine.mockClear();
+  mocks.createAudioEngine.mockReset();
+  mocks.createAudioEngine.mockImplementation(() => {
+    throw new Error('PlayerProvider created a second engine');
+  });
 });
 
 describe('PlayerProvider', () => {
@@ -109,5 +122,42 @@ describe('PlayerProvider', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Play' }));
     expect(engine.playCalls).toBeGreaterThan(0);
+  });
+
+  it('wires resolveChapterUrl into the store for chapter files', async () => {
+    const engine = new FakeEngine();
+    mocks.createAudioEngine.mockImplementation(() => engine as never);
+    const resolveChapterUrl = vi.fn(async (assetId: string) => `/media/${assetId}?t=t`);
+    const request = makeRequest({
+      url: '/media/a1?t=t1',
+      mediaId: 'a1',
+      assetId: 'a1',
+      durationMs: 20_000,
+      chapters: [
+        { title: 'One', startMs: 0, endMs: 20_000, assetId: 'a1' },
+        { title: 'Two', startMs: 0, endMs: 30_000, assetId: 'a2' },
+      ],
+    });
+
+    render(
+      <PlayerProvider resolveChapterUrl={resolveChapterUrl} renderPlayers={false}>
+        <StartButton request={request} />
+      </PlayerProvider>,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'start chapter book' }));
+    });
+    await act(async () => {
+      await vi.waitFor(() => expect(engine.loadCalls).toHaveLength(1));
+    });
+
+    await act(async () => {
+      engine.emit({ status: 'ended', isPlaying: false, positionMs: 20_000 });
+      await vi.waitFor(() => expect(engine.loadCalls).toHaveLength(2));
+    });
+
+    expect(resolveChapterUrl).toHaveBeenCalledWith('a2');
+    expect(engine.loadCalls[1]).toMatchObject({ mediaId: 'a2', startPositionMs: 0 });
   });
 });

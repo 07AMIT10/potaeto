@@ -97,7 +97,52 @@ describe('WorkDetail', () => {
     expect(onPlay).toHaveBeenLastCalledWith({ positionSeconds: 0 });
 
     fireEvent.click(screen.getByRole('button', { name: /Middle/ }));
-    expect(onPlay).toHaveBeenLastCalledWith({ chapterId: 'c2', positionSeconds: 1800 });
+    expect(onPlay).toHaveBeenLastCalledWith({
+      chapterId: 'c2',
+      assetId: null,
+      positionSeconds: 1800,
+    });
+  });
+
+  it('starts chapter-per-file books on the chapter asset and shows the current chapter', () => {
+    const onPlay = vi.fn();
+    const multi = detail({
+      assetId: 'a1',
+      chapters: [
+        {
+          id: 'c1',
+          chapterNo: 1,
+          title: 'Opening',
+          startSeconds: 0,
+          endSeconds: 1800,
+          durationSeconds: 1800,
+          assetId: 'a1',
+        },
+        {
+          id: 'c2',
+          chapterNo: 2,
+          title: 'Middle',
+          startSeconds: 0,
+          endSeconds: 1923,
+          durationSeconds: 1923,
+          assetId: 'a2',
+        },
+      ],
+    });
+    render(<WorkDetail work={multi} onPlay={onPlay} currentChapterIndex={1} />);
+
+    expect(screen.getByText(/Now playing · 2\. Middle/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /Middle/ })).toHaveAttribute(
+      'aria-current',
+      'true',
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /Middle/ }));
+    expect(onPlay).toHaveBeenLastCalledWith({
+      chapterId: 'c2',
+      assetId: 'a2',
+      positionSeconds: 0,
+    });
   });
 
   it('labels a finished book and restarts from zero', () => {
@@ -166,7 +211,11 @@ describe('WorkDetail', () => {
     expect(onAddBookmark).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('button', { name: 'Play' }));
-    expect(onPlay).toHaveBeenCalledWith({ positionSeconds: 125 });
+    expect(onPlay).toHaveBeenCalledWith({
+      chapterId: undefined,
+      assetId: 'a1',
+      positionSeconds: 125,
+    });
 
     fireEvent.click(screen.getByRole('button', { name: 'Delete bookmark at 2:05' }));
     expect(onDeleteBookmark).toHaveBeenCalledWith('b1');

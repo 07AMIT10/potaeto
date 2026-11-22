@@ -1,18 +1,22 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  bookUsesChapterAssets,
   isDue,
   PlayerStore,
   quantizePosition,
   readResumePosition,
 } from './store';
 import type { ProgressSink } from './progress';
+import type { PlayRequest } from './types';
 import { FakeEngine, makeRequest, memoryStorage } from './fake-engine.test-helper';
 
 const NOW_START = 1_000_000;
 
 const stores: PlayerStore[] = [];
 
-function setup() {
+function setup(
+  options: { resolveChapterUrl?: (assetId: string) => Promise<string> } = {},
+) {
   const engine = new FakeEngine();
   const storage = memoryStorage();
   const clock = { now: NOW_START };
@@ -22,9 +26,26 @@ function setup() {
     progress: sink,
     storage,
     now: () => clock.now,
+    ...(options.resolveChapterUrl ? { resolveChapterUrl: options.resolveChapterUrl } : {}),
   });
   stores.push(store);
   return { engine, storage, clock, sink, store };
+}
+
+/** Chapter-per-MP3 fixture: distinct assets, every chapter starts at 0. */
+function chapterRequest(overrides: Partial<PlayRequest> = {}): PlayRequest {
+  return makeRequest({
+    url: '/media/a1?t=t1',
+    mediaId: 'a1',
+    assetId: 'a1',
+    durationMs: 20_000,
+    chapters: [
+      { title: 'One', startMs: 0, endMs: 20_000, assetId: 'a1' },
+      { title: 'Two', startMs: 0, endMs: 30_000, assetId: 'a2' },
+      { title: 'Three', startMs: 0, endMs: 40_000, assetId: 'a3' },
+    ],
+    ...overrides,
+  });
 }
 
 afterEach(() => {
@@ -246,5 +267,134 @@ describe('PlayerStore', () => {
       durationMs: 600_000,
     });
     expect(store.getChapters().map((chapter) => chapter.title)).toEqual(['One', 'Two']);
+  });
+
+  it('detects chapter-per-file books but not single-file ones', () => {
+    expect(
+      bookUsesChapterAssets(
+        [
+          { title: 'One', startMs: 0, assetId: 'a1' },
+          { title: 'Two', startMs: 0, assetId: 'a2' },
+        ],
+        'a1',
+      ),
+    ).toBe(true);
+    expect(
+      bookUsesChapterAssets(
+        [
+          { title: 'One', startMs: 0, assetId: null },
+          { title: 'Two', startMs: 60_000, assetId: null },
+        ],
+        'a1',
+      ),
+    ).toBe(false);
+  });
+
+  it('starts a chapter-per-file book on the requested chapter asset', async () => {
+    const { engine, store } = setup();
+    await store.start(chapterRequest({ assetId: 'a2', mediaId: 'a2' }));
+
+    expect(engine.loadCalls[0]).toMatchObject({
+      mediaId: 'a2',
+      assetId: 'a2',
+      startPositionMs: 0,
+    });
+    expect(store.getChapterIndex()).toBe(1);
+  });
+
+  it('auto-advances to the next asset when the chapter file ends', async () => {
+    const resolveChapterUrl = vi.fn(async (assetId: string) => `/media/${assetId}?t=t`);
+    const { engine, store } = setup({ resolveChapterUrl });
+    await store.start(chapterRequest());
+
+    engine.emit({ status: 'ended', isPlaying: false, positionMs: 20_000 });
+
+    await vi.waitFor(() => expect(engine.loadCalls).toHaveLength(2));
+    expect(resolveChapterUrl).toHaveBeenCalledWith('a2');
+    expect(engine.loadCalls[1]).toMatchObject({
+      url: '/media/a2?t=t',
+      mediaId: 'a2',
+      assetId: 'a2',
+      startPositionMs: 0,
+      durationMs: 30_000,
+    });
+    expect(engine.seekCalls).toHaveLength(0);
+    expect(engine.playCalls).toBeGreaterThan(0);
+    expect(store.getChapterIndex()).toBe(1);
+  });
+
+  it('stays ended after the final chapter file', async () => {
+    const resolveChapterUrl = vi.fn(async (assetId: string) => `/media/${assetId}?t=t`);
+    const { engine, store } = setup({ resolveChapterUrl });
+    await store.start(chapterRequest({ assetId: 'a3', mediaId: 'a3' }));
+
+    engine.emit({ status: 'ended', isPlaying: false, positionMs: 40_000 });
+
+    expect(resolveChapterUrl).not.toHaveBeenCalled();
+    expect(engine.loadCalls).toHaveLength(1);
+    expect(store.getSnapshot().status).toBe('ended');
+    expect(store.getChapterIndex()).toBe(2);
+  });
+
+  it('loads the next URL from nextChapter when assets differ', async () => {
+    const resolveChapterUrl = vi.fn(async (assetId: string) => `/media/${assetId}?t=t`);
+    const { engine, store } = setup({ resolveChapterUrl });
+    await store.start(chapterRequest());
+
+    await store.nextChapter();
+
+    expect(resolveChapterUrl).toHaveBeenCalledWith('a2');
+    expect(engine.loadCalls.at(-1)).toMatchObject({
+      mediaId: 'a2',
+      startPositionMs: 0,
+    });
+    expect(store.getChapterIndex()).toBe(1);
+  });
+
+  it('returns to the previous chapter asset at 0', async () => {
+    const resolveChapterUrl = vi.fn(async (assetId: string) => `/media/${assetId}?t=t`);
+    const { engine, store } = setup({ resolveChapterUrl });
+    await store.start(chapterRequest({ assetId: 'a2', mediaId: 'a2' }));
+
+    await store.previousChapter();
+
+    expect(resolveChapterUrl).toHaveBeenCalledWith('a1');
+    expect(engine.loadCalls.at(-1)).toMatchObject({
+      mediaId: 'a1',
+      startPositionMs: 0,
+    });
+  });
+
+  it('still seeks for same-asset chapters when a file ends', async () => {
+    const { engine, store } = setup();
+    await store.start(
+      makeRequest({
+        durationMs: 600_000,
+        chapters: [
+          { title: 'One', startMs: 0 },
+          { title: 'Two', startMs: 60_000 },
+        ],
+      }),
+    );
+
+    engine.emit({ status: 'ended', isPlaying: false, positionMs: 30_000 });
+
+    await vi.waitFor(() => expect(engine.seekCalls).toContain(60_000));
+    expect(engine.loadCalls).toHaveLength(1);
+    expect(engine.playCalls).toBeGreaterThan(0);
+  });
+
+  it('plays a chapter directly without creating another engine', async () => {
+    const resolveChapterUrl = vi.fn(async (assetId: string) => `/media/${assetId}?t=t`);
+    const { engine, store } = setup({ resolveChapterUrl });
+    await store.start(chapterRequest());
+
+    await store.playChapter(2);
+
+    expect(resolveChapterUrl).toHaveBeenCalledWith('a3');
+    // The same FakeEngine instance receives every load.
+    expect(engine.loadCalls).toHaveLength(2);
+    expect(engine.loadCalls[1]).toMatchObject({ mediaId: 'a3', assetId: 'a3' });
+    expect(store.getChapterIndex()).toBe(2);
   });
 });
