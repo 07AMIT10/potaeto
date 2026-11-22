@@ -24,7 +24,12 @@ for arg in "$@"; do
 done
 
 adb reverse tcp:8010 tcp:8010 >/dev/null
-if ! curl -fsS http://127.0.0.1:8010/v1/health >/dev/null 2>&1; then
+if curl -fsS http://127.0.0.1:8010/v1/health >/dev/null 2>&1; then
+  if [[ $RESET == 1 ]]; then
+    echo "core is already running; stop it before using --reset" >&2
+    exit 2
+  fi
+else
   nohup ./scripts/e2e/start-core.sh $([[ $RESET == 1 ]] && echo --reset) \
     > "$SHOTS/core.log" 2>&1 &
   echo $! > "$SHOTS/core.pid"
