@@ -12,6 +12,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
+        // Native Media3 audiobook playback (Android); idle stub elsewhere.
+        .plugin(tauri_plugin_audiobook::init())
         .invoke_handler(tauri::generate_handler![commands::capture_screen])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

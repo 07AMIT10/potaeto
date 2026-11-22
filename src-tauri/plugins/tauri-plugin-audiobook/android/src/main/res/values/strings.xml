@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Media3 derives the notification channel from these strings. -->
+    <string name="audiobook_channel_name">Audiobook playback</string>
+    <string name="audiobook_notification_title">Audiobook</string>
+    <string name="audiobook_seek_back">Back 30 seconds</string>
+    <string name="audiobook_seek_forward">Forward 30 seconds</string>
+</resources>

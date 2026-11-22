@@ -1,4 +1,8 @@
 <resources>
     <string name="app_name">"Potaeto"</string>
     <string name="main_activity_title">"Potaeto"</string>
+    <string name="keepalive_channel_name">"Background grace period"</string>
+    <string name="keepalive_channel_description">"Keeps Potaeto alive for a few minutes while another app covers it, for example the photo picker."</string>
+    <string name="keepalive_notification_title">"Potaeto is finishing up"</string>
+    <string name="keepalive_notification_text">"Returns to normal when you reopen the app."</string>
 </resources>
