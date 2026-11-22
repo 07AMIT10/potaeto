@@ -142,6 +142,9 @@ describe('ChatUI streaming speech lifecycle', () => {
     );
 
     fireEvent.click(interrupt);
-    await waitFor(() => expect(mocks.stream.stop).toHaveBeenCalled(), { timeout: 5000 });
+    // Under the full 90-file jsdom run this callback can take >5 s; the test
+    // itself allows 20 s. Keep the assertion but give it headroom so a loaded
+    // worker does not turn a timing flake into a red suite.
+    await waitFor(() => expect(mocks.stream.stop).toHaveBeenCalled(), { timeout: 10000 });
   });
 });
