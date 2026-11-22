@@ -221,6 +221,36 @@ describe('NativeAudioEngine', () => {
     });
   });
 
+  it('rewinds before resuming when the book has ended', async () => {
+    const harness = makeBridge((command) => {
+      if (command === AUDIOBOOK_COMMANDS.initialize) {
+        return { status: 'paused', positionMs: 0, durationMs: 600_000, rate: 1 };
+      }
+      if (command === AUDIOBOOK_COMMANDS.play) {
+        return { status: 'playing', positionMs: 0, durationMs: 600_000, rate: 1 };
+      }
+      if (command === AUDIOBOOK_COMMANDS.seekTo) {
+        return { status: 'paused', positionMs: 0, durationMs: 600_000, rate: 1 };
+      }
+      return { status: 'playing', positionMs: 1000, durationMs: 600_000, rate: 1 };
+    });
+    const engine = new NativeAudioEngine({ loadBridge: async () => harness.bridge });
+    await engine.load(makeRequest());
+
+    const callback = harness.addPluginListener.mock.calls[0][2] as (payload: unknown) => void;
+    callback({ status: 'ended', positionMs: 600_000, durationMs: 600_000, rate: 1 });
+    await engine.play();
+
+    const commands = harness.invoke.mock.calls.map(([command]) => command);
+    const seekAt = commands.lastIndexOf(AUDIOBOOK_COMMANDS.seekTo);
+    const resumeAt = commands.lastIndexOf(AUDIOBOOK_COMMANDS.resume);
+    expect(seekAt).toBeGreaterThan(-1);
+    expect(resumeAt).toBeGreaterThan(seekAt);
+    expect(harness.invoke).toHaveBeenCalledWith(AUDIOBOOK_COMMANDS.seekTo, {
+      positionMs: 0,
+    });
+  });
+
   it('falls back to the HTML engine when initialization fails', async () => {
     const fallback = fakeFallback();
     const engine = new NativeAudioEngine({

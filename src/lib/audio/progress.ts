@@ -14,6 +14,8 @@ export interface ProgressUpdate {
   positionMs: number;
   durationMs?: number;
   completed?: boolean;
+  /** Current chapter, so a single-file book keeps the right progress chapter. */
+  chapterId?: string;
 }
 
 export interface ProgressSaveOptions {
@@ -56,6 +58,9 @@ export function buildProgressBody(
   }
   if (update.completed !== undefined) {
     body.finished = update.completed;
+  }
+  if (update.chapterId) {
+    body.chapter_id = update.chapterId;
   }
   body.client_updated_at = now.toISOString();
   return body;

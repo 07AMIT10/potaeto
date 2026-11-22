@@ -38,6 +38,7 @@ export function toPlayRequest(request: LibraryPlaybackRequest): PlayRequest {
     rate: 1,
     isHls: Boolean(request.isHls),
     chapters: (request.chapters ?? []).map((chapter) => ({
+      ...(chapter.id ? { id: chapter.id } : {}),
       title: chapter.title,
       startMs: Math.round(chapter.startSeconds * 1000),
       endMs: Math.round(chapter.endSeconds * 1000),

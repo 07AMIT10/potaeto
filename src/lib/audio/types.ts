@@ -17,6 +17,8 @@ export type PlayerStatus =
 
 /** A logical chapter inside one recording. Times are milliseconds. */
 export interface Chapter {
+  /** Core chapter id, used when reporting the player's current chapter. */
+  id?: string | null;
   title: string;
   startMs: number;
   /** Optional; derived from the next chapter's start (or the duration). */
@@ -133,6 +135,7 @@ export function withChapterBounds(
       chapter.endMs ??
       (next ? next.startMs : durationMs > chapter.startMs ? durationMs : undefined);
     return {
+      ...(chapter.id ? { id: chapter.id } : {}),
       title: chapter.title,
       startMs: chapter.startMs,
       ...(endMs !== undefined ? { endMs } : {}),

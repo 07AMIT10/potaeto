@@ -148,6 +148,27 @@ describe('PlayerStore', () => {
     );
   });
 
+  it('includes the current chapter in progress saves', async () => {
+    const { engine, sink, store } = setup();
+    await store.start(
+      makeRequest({
+        chapters: [
+          { id: 'c1', title: 'One', startMs: 0 },
+          { id: 'c2', title: 'Two', startMs: 60_000 },
+        ],
+      }),
+    );
+    vi.mocked(sink.save).mockClear();
+
+    engine.emit({ status: 'paused', isPlaying: false, positionMs: 75_000 });
+
+    await vi.waitFor(() => expect(sink.save).toHaveBeenCalled());
+    expect(sink.save).toHaveBeenCalledWith(
+      expect.objectContaining({ positionMs: 75_000, chapterId: 'c2' }),
+      {},
+    );
+  });
+
   it('flushes with keepalive on pagehide', async () => {
     const { engine, sink, store } = setup();
     await store.start(makeRequest({ startPositionMs: 0 }));

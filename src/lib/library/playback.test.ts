@@ -51,12 +51,14 @@ describe('toPlayRequest', () => {
       isHls: true,
       chapters: [
         {
+          id: 'c1',
           title: 'Opening',
           startMs: 0,
           endMs: 1800400,
           assetId: 'a1',
         },
         {
+          id: 'c2',
           title: 'Middle',
           startMs: 0,
           endMs: 1923000,

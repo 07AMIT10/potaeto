@@ -554,6 +554,8 @@ export class PlayerStore {
 
     if (!this.progress) return;
     this.lastServerSaveAt = now;
+    const chapterId =
+      this.getChapters()[this.getChapterIndex()]?.id ?? undefined;
     try {
       await this.progress.save(
         {
@@ -561,6 +563,7 @@ export class PlayerStore {
           positionMs,
           durationMs: this.state.durationMs || request.durationMs,
           completed: this.state.status === 'ended',
+          ...(chapterId ? { chapterId } : {}),
         },
         options.keepalive ? { keepalive: true } : {},
       );
