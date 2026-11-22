@@ -41,6 +41,20 @@ MEMORY_TOOL_NAMES = frozenset(
 #: Tools whose presence justifies the host/network-monitor sentence.
 MONITOR_TOOL_NAMES = frozenset({"system_health", "http_ping"})
 
+#: Appended only when the audiobook playback tools are registered.
+LIBRARY_INSTRUCTION = (
+    "Audiobook control: use library_search to find a book, library_play to "
+    "start or resume it (omit work_id for the user's current book, or pass "
+    "title_query to search by name), library_pause and library_resume to stop "
+    "or continue, library_next_chapter and library_previous_chapter to move, "
+    "and library_progress to report the book, chapter, position, remaining "
+    "time, and whether a player is connected. Playback is queued to the active "
+    "device, so only say audio started after a tool returns ok=true with "
+    "status queued. If a tool returns no_active_player, tell the user no player "
+    "is connected and ask them to open the audiobook library. Never invent a "
+    "position or claim audio is playing."
+)
+
 #: Never let the model narrate an execution it did not observe. The E2E saw a
 #: reply quote a previous turn's ``run_command`` failure with no tool call, no
 #: approval, and no audit row in the current turn.
@@ -133,6 +147,8 @@ def build_system_prompt(
                 "asks you to change files, run commands, or control hardware, "
                 "explain that background tasks are read-only in this version.\n"
             )
+        if tool_names and "library_play" in tool_names:
+            tools_block += LIBRARY_INSTRUCTION + "\n"
         tools_block += (
             "Only the tools listed in this request exist for you. Do not claim "
             "any other capability, such as scheduling recurring jobs, "
