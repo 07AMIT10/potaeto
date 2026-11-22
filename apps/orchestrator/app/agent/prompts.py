@@ -99,7 +99,12 @@ READING_INSTRUCTION = (
     "itself. If the Kindle has not synced in a day, say the position may be "
     "stale and include the last-synced time. Never claim audio is playing "
     "unless the tool returns status queued, and never claim a sidecar was "
-    "written unless a tool returned it."
+    "written unless a tool returned it. Report the printed/book chapter number "
+    "(`chapter_number`/`book_chapter_no`), never the internal index. `percent` "
+    "is already 0–100; do not multiply it by 100 again. Prefer the `*_label` "
+    "fields for times and percentages. `reading_status` already includes the "
+    "audio position; do not call `library_progress` unless the user asks about "
+    "the player state."
 )
 
 #: Never let the model narrate an execution it did not observe. The E2E saw a

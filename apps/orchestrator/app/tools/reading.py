@@ -28,6 +28,70 @@ def _capped(value: str | None, limit: int = 240) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def _clock(seconds: float | None) -> str | None:
+    if seconds is None:
+        return None
+    total = max(0, round(float(seconds)))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
+
+
+def _percent_label(percent: float | None) -> str | None:
+    if percent is None:
+        return None
+    return f"{float(percent):.1f}%"
+
+
+def _position_label(
+    chapter_number: int | None,
+    chapter_title: str | None,
+    percent_label: str | None,
+) -> str:
+    if chapter_number is not None:
+        prefix = f"Chapter {chapter_number}"
+    elif chapter_title:
+        prefix = chapter_title
+    else:
+        prefix = "This book"
+    if percent_label:
+        return f"{prefix}, {percent_label} of the book"
+    return prefix
+
+
+def _mapped_card(mapped: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Presentation shape for the model: printed chapter, labels, no index."""
+    if not mapped:
+        return None
+    chapter_number = mapped.get("book_chapter_no")
+    chapter_title = mapped.get("chapter_title")
+    percent = mapped.get("percent")
+    percent_label = _percent_label(percent)
+    mapped_seconds = mapped.get("mapped_audio_seconds")
+    play_seconds = mapped.get("audio_seconds")
+    recall_seconds = mapped.get("recall_seconds")
+    return {
+        "chapter_number": chapter_number,
+        "chapter_title": chapter_title,
+        "percent": percent,
+        "percent_label": percent_label,
+        "position_label": _position_label(
+            chapter_number, chapter_title, percent_label
+        ),
+        "mapped_audio_seconds": mapped_seconds,
+        "mapped_audio_label": _clock(mapped_seconds),
+        "audio_seconds": play_seconds,
+        "play_from_label": _clock(play_seconds),
+        "recall_seconds": recall_seconds,
+        "recall_label": _clock(recall_seconds),
+        "narrated": mapped.get("narrated"),
+        "confidence": mapped.get("confidence"),
+        "method": mapped.get("method"),
+        "paragraph": _capped(mapped.get("paragraph_text")),
+        "reason": mapped.get("reason"),
+    }
+
+
 class ReadingTools:
     """Resolve a work, read its sync status, and queue the mapped audio play."""
 
@@ -114,34 +178,43 @@ class ReadingTools:
         except LookupError:
             return _error("work_not_found", "That work is not in the library.")
         mapped = status.get("mapped") or {}
+        card = _mapped_card(mapped)
+        kindle = status.get("kindle") or None
+        kindle_payload = (
+            {
+                "lpr": kindle.get("lpr"),
+                "percent": kindle.get("percent"),
+                "percent_label": _percent_label(kindle.get("percent")),
+                "captured_at": kindle.get("captured_at"),
+                "stale": kindle.get("stale"),
+                "stale_seconds": kindle.get("stale_seconds"),
+            }
+            if kindle
+            else None
+        )
         return {
             "ok": True,
             "work": status["work"],
             "has_text": status["has_text"],
             "text_format": (status.get("text") or {}).get("format"),
-            "kindle": status.get("kindle"),
+            "kindle": kindle_payload,
             "audio": status.get("audio"),
-            "mapped": (
-                {
-                    "audio_seconds": mapped.get("audio_seconds"),
-                    "mapped_audio_seconds": mapped.get("mapped_audio_seconds"),
-                    "recall_seconds": mapped.get("recall_seconds"),
-                    "chapter_no": mapped.get("chapter_no"),
-                    "chapter_title": mapped.get("chapter_title"),
-                    "percent": mapped.get("percent"),
-                    "narrated": mapped.get("narrated"),
-                    "confidence": mapped.get("confidence"),
-                    "method": mapped.get("method"),
-                    "paragraph": _capped(mapped.get("paragraph_text")),
-                    "reason": mapped.get("reason"),
-                }
-                if mapped
-                else None
-            ),
+            "mapped": card,
+            "position_label": card.get("position_label") if card else None,
+            "chapter_number": card.get("chapter_number") if card else None,
+            "chapter_title": card.get("chapter_title") if card else None,
+            "percent": card.get("percent") if card else None,
+            "percent_label": card.get("percent_label") if card else None,
+            "mapped_audio_label": card.get("mapped_audio_label") if card else None,
+            "play_from_label": card.get("play_from_label") if card else None,
             "stale": status.get("stale"),
             "last_synced_at": status.get("last_synced_at"),
             "confidence": status.get("confidence"),
-            "message": status.get("message"),
+            "message": (
+                status.get("message")
+                if card and card.get("reason") == "not_narrated"
+                else (card.get("position_label") if card else status.get("message"))
+            ),
         }
 
     def reading_play(
@@ -207,21 +280,43 @@ class ReadingTools:
             return _error("work_not_found", "That work is not in the library.")
         except ValueError as exc:
             return _error("invalid_request", str(exc))
+        card = _mapped_card(
+            {
+                "book_chapter_no": plan.get("book_chapter_no"),
+                "chapter_title": plan.get("chapter_title"),
+                "percent": plan.get("percent"),
+                "mapped_audio_seconds": plan.get("mapped_audio_seconds"),
+                "audio_seconds": audio_seconds,
+                "recall_seconds": plan.get("recall_seconds") if recall else 0.0,
+                "confidence": plan.get("confidence"),
+                "method": plan.get("mapping_method"),
+            }
+        ) or {}
+        play_label = card.get("play_from_label")
+        mapped_label = card.get("mapped_audio_label")
+        chapter_title = card.get("chapter_title") or "the mapped chapter"
         return {
             "ok": True,
             "status": "queued",
             "command_id": target.get("command_id"),
             "work": plan.get("work"),
+            "chapter_number": card.get("chapter_number"),
+            "chapter_title": chapter_title,
+            "percent": card.get("percent"),
+            "percent_label": card.get("percent_label"),
+            "position_label": card.get("position_label"),
             "audio_seconds": round(audio_seconds, 3),
             "mapped_audio_seconds": plan.get("mapped_audio_seconds"),
+            "mapped_audio_label": mapped_label,
+            "play_from_label": play_label,
             "recall_seconds": plan.get("recall_seconds") if recall else 0.0,
-            "chapter_title": plan.get("chapter_title"),
+            "recall_label": card.get("recall_label"),
             "mapped_from": "kindle",
             "confidence": plan.get("confidence"),
             "message": (
                 f"Queued {plan.get('work', {}).get('title', 'the book')} at "
-                f"{plan.get('chapter_title') or 'the mapped chapter'}, one paragraph "
-                "earlier."
+                f"{chapter_title}, starting at {play_label or 'the mapped point'} "
+                f"(one paragraph before {mapped_label or 'the Kindle position'})."
             ),
         }
 
@@ -255,8 +350,16 @@ class ReadingTools:
             "recall_seconds": plan.get("recall_seconds"),
             "lpr": plan.get("lpr"),
             "percent": plan.get("percent"),
+            "percent_label": _percent_label(plan.get("percent")),
+            "chapter_number": plan.get("book_chapter_no"),
             "chapter_title": plan.get("chapter_title"),
-            "chapter_fraction": plan.get("chapter_fraction"),
+            "position_label": _position_label(
+                plan.get("book_chapter_no"),
+                plan.get("chapter_title"),
+                _percent_label(plan.get("percent")),
+            ),
+            "mapped_audio_label": _clock(plan.get("mapped_audio_seconds")),
+            "play_from_label": _clock(plan.get("audio_seconds")),
             "paragraph": _capped(plan.get("paragraph_text")),
             "confidence": plan.get("confidence"),
             "mapping_method": plan.get("mapping_method"),
@@ -272,6 +375,9 @@ class ReadingTools:
                 result["payload"] = {
                     "lpr": payload.get("lpr"),
                     "percent": payload.get("percent"),
+                    "percent_label": _percent_label(payload.get("percent")),
+                    "chapter_number": payload.get("book_chapter_no"),
+                    "chapter_title": payload.get("chapter_title"),
                     "sidecar_b64": payload.get("sidecar_b64"),
                     "annotation": payload.get("annotation"),
                     "applied": False,

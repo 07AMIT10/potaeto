@@ -589,6 +589,7 @@ def patch_payload(
         "percent": target["percent"],
         "audio_seconds": round(float(audio_seconds), 3),
         "chapter_no": target["chapter_no"],
+        "book_chapter_no": target["book_chapter_no"],
         "chapter_title": target["chapter_title"],
         "chapter_fraction": target["chapter_fraction"],
         "paragraph_text": target["paragraph_text"],
