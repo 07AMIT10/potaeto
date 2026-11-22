@@ -36,6 +36,7 @@ from app.api.models import router as models_router
 from app.api.monitor import router as monitor_router
 from app.api.notes import router as notes_router
 from app.api.polestar import router as polestar_router
+from app.api.reading import router as reading_router
 from app.api.robot import router as robot_router
 from app.api.sync import router as sync_router
 from app.api.tasks import router as tasks_router
@@ -52,6 +53,7 @@ from app.logging_setup import configure_logging
 from app.memory.indexer import MemoryIndexer
 from app.model_selection import read_active_selection, select_providers
 from app.providers.registry import ProviderRegistry, build_provider, first_model_info
+from app.reading.settings import reading_settings
 from app.scheduler.runner import JobRunner, Notify, Scheduler
 from app.security.ratelimit import RateLimiter
 from app.telegram.bot import TelegramBot
@@ -224,6 +226,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(library_hls_router)
         app.include_router(library_imports_router)
         app.include_router(library_player_router)
+    if reading_settings().enabled:
+        app.include_router(reading_router)
     return app
 
 

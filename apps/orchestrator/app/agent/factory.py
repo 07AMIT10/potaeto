@@ -66,6 +66,12 @@ def build_tool_registry(
         from app.tools.library import LibraryTools
 
         tools.update(LibraryTools(db).as_tool_map())
+    from app.reading.settings import reading_settings
+
+    if reading_settings().enabled:
+        from app.tools.reading import ReadingTools
+
+        tools.update(ReadingTools(db).as_tool_map())
     if task_engine is not None:
         from app.tools.tasks import TaskTools
 
