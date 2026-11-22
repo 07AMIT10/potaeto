@@ -139,6 +139,8 @@ def test_tool_registration_and_prompt_gating(reading_env, db) -> None:
         entity, [], tool_names={"reading_play", "reading_status"}
     )
     assert READING_INSTRUCTION in with_tools
+    assert "printed/book chapter number" in with_tools
+    assert "do not multiply it by 100" in with_tools
     without_tools = build_system_prompt(entity, [], tool_names={"system_health"})
     assert READING_INSTRUCTION not in without_tools
 
@@ -260,3 +262,125 @@ def test_sync_to_audio_returns_a_plan(db, reading_env) -> None:
     assert result["action"] == "play_audio"
     assert result["audio_seconds"] == 100
     assert result["lpr"] == 150
+
+
+def _sapiens_text_map(work_id: str) -> TextMap:
+    chapter_one = TextChapter(
+        chapter_no=5,
+        title="1. An Animal of No Significance",
+        level=2,
+        narrated=True,
+        start_char=3284,
+        end_char=49852,
+        start_byte=12497,
+        end_byte=50131,
+        book_chapter_no=1,
+        paragraphs=[
+            Paragraph(
+                start_char=3894,
+                start_byte=14518,
+                text="On a hike in East Africa 2 million years ago, ...",
+            ),
+            Paragraph(
+                start_char=7069,
+                start_byte=15556,
+                text="Biologists classify organisms into species.",
+            ),
+        ],
+    )
+    chapter_two = TextChapter(
+        chapter_no=6,
+        title="2. The Tree of Knowledge",
+        level=2,
+        narrated=True,
+        start_char=49852,
+        end_char=96791,
+        start_byte=50131,
+        end_byte=97103,
+        book_chapter_no=2,
+        paragraphs=[
+            Paragraph(
+                start_char=49852,
+                start_byte=50270,
+                text="The Tree of Knowledge.",
+            )
+        ],
+    )
+    return TextMap(
+        work_id=work_id,
+        format="azw3",
+        title="Sapiens",
+        author="Harari, Yuval Noah",
+        total_chars=900112,
+        total_bytes=1083132,
+        chapters=[chapter_one, chapter_two],
+    )
+
+
+def _seed_sapiens_tools(db, root: Path):
+    work_id, _, asset_id = _seed_work(
+        db, title="Sapiens", duration=55122.92
+    )
+    text_map = _sapiens_text_map(work_id)
+    relative = f"{work_id}/azw3/map.json"
+    write_text_map(root / relative, text_map)
+    TextSourceRepo(db).upsert(
+        "u1",
+        work_id,
+        format="azw3",
+        source_path="sapiens.azw3",
+        cache_path=relative,
+        title=text_map.title,
+        total_chars=text_map.total_chars,
+        total_bytes=text_map.total_bytes,
+        chapter_count=2,
+    )
+    ReadingService(db).set_anchors(
+        "u1",
+        work_id,
+        [
+            {"book_chapter_no": 1, "audio_seconds": 26.0},
+            {"book_chapter_no": 2, "audio_seconds": 2292.4},
+        ],
+        audio_end_seconds=55122.92,
+    )
+    return work_id, asset_id
+
+
+def test_status_reports_printed_chapter_and_labels(db, reading_env) -> None:
+    work_id, _ = _seed_sapiens_tools(db, reading_env)
+    ReadingService(db).ingest_kindle("u1", work_id, lpr=15556)
+
+    result = ReadingTools(db).reading_status("u1", work_id=work_id)
+
+    assert result["ok"] is True
+    assert result["chapter_number"] == 1
+    assert result["chapter_title"] == "1. An Animal of No Significance"
+    assert result["percent"] == pytest.approx(0.785, abs=0.001)
+    assert result["percent_label"] == "0.8%"
+    assert result["position_label"] == "Chapter 1, 0.8% of the book"
+    assert result["mapped_audio_label"] == "3:30"
+    assert result["play_from_label"] == "2:28"
+    assert result["mapped"]["chapter_number"] == 1
+    assert "chapter_no" not in result
+    assert "chapter_no" not in result["mapped"]
+    assert "chapter_no" not in result["kindle"]
+    assert "chapter_fraction" not in result["mapped"]
+
+
+def test_play_receipt_uses_printed_chapter_and_labels(db, reading_env) -> None:
+    work_id, asset_id = _seed_sapiens_tools(db, reading_env)
+    ReadingService(db).ingest_kindle("u1", work_id, lpr=15556)
+    _heartbeat(db, work_id, asset_id)
+
+    result = ReadingTools(db).reading_play("u1", work_id=work_id)
+
+    assert result["ok"] is True
+    assert result["chapter_number"] == 1
+    assert result["chapter_title"] == "1. An Animal of No Significance"
+    assert result["percent"] == pytest.approx(0.785, abs=0.001)
+    assert result["percent_label"] == "0.8%"
+    assert result["position_label"] == "Chapter 1, 0.8% of the book"
+    assert result["mapped_audio_label"] == "3:30"
+    assert result["play_from_label"] == "2:28"
+    assert "chapter_no" not in result
