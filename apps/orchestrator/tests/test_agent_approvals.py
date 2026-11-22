@@ -212,6 +212,109 @@ async def test_agent_loop_yields_approval_required_event(db_conn):
     assert tool_calls[0].status == "pending_approval"
 
 
+async def test_denied_approval_reconciles_stuck_tool_call(db_conn):
+    """A rejected approval must make its pending tool-call row terminal.
+
+    The E2E denied ``run_command`` through the API and the row stayed
+    ``pending_approval`` forever: the approval was terminal but the audit row
+    was not. Denial is also the decision that the tool never ran.
+    """
+    repo = ApprovalRepo(db_conn)
+    provider = ToolCallingProvider("run_command", {"command": "pwd"})
+    registry = ToolRegistry(approval_repo=repo)
+    registry.register(
+        ToolDefinition(
+            name="run_command",
+            handler=lambda command: {"exit_code": 0, "stdout": command},
+            requires_approval=True,
+        )
+    )
+    loop = AgentLoop(db_conn, provider, tools=registry)
+    conversation = loop.ensure_conversation("u_local", "e_potaeto")
+
+    events = [event async for event in loop.run(conversation, "run pwd", "app")]
+    approval = next(event for event in events if event.type == "approval_required")
+    approval_id = approval.data["approval_id"]
+    pending = ToolCallRepo(db_conn).list(status="pending_approval")
+    assert len(pending) == 1
+    assert pending[0].approval_id == approval_id
+
+    resolved = repo.resolve(approval_id, decision="rejected", resolved_by="u_local")
+    assert resolved is not None
+    assert resolved["status"] == "rejected"
+
+    call = ToolCallRepo(db_conn).get(pending[0].id)
+    assert call is not None
+    assert call.status == "rejected"
+    assert call.error_code == "approval_rejected"
+    assert call.finished_at
+    assert call.result_json is not None
+    assert call.result_json["decision"] == "rejected"
+    assert call.result_json["approval_id"] == approval_id
+    assert ToolCallRepo(db_conn).list(status="pending_approval") == []
+
+
+async def test_approved_approval_reconciles_pending_row_and_later_execution_succeeds(db_conn):
+    """Approving must reconcile the awaiting row, and a rerun still succeeds.
+
+    Approval is authorization, not execution: the row that raised the request
+    becomes ``approved`` with the decision recorded and ``executed: false``.
+    The resumed turn then writes its own row that carries the real result.
+    """
+    repo = ApprovalRepo(db_conn)
+    provider = ToolCallingProvider("run_command", {"command": "pwd"})
+    registry = ToolRegistry(approval_repo=repo)
+    registry.register(
+        ToolDefinition(
+            name="run_command",
+            handler=lambda command: {"exit_code": 0, "stdout": command},
+            requires_approval=True,
+        )
+    )
+    loop = AgentLoop(db_conn, provider, tools=registry)
+    conversation = loop.ensure_conversation("u_local", "e_potaeto")
+
+    events = [event async for event in loop.run(conversation, "run pwd", "app")]
+    approval_id = next(
+        event for event in events if event.type == "approval_required"
+    ).data["approval_id"]
+    pending = ToolCallRepo(db_conn).list(status="pending_approval")
+    assert len(pending) == 1
+    awaiting = pending[0]
+    assert awaiting.approval_id == approval_id
+
+    resolved = repo.resolve(approval_id, decision="approved", resolved_by="u_local")
+    assert resolved is not None
+    assert resolved["status"] == "approved"
+
+    reconciled = ToolCallRepo(db_conn).get(awaiting.id)
+    assert reconciled is not None
+    assert reconciled.status == "approved"
+    assert reconciled.error_code is None
+    assert reconciled.finished_at
+    assert reconciled.result_json is not None
+    assert reconciled.result_json["decision"] == "approved"
+    assert reconciled.result_json["approval_id"] == approval_id
+    assert reconciled.result_json["resolved_by"] == "u_local"
+    assert reconciled.result_json["executed"] is False
+    assert ToolCallRepo(db_conn).list(status="pending_approval") == []
+
+    # The resumed turn is a new stream request and calls the tool again now
+    # that the exact action hash is approved. Its own row must succeed.
+    loop.provider = ToolCallingProvider("run_command", {"command": "pwd"})
+    resumed = [event async for event in loop.run(conversation, "run pwd", "app")]
+    assert any(event.type == "tool_result" for event in resumed)
+    assert not any(event.type == "approval_required" for event in resumed)
+
+    calls = ToolCallRepo(db_conn).list()
+    assert len(calls) == 2
+    execution = calls[-1]
+    assert execution.id != awaiting.id
+    assert execution.status == "succeeded"
+    assert execution.result_json["exit_code"] == 0
+    assert execution.result_json["stdout"] == "pwd"
+
+
 async def test_telegram_inline_callback_resolves_approval(db_conn):
     """Telegram callback query with 'appr:<id>:yes' resolves approval in DB and edits message."""
     repo = ApprovalRepo(db_conn)

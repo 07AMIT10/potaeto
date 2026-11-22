@@ -9,7 +9,6 @@ import {
   createUploadPreview,
   formatFileSize,
   isSupportedImageFile,
-  prepareImageForUpload,
   stripDataUrlPrefix,
   type UploadPreview,
 } from '@/lib/vision/image';
@@ -80,9 +79,8 @@ export function VisionCompanionHUD({
   const [captureNote, setCaptureNote] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<TelemetryData | null>(null);
   const [analyzing, setAnalyzing] = useState(false);
-  const [preparingUpload, setPreparingUpload] = useState(false);
   const [lastAnalysis, setLastAnalysis] = useState<string | null>(null);
-  const [lastHash, setLastHash] = useState<string | null>(null);
+  const lastHashRef = useRef<string | null>(null);
   const [sceneStatus, setSceneStatus] = useState<'live' | 'static'>('live');
   const [prompt, setPrompt] = useState(initialPrompt);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
@@ -90,7 +88,7 @@ export function VisionCompanionHUD({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadInterrupted, setUploadInterrupted] = useState(false);
 
-  const busy = analyzing || preparingUpload;
+  const busy = analyzing;
 
   // Initialize camera service singleton
   if (!cameraServiceRef.current) {
@@ -138,7 +136,6 @@ export function VisionCompanionHUD({
     releaseSelectedUpload();
     setUploadError(null);
     setUploadInterrupted(false);
-    setPreparingUpload(false);
     setAnalyzing(false);
   }, [isOpen, releaseSelectedUpload]);
 
@@ -222,13 +219,35 @@ export function VisionCompanionHUD({
           for (const track of stream.getTracks()) {
             track.onended = () => stopCamera();
             track.onmute = () => setIsStreaming(false);
+            // Android WebView can mute the track while the app is covered and
+            // leave the element paused on return; nudge playback when it lifts.
+            track.onunmute = () => {
+              void videoRef.current?.play().catch(() => {});
+            };
           }
           const video = videoRef.current;
           attachedVideo = video;
           video.srcObject = stream;
-          video.play().catch(() => {});
-          setIsStreaming(true);
           memMark('cam', 'start');
+          // A fresh stream gets a fresh activity baseline instead of comparing
+          // against the previous camera session's last frame.
+          lastHashRef.current = null;
+          // `isStreaming` is claimed by the element's `playing` event (or by a
+          // successful play with a decoded frame), never by getUserMedia alone:
+          // a blocked autoplay would otherwise look like a live frozen frame.
+          try {
+            await video.play();
+            if (
+              !isCancelled &&
+              video.readyState >= 2 &&
+              !video.paused
+            ) {
+              setIsStreaming(true);
+              memMark('cam', 'first-frame');
+            }
+          } catch {
+            // Autoplay can be blocked; stay "off" until playback really starts.
+          }
         }
       } catch (err: unknown) {
         if (isCancelled) return;
@@ -314,27 +333,58 @@ export function VisionCompanionHUD({
     };
   }, [isOpen, client]);
 
-  // Periodic perceptual hash check to monitor scene activity
+  // Periodic perceptual hash check to monitor scene activity. STATIC only
+  // means consecutive decoded frames are perceptually identical (dHash), not
+  // that the camera is dead: a fixed phone on a still scene reads STATIC.
   useEffect(() => {
     if (!isOpen || !isStreaming || !videoRef.current) return;
     const interval = setInterval(() => {
-      if (!videoRef.current || videoRef.current.readyState < 2) return;
+      const video = videoRef.current;
+      if (!video || video.paused || video.readyState < 2) return;
+      if (!video.videoWidth || !video.videoHeight) return;
       try {
-        const hash = computeDHash(videoRef.current);
-        if (lastHash) {
-          const dist = hammingDistance(lastHash, hash);
-          setSceneStatus(dist < 8 ? 'static' : 'live');
+        const hash = computeDHash(video);
+        const previous = lastHashRef.current;
+        if (previous) {
+          setSceneStatus(
+            hammingDistance(previous, hash) < 8 ? 'static' : 'live'
+          );
         }
-        setLastHash(hash);
+        lastHashRef.current = hash;
       } catch {
         // Ignore frame read failures
       }
     }, 1500);
 
     return () => clearInterval(interval);
-  }, [isOpen, isStreaming, lastHash]);
+  }, [isOpen, isStreaming]);
 
-  /** Send one captured/uploaded frame through the authenticated vision path. */
+  /**
+   * Apply one successful analysis to local state and the composer.
+   *
+   * Both the camera (base64 JSON) and upload (multipart) paths land here so
+   * the result shape, breadcrumb clearing, and error behavior stay identical.
+   */
+  const applyAnalysis = useCallback(
+    (data: VisionAnalyzeResult, imageBase64: string) => {
+      const description = data.description || '';
+      if (!description) {
+        throw new Error('Vision analysis returned no description');
+      }
+      setLastAnalysis(description);
+      onAnalyze?.({
+        description,
+        imageBase64,
+        telemetry: (data.telemetry as TelemetryData | null) ?? null,
+      });
+      // The picker round-trip completed and the analysis succeeded, so a
+      // renderer-kill hint is no longer useful.
+      clearUploadPending();
+    },
+    [onAnalyze],
+  );
+
+  /** Send one captured frame through the authenticated vision path. */
   const submitAnalysis = useCallback(
     async (imageBase64: string) => {
       memMark('analyze', 'start');
@@ -344,24 +394,35 @@ export function VisionCompanionHUD({
           prompt,
           includeTelemetry: true,
         });
-        const description = data.description || '';
-        if (!description) {
-          throw new Error('Vision analysis returned no description');
-        }
-        setLastAnalysis(description);
-        onAnalyze?.({
-          description,
-          imageBase64,
-          telemetry: (data.telemetry as TelemetryData | null) ?? null,
-        });
-        // The picker round-trip completed and the analysis succeeded, so a
-        // renderer-kill hint is no longer useful.
-        clearUploadPending();
+        applyAnalysis(data, imageBase64);
       } finally {
         memMark('analyze', 'end');
       }
     },
-    [client, prompt, onAnalyze],
+    [client, prompt, applyAnalysis],
+  );
+
+  /**
+   * Upload the selected File for server-side analysis.
+   *
+   * The renderer only ever held the bounded preview thumbnail; the full-size
+   * pixels go straight from the picker's File to the network request, so a
+   * 48 MP photo never becomes an ImageBitmap or base64 string in JS.
+   */
+  const submitUploadAnalysis = useCallback(
+    async (file: File) => {
+      memMark('analyze', 'start');
+      try {
+        const data = await client.analyzeVisionFile(file, {
+          prompt,
+          includeTelemetry: true,
+        });
+        applyAnalysis(data, '');
+      } finally {
+        memMark('analyze', 'end');
+      }
+    },
+    [client, prompt, applyAnalysis],
   );
 
   const captureCameraFrame = (): string | null => {
@@ -370,10 +431,10 @@ export function VisionCompanionHUD({
     if (!frame) return null;
     try {
       const currentHash = computeDHash(videoRef.current);
-      if (shouldSkipInference(lastHash, currentHash)) {
+      if (shouldSkipInference(lastHashRef.current, currentHash)) {
         setSceneStatus('static');
       }
-      setLastHash(currentHash);
+      lastHashRef.current = currentHash;
     } catch {
       // Hashing is advisory; the frame is still valid.
     }
@@ -467,31 +528,22 @@ export function VisionCompanionHUD({
 
     const op = uploadOpRef.current + 1;
     uploadOpRef.current = op;
-    setPreparingUpload(true);
     setUploadError(null);
-
-    // Drop the preview <img> and its decoded bitmap before decoding again, so
-    // the renderer does not hold two full images at once. The File is kept.
-    releasePreview();
+    // Keep the bounded preview visible while the server analyzes; the file is
+    // streamed as multipart, never decoded or re-encoded here.
+    setAnalyzing(true);
 
     try {
-      // Read and downscale only now, so an idle preview costs no base64 memory.
-      const prepared = await prepareImageForUpload(file);
-      if (uploadOpRef.current !== op) return;
-
-      setPreparingUpload(false);
-      setAnalyzing(true);
-      await submitAnalysis(prepared.base64);
+      await submitUploadAnalysis(file);
     } catch (err: unknown) {
       if (uploadOpRef.current !== op) return;
       const msg = err instanceof Error ? err.message : String(err);
-      setUploadError(msg || 'Could not process image');
+      setUploadError(msg || 'Could not analyze image');
       setLastAnalysis(`Error: ${msg}`);
     } finally {
       if (uploadOpRef.current === op) {
-        setPreparingUpload(false);
         setAnalyzing(false);
-        // Large decoded/base64 and preview state do not outlive the analysis.
+        // The File and its preview do not outlive the analysis.
         releaseSelectedUpload();
       }
     }
@@ -550,6 +602,8 @@ export function VisionCompanionHUD({
             Vision HUD
           </span>
           <span
+            data-testid="hud-scene-status"
+            title="Scene activity from perceptual hashing. STATIC means consecutive frames look identical, not that the camera is off."
             className={`shrink-0 text-[10px] px-1.5 py-0.5 rounded-full font-mono uppercase ${
               sceneStatus === 'static'
                 ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
@@ -628,6 +682,10 @@ export function VisionCompanionHUD({
             autoPlay
             playsInline
             muted
+            onPlaying={() => {
+              setIsStreaming(true);
+              memMark('cam', 'first-frame');
+            }}
             className="w-full h-full object-cover"
           />
         )}
@@ -742,7 +800,7 @@ export function VisionCompanionHUD({
               disabled={busy || !uploadFile}
               className="flex-1 py-1.5 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold transition disabled:opacity-50"
             >
-              {preparingUpload ? 'Processing image…' : 'Analyze uploaded image'}
+              {analyzing ? 'Analyzing…' : 'Analyze uploaded image'}
             </button>
             <button
               type="button"

@@ -524,6 +524,44 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     expect(client.executeDagWorkflow).toHaveBeenCalledWith('wf1');
   });
 
+  it('renders an API-authored DAG whose nodes carry no position', async () => {
+    // `POST /v1/workflows/dag` stores nodes verbatim; without `position` the
+    // canvas used to throw and the WebView fell back to Tauri's error page.
+    client.listDagWorkflows = vi.fn().mockResolvedValue([
+      {
+        id: 'wf_api',
+        name: 'API DAG',
+        description: '',
+        enabled: true,
+        dag: {
+          nodes: [
+            { id: 'start', type: 'trigger', config: {} },
+            { id: 'health', type: 'action', config: { tool_name: 'system_health' } },
+          ],
+          edges: [
+            { id: 'e1', source: 'start', target: 'health' },
+            { id: 'dangling', source: 'health', target: 'ghost' },
+          ],
+        },
+      },
+    ]);
+
+    render(<TaskWorkflowDrawer isOpen onClose={vi.fn()} client={client} />);
+    fireEvent.click(screen.getByTestId('tab-dag'));
+
+    const startNode = await screen.findByTestId('dag-node-start');
+    expect(startNode).toHaveStyle({ left: '40px', top: '80px' });
+    expect(screen.getByTestId('dag-node-health')).toHaveStyle({ left: '300px', top: '80px' });
+
+    // The reachable edge gets real geometry; the dangling one is ignored.
+    const edges = screen.getByTestId('canvas-svg').querySelectorAll('[data-testid="edge-idle"]');
+    expect(edges).toHaveLength(1);
+    expect(edges[0].querySelector('path')?.getAttribute('d')).not.toMatch(/NaN|undefined/);
+
+    fireEvent.click(startNode);
+    expect(screen.getByText(/Selected Node: .*\(start\)/)).toBeInTheDocument();
+  });
+
   it('updates the DAG status from the live task stream', async () => {
     let emit: (event: unknown) => void = () => undefined;
     client.listDagWorkflows = vi.fn().mockResolvedValue([
@@ -766,9 +804,10 @@ describe('TaskWorkflowDrawer (Modern Web Guidance Navigation Drawer)', () => {
     await waitFor(() =>
       expect(screen.getByTestId('artifact-download')).toHaveAttribute(
         'href',
-        'http://core/v1/tasks/t1/artifacts/a1'
+        expect.stringMatching(/^blob:/)
       )
     );
+    expect(client.getTaskArtifact).toHaveBeenCalledWith('t1', 'a1');
   });
 
   it('refreshes the task list and detail after cancelling from the sheet', async () => {

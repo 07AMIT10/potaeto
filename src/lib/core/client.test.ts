@@ -21,6 +21,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  localStorage.clear();
 });
 
 describe('CoreClient', () => {
@@ -91,6 +92,92 @@ describe('CoreClient', () => {
     }
     const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(JSON.parse(init.body as string).voice_mode).toBe(true);
+  });
+
+  it('uploads a vision image as multipart with bearer auth and no JSON content type', async () => {
+    localStorage.setItem('potaeto_device_token', 'device-token');
+    const result = {
+      ok: true,
+      description: 'A red mug on a wooden desk',
+      telemetry: null,
+      provider: 'openrouter',
+      model: 'test/vision',
+      dimensions: {
+        original_width: 8000,
+        original_height: 6000,
+        processed_width: 1024,
+        processed_height: 768,
+      },
+    };
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse(result));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new CoreClient({ baseUrl: 'http://core' });
+    const file = new File([new Uint8Array([0xff, 0xd8, 0xff])], 'desk.jpg', {
+      type: 'image/jpeg',
+    });
+    const analyzed = await client.analyzeVisionFile(file, {
+      prompt: 'What is on the desk?',
+      includeTelemetry: false,
+      maxDimension: 1024,
+    });
+
+    expect(analyzed.description).toBe('A red mug on a wooden desk');
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(url).toBe('http://core/v1/vision/analyze');
+    expect(init.method).toBe('POST');
+    expect(init.credentials).toBe('include');
+
+    const headers = init.headers as Record<string, string>;
+    expect(headers.Authorization).toBe('Bearer device-token');
+    expect(
+      Object.keys(headers).map((name) => name.toLowerCase()),
+    ).not.toContain('content-type');
+
+    const form = init.body as FormData;
+    const uploaded = form.get('file') as File;
+    expect(uploaded).toBeInstanceOf(File);
+    expect(uploaded.name).toBe('desk.jpg');
+    expect(uploaded.type).toBe('image/jpeg');
+    expect(uploaded.size).toBe(file.size);
+    expect(form.get('prompt')).toBe('What is on the desk?');
+    expect(form.get('include_telemetry')).toBe('false');
+    expect(form.get('max_dimension')).toBe('1024');
+  });
+
+  it('defaults include_telemetry for a vision upload and omits optional fields', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(jsonResponse({ ok: true, description: 'ok' }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const client = new CoreClient({ baseUrl: '' });
+    const file = new File(['bytes'], 'photo.png', { type: 'image/png' });
+    await client.analyzeVisionFile(file);
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((init.headers as Record<string, string>).Authorization).toBeUndefined();
+    const form = init.body as FormData;
+    expect(form.get('include_telemetry')).toBe('true');
+    expect(form.get('prompt')).toBeNull();
+    expect(form.get('max_dimension')).toBeNull();
+  });
+
+  it('surfaces the server detail for a rejected vision upload', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        jsonResponse({ detail: 'Image exceeds the 40000000 pixel limit' }, 400),
+      ),
+    );
+
+    const client = new CoreClient({ baseUrl: 'http://core' });
+    const file = new File(['bytes'], 'huge.jpg', { type: 'image/jpeg' });
+
+    await expect(client.analyzeVisionFile(file)).rejects.toThrow(
+      /Image exceeds the 40000000 pixel limit/,
+    );
   });
 
   it('lists tasks with a status filter and limit', async () => {
@@ -211,6 +298,57 @@ describe('CoreClient', () => {
     expect(fetchMock.mock.calls[0][0]).toBe('http://core/v1/tasks/t1/artifacts/a1');
     expect(artifact.content).toBe('# Report\n\nAll good.');
     expect(artifact.mimeType).toBe('text/markdown');
+  });
+
+  it('authenticates approval and artifact requests with the device bearer', async () => {
+    localStorage.setItem('potaeto_device_token', 'device-token');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(jsonResponse([]))
+      .mockResolvedValueOnce(
+        jsonResponse({
+          id: 'appr_1',
+          tool_name: 'run_command',
+          arguments: { command: 'pwd' },
+          status: 'rejected',
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response('# Report', {
+          status: 200,
+          headers: { 'Content-Type': 'text/markdown' },
+        })
+      );
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    await client.getPendingApprovals();
+    await client.resolveApproval('appr_1', 'rejected');
+    const artifact = await client.getTaskArtifact('t1', 'a1');
+
+    for (const [url, init] of fetchMock.mock.calls as Array<[string, RequestInit]>) {
+      expect(url.startsWith('http://core/v1/')).toBe(true);
+      expect(init.credentials).toBe('include');
+      expect((init.headers as Record<string, string>).Authorization).toBe(
+        'Bearer device-token'
+      );
+    }
+    expect(JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)).toEqual({
+      decision: 'rejected',
+    });
+    expect(artifact.content).toBe('# Report');
+  });
+
+  it('does not invent a bearer when the device is not paired', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(jsonResponse([]));
+    vi.stubGlobal('fetch', fetchMock);
+    const client = new CoreClient({ baseUrl: 'http://core' });
+
+    await client.getPendingApprovals();
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect((init.headers as Record<string, string>).Authorization).toBeUndefined();
+    expect(init.credentials).toBe('include');
   });
 
   it('cancels a queued or running task', async () => {

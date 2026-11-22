@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
+from app.hardware.telemetry import normalize_pressure_fields
 from app.hardware.unified_bridge import UnifiedRobotBridge, get_unified_bridge
 
 logger = logging.getLogger(__name__)
@@ -189,5 +190,8 @@ def robot_status_endpoint() -> dict[str, Any]:
         "last_command_at": health("last_command_at"),
         "last_error": health("last_error"),
         "protocol_version": health("protocol_version"),
-        "telemetry": bridge.latest_telemetry,
+        # Same <200 -> x10 rule as /v1/hardware/telemetry and arduino_read:
+        # status used to expose the raw kPa value while every other surface
+        # showed hPa, so the UI card and the API disagreed by a factor of ten.
+        "telemetry": normalize_pressure_fields(bridge.latest_telemetry),
     }

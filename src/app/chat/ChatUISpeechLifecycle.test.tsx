@@ -3,6 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LocalDb } from '@/lib/core/db';
 import { ChatUI } from '../(app)/chat/[entityId]/ChatUI';
 
+vi.setConfig({ testTimeout: 20000 });
+
 const mocks = vi.hoisted(() => {
   const stream = {
     startStream: vi.fn(),

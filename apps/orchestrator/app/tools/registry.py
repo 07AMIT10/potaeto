@@ -24,6 +24,32 @@ class ApprovalRequiredError(RuntimeError):
         self.arguments = arguments
 
 
+def classify_tool_result(result: Any) -> tuple[str, str | None]:
+    """Return the audit ``(status, error_code)`` implied by a tool payload.
+
+    A tool that returns normally can still have failed: ``http_ping`` reports an
+    SSRF refusal as ``ok:false``, ``run_command`` reports a nonzero ``exit_code``
+    or ``timed_out``, and firmware ACKs carry ``error`` for unsupported
+    commands. The audit row must reflect the payload, not the fact that the
+    Python call returned.
+    """
+    if isinstance(result, dict):
+        if result.get("timed_out") is True:
+            return "failed", "timed_out"
+        exit_code = result.get("exit_code")
+        if (
+            isinstance(exit_code, (int, float))
+            and not isinstance(exit_code, bool)
+            and exit_code != 0
+        ):
+            return "failed", "nonzero_exit"
+        if result.get("ok") is False:
+            return "failed", "ok_false"
+        if result.get("error"):
+            return "failed", "tool_error"
+    return "succeeded", None
+
+
 @dataclass
 class ToolDefinition:
     """Represents a tool registered in the ToolRegistry."""

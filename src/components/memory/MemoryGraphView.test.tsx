@@ -2,11 +2,17 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as THREE from 'three';
 import {
+  GRAPH_PHONE_MAX_CSS_WIDTH,
+  GRAPH_PHONE_MAX_NODES,
   MemoryGraphView,
   disposeGraphRenderer,
   disposeSceneGraph,
+  graphQuality,
+  linksWithinNodes,
+  maxGraphNodes,
+  selectSceneNodes,
 } from './MemoryGraphView';
-import type { MemoryGraphData } from '@/lib/core/types';
+import type { GraphNode, MemoryGraphData } from '@/lib/core/types';
 
 const mockGraphData: MemoryGraphData = {
   nodes: [
@@ -113,6 +119,162 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  Object.defineProperty(window, 'innerWidth', {
+    value: 1024,
+    configurable: true,
+    writable: true,
+  });
+});
+
+function setViewportWidth(width: number) {
+  Object.defineProperty(window, 'innerWidth', {
+    value: width,
+    configurable: true,
+    writable: true,
+  });
+}
+
+function makeNodes(count: number): GraphNode[] {
+  return Array.from({ length: count }, (_, i) => ({
+    id: `node_${String(i).padStart(3, '0')}`,
+    title: `Memory ${i}`,
+    type: 'observation',
+    // Ascending importance: node_309 is the most important node.
+    importance: i / 1000,
+    confidence: 0.5,
+    degree: i % 3,
+    project: 'projects/Anveshak',
+    status: 'active' as const,
+  }));
+}
+
+describe('graphQuality', () => {
+  it('renders phones below CSS resolution with 8x6 spheres', () => {
+    expect(graphQuality(384, 3)).toEqual({
+      pixelRatio: 0.75,
+      sphereSegments: { width: 8, height: 6 },
+    });
+    // A 1.875 dpr WebView still reports 0.75, not 1.0 or 1.5.
+    expect(graphQuality(412, 1.875).pixelRatio).toBe(0.75);
+  });
+
+  it('keeps desktop at the 2x cap with 16x16 spheres', () => {
+    expect(graphQuality(1280, 2)).toEqual({
+      pixelRatio: 2,
+      sphereSegments: { width: 16, height: 16 },
+    });
+    expect(graphQuality(1280, 1).pixelRatio).toBe(1);
+    // Never upscale beyond the device's own ratio.
+    expect(graphQuality(1280, 3).pixelRatio).toBe(2);
+  });
+
+  it('treats exactly 640 CSS px as desktop, matching the sm breakpoint', () => {
+    expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH - 0.5, 2).pixelRatio).toBe(0.75);
+    expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH, 2).pixelRatio).toBe(2);
+    expect(graphQuality(GRAPH_PHONE_MAX_CSS_WIDTH, 2).sphereSegments).toEqual({
+      width: 16,
+      height: 16,
+    });
+  });
+
+  it('falls back to a 1.0 ratio for a missing or invalid dpr', () => {
+    for (const dpr of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(graphQuality(1280, dpr).pixelRatio).toBe(1);
+    }
+    // Phones do not depend on dpr at all.
+    for (const dpr of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(graphQuality(384, dpr).pixelRatio).toBe(0.75);
+    }
+  });
+
+  it('makes the phone budget strictly cheaper than desktop', () => {
+    const phone = graphQuality(384, 3);
+    const desktop = graphQuality(1280, 3);
+
+    expect(phone.pixelRatio).toBeLessThan(desktop.pixelRatio);
+
+    // SphereGeometry costs width * height * 2 triangles per unit sphere.
+    const triangles = (q: typeof phone) =>
+      q.sphereSegments.width * q.sphereSegments.height * 2;
+    expect(triangles(phone)).toBeLessThan(triangles(desktop));
+    expect(triangles(phone)).toBe(96);
+    expect(triangles(desktop)).toBe(512);
+  });
+});
+
+describe('maxGraphNodes', () => {
+  it('caps the phone 3D scene at 300 nodes', () => {
+    expect(GRAPH_PHONE_MAX_NODES).toBe(300);
+    expect(maxGraphNodes(384, 622)).toBe(300);
+    expect(maxGraphNodes(412, 622)).toBe(300);
+  });
+
+  it('never raises the total when the graph is already small', () => {
+    expect(maxGraphNodes(384, 12)).toBe(12);
+    expect(maxGraphNodes(384, 0)).toBe(0);
+  });
+
+  it('keeps every node on desktop, including exactly 640 CSS px', () => {
+    expect(maxGraphNodes(GRAPH_PHONE_MAX_CSS_WIDTH, 622)).toBe(622);
+    expect(maxGraphNodes(1280, 622)).toBe(622);
+    expect(maxGraphNodes(Number.NaN, 622)).toBe(622);
+    expect(maxGraphNodes(Number.POSITIVE_INFINITY, 622)).toBe(622);
+  });
+
+  it('switches at the same 640 px breakpoint as graphQuality', () => {
+    expect(maxGraphNodes(GRAPH_PHONE_MAX_CSS_WIDTH - 0.5, 622)).toBe(300);
+    expect(maxGraphNodes(GRAPH_PHONE_MAX_CSS_WIDTH, 622)).toBe(622);
+  });
+});
+
+describe('selectSceneNodes', () => {
+  it('keeps the highest-importance nodes with an id tie-break', () => {
+    // 302 nodes forces the phone cap, so ordering is observable.
+    const nodes = makeNodes(302).map((node) => ({ ...node, importance: 0.01 }));
+    const last = nodes.length - 1;
+    nodes[last - 1] = { ...nodes[last - 1], id: 'node_z', importance: 0.99 };
+    nodes[last] = { ...nodes[last], id: 'node_a', importance: 0.99 };
+
+    const picked = selectSceneNodes(nodes, 384);
+    expect(picked).toHaveLength(300);
+    expect(picked.slice(0, 2).map((node) => node.id)).toEqual(['node_a', 'node_z']);
+  });
+
+  it('returns the original array untouched when nothing is capped', () => {
+    const nodes = makeNodes(12);
+    expect(selectSceneNodes(nodes, 1280)).toBe(nodes);
+    expect(selectSceneNodes(nodes, 384)).toBe(nodes);
+  });
+
+  it('is deterministic, does not mutate the input, and picks 300 of 310 on a phone', () => {
+    const nodes = makeNodes(310);
+    const snapshot = nodes.map((node) => node.id);
+
+    const first = selectSceneNodes(nodes, 390);
+    const second = selectSceneNodes(nodes, 390);
+
+    expect(first).toHaveLength(300);
+    expect(first.map((node) => node.id)).toEqual(second.map((node) => node.id));
+    expect(nodes.map((node) => node.id)).toEqual(snapshot);
+
+    // Ascending importance means the ten weakest memories are omitted.
+    expect(first[0].id).toBe('node_309');
+    expect(first.some((node) => node.id === 'node_000')).toBe(false);
+    expect(selectSceneNodes(nodes, 1280)).toHaveLength(310);
+  });
+});
+
+describe('linksWithinNodes', () => {
+  it('drops links that point at a node the scene does not draw', () => {
+    const nodes = makeNodes(2);
+    const links = [
+      { source: nodes[0].id, target: nodes[1].id, kind: 'references' as const },
+      { source: nodes[0].id, target: 'node_omitted', kind: 'causes' as const },
+      { source: 'node_omitted', target: nodes[1].id, kind: 'causes' as const },
+    ];
+
+    expect(linksWithinNodes(nodes, links)).toEqual([links[0]]);
+  });
 });
 
 describe('MemoryGraphView', () => {
@@ -134,6 +296,45 @@ describe('MemoryGraphView', () => {
       expect(screen.getByText('3D Knowledge Graph')).toBeInTheDocument();
       expect(screen.getByText(/3 nodes · 2 links/)).toBeInTheDocument();
     });
+  });
+
+  it('caps the phone 3D scene, keeps all nodes searchable, and selects omitted nodes', async () => {
+    setViewportWidth(390);
+    const nodes = makeNodes(310);
+
+    render(<MemoryGraphView data={{ nodes, links: [] }} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('3D Knowledge Graph')).toBeInTheDocument();
+    });
+
+    // The header keeps reporting the whole graph; only the 3D scene is capped.
+    expect(screen.getByText(/310 nodes · 0 links/)).toBeInTheDocument();
+    expect(screen.getByTestId('graph-phone-cap-notice')).toHaveTextContent(
+      /top 300 of 310 for phone memory/i,
+    );
+
+    // The omitted weakest node is still reachable by search and opens its
+    // inspector without a mesh or fly-to.
+    fireEvent.change(screen.getByPlaceholderText('Search nodes or IDs...'), {
+      target: { value: 'Memory 0' },
+    });
+    fireEvent.click(screen.getByTestId('toggle-node-list'));
+    fireEvent.click(screen.getByTestId('graph-node-option-node_000'));
+
+    const drawer = await screen.findByTestId('node-inspector-drawer');
+    expect(drawer).toHaveTextContent('Memory 0');
+  });
+
+  it('leaves the desktop scene uncapped', async () => {
+    setViewportWidth(1280);
+    render(<MemoryGraphView data={{ nodes: makeNodes(310), links: [] }} />);
+
+    await waitFor(() => {
+      expect(screen.getByText('3D Knowledge Graph')).toBeInTheDocument();
+    });
+
+    expect(screen.queryByTestId('graph-phone-cap-notice')).not.toBeInTheDocument();
   });
 
   it('keeps the header controls reachable on a 384px phone', async () => {

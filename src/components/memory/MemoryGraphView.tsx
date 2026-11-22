@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { useCore } from '@/components/providers/CoreProvider';
@@ -41,6 +41,75 @@ interface SimulationNode extends GraphNode {
 export interface MemoryGraphViewProps {
   /** Optional pre-loaded graph; when omitted the view fetches it. */
   data?: MemoryGraphData;
+}
+
+export interface GraphQuality {
+  /** Device-pixel ratio the WebGL renderer is allowed to use. */
+  pixelRatio: number;
+  /** Unit-sphere tessellation shared by every node mesh. */
+  sphereSegments: { width: number; height: number };
+}
+
+/** Tailwind's `sm` breakpoint: below this the graph is treated as a phone. */
+export const GRAPH_PHONE_MAX_CSS_WIDTH = 640;
+
+/**
+ * Pick the cheapest WebGL settings that still look sharp on the current
+ * viewport. Phones pay for every extra device pixel and every sphere triangle,
+ * and the 3D graph renders hundreds of spheres at once, so both are reduced
+ * below 640 CSS px: three-quarter-resolution rendering (0.75 device pixels per
+ * CSS pixel) and 8x6 sphere tessellation. Desktop keeps the original quality.
+ */
+export function graphQuality(width: number, dpr: number): GraphQuality {
+  const phone = width < GRAPH_PHONE_MAX_CSS_WIDTH;
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  return {
+    pixelRatio: phone ? 0.75 : Math.min(safeDpr, 2),
+    sphereSegments: phone ? { width: 8, height: 6 } : { width: 16, height: 16 },
+  };
+}
+
+/**
+ * Maximum number of node meshes the 3D scene builds on a phone. Each node is
+ * its own geometry + material, so the full graph (600+) is the largest single
+ * renderer allocation; 300 keeps the shape recognisable in a 550 px viewport.
+ * Desktop keeps every node. A non-finite width is treated as desktop.
+ */
+export const GRAPH_PHONE_MAX_NODES = 300;
+
+export function maxGraphNodes(width: number, total: number): number {
+  const safeTotal = Number.isFinite(total) ? Math.max(0, Math.floor(total)) : 0;
+  if (!Number.isFinite(width) || width >= GRAPH_PHONE_MAX_CSS_WIDTH) {
+    return safeTotal;
+  }
+  return Math.min(safeTotal, GRAPH_PHONE_MAX_NODES);
+}
+
+/**
+ * Pick the nodes the 3D scene draws: the highest-importance memories first with
+ * a deterministic id tie-break, so the same graph always yields the same scene.
+ * Returns the original array untouched when nothing is capped.
+ */
+export function selectSceneNodes(nodes: GraphNode[], width: number): GraphNode[] {
+  const limit = maxGraphNodes(width, nodes.length);
+  if (limit >= nodes.length) return nodes;
+  const importance = (node: GraphNode) =>
+    Number.isFinite(node.importance) ? node.importance : 0;
+  return [...nodes]
+    .sort(
+      (a, b) =>
+        importance(b) - importance(a) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+    )
+    .slice(0, limit);
+}
+
+/** Keep only links whose both endpoints are drawn in the 3D scene. */
+export function linksWithinNodes(
+  nodes: readonly GraphNode[],
+  links: GraphLink[],
+): GraphLink[] {
+  const ids = new Set(nodes.map((node) => node.id));
+  return links.filter((link) => ids.has(link.source) && ids.has(link.target));
 }
 
 function isRetracted(node: GraphNode): boolean {
@@ -124,6 +193,18 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
   const [restoringId, setRestoringId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
+  // The phone node cap depends on the live viewport width, including rotation.
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window === 'undefined' ? GRAPH_PHONE_MAX_CSS_WIDTH : window.innerWidth,
+  );
+
+  useEffect(() => {
+    const handleWidthChange = () => setViewportWidth(window.innerWidth);
+    handleWidthChange();
+    window.addEventListener('resize', handleWidthChange);
+    return () => window.removeEventListener('resize', handleWidthChange);
+  }, []);
+
   // Refs for 3D Three.js
   const container3dRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -190,6 +271,19 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
   useEffect(() => {
     memMark('graph:nodes', data.nodes.length);
   }, [data.nodes.length]);
+
+  // Phone scenes draw a top-importance subset; desktop draws the whole graph.
+  // The simulation still lays out every node so the 2D canvas and the node
+  // list keep complete coverage.
+  const sceneNodes = useMemo(
+    () => selectSceneNodes(data.nodes, viewportWidth),
+    [data.nodes, viewportWidth],
+  );
+  const sceneLinks = useMemo(
+    () => linksWithinNodes(sceneNodes, data.links),
+    [sceneNodes, data.links],
+  );
+  const omittedNodeCount = data.nodes.length - sceneNodes.length;
 
   // Compute 3D physics / layout simulation
   useEffect(() => {
@@ -301,6 +395,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     const container = container3dRef.current;
     const width = container.clientWidth || 800;
     const height = container.clientHeight || 550;
+    const quality = graphQuality(width, window.devicePixelRatio || 1);
 
     // 1. Scene & Depth Fog
     const scene = new THREE.Scene();
@@ -318,10 +413,9 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     try {
       renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
       renderer.setSize(width, height);
-      // Phones pay for every extra device pixel; 1.5 keeps the graph sharp
-      // without tripling the fragment work on a 1.875 dpr WebView.
-      const maxPixelRatio = width < 640 ? 1.5 : 2;
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxPixelRatio));
+      // Phones render at 0.75 device pixels per CSS pixel instead of paying for
+      // every device pixel; desktop keeps the 2x cap for sharpness.
+      renderer.setPixelRatio(quality.pixelRatio);
       container.replaceChildren();
       container.appendChild(renderer.domElement);
       rendererRef.current = renderer;
@@ -354,12 +448,18 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     const simNodes = simulationNodesRef.current;
     const simNodeMap = new Map<string, SimulationNode>(simNodes.map((s) => [s.id, s]));
 
-    simNodes.forEach((node) => {
+    sceneNodes.forEach((node) => {
+      const positioned = simNodeMap.get(node.id);
+      if (!positioned) return;
       const typeCfg = TYPE_CONFIG[node.type] || TYPE_CONFIG.observation;
       // Retracted memories stay in the graph for context, but render dimmed so
       // they never look like active knowledge.
       const dimmed = isRetracted(node);
-      const geo = new THREE.SphereGeometry(node.radius, 16, 16);
+      const geo = new THREE.SphereGeometry(
+        positioned.radius,
+        quality.sphereSegments.width,
+        quality.sphereSegments.height
+      );
       const mat = new THREE.MeshStandardMaterial({
         color: dimmed ? 0x334155 : typeCfg.three,
         emissive: dimmed ? 0x0f172a : typeCfg.emissive,
@@ -371,7 +471,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       });
 
       const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(node.x, node.y, node.z);
+      mesh.position.set(positioned.x, positioned.y, positioned.z);
       mesh.userData = { nodeId: node.id };
       scene.add(mesh);
       nodeMeshes.set(node.id, mesh);
@@ -381,7 +481,7 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
     // 7. Add Link Lines
     const linePositions: number[] = [];
     const lineColors: number[] = [];
-    data.links.forEach((link) => {
+    sceneLinks.forEach((link) => {
       const a = simNodeMap.get(link.source);
       const b = simNodeMap.get(link.target);
       if (!a || !b) return;
@@ -458,6 +558,8 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h);
+      // A rotation across the 640px breakpoint must not inherit the old ratio.
+      renderer.setPixelRatio(graphQuality(w, window.devicePixelRatio || 1).pixelRatio);
     };
     window.addEventListener('resize', handleResize);
 
@@ -516,17 +618,22 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       disposeGraphRenderer(renderer);
       container.replaceChildren();
     };
-  }, [mode, data.links]);
+  }, [mode, sceneNodes, sceneLinks]);
 
   // Fly-to smooth animation helper
   const flyToNode = useCallback((node: GraphNode) => {
     const simNode = simulationNodesRef.current.find((s) => s.id === node.id);
     if (!simNode) return;
 
-    if (mode === '3d' && cameraRef.current && controlsRef.current) {
-      targetLookAtRef.current.set(simNode.x, simNode.y, simNode.z);
-      targetCamPosRef.current.set(simNode.x + 10, simNode.y + 15, simNode.z + 45);
-      isFlyingRef.current = true;
+    if (mode === '3d') {
+      // Phones draw a capped subset; an omitted node still opens the inspector,
+      // it just has no mesh to fly to.
+      if (!nodeMeshesRef.current.has(node.id)) return;
+      if (cameraRef.current && controlsRef.current) {
+        targetLookAtRef.current.set(simNode.x, simNode.y, simNode.z);
+        targetCamPosRef.current.set(simNode.x + 10, simNode.y + 15, simNode.z + 45);
+        isFlyingRef.current = true;
+      }
     } else if (mode === '2d') {
       pan2dRef.current = { x: -simNode.x, y: -simNode.y };
       zoom2dRef.current = 1.3;
@@ -853,6 +960,17 @@ export function MemoryGraphView({ data: providedData }: MemoryGraphViewProps = {
       </div>
 
       {/* Main Canvas / Viewport Area */}
+      {omittedNodeCount > 0 && (
+        <div
+          data-testid="graph-phone-cap-notice"
+          role="status"
+          className="border-b border-slate-800/80 bg-slate-900/80 px-4 py-1.5 text-[11px] text-slate-400"
+        >
+          3D view: showing top {sceneNodes.length} of {data.nodes.length} for phone memory.
+          <span className="text-slate-500"> All {data.nodes.length} stay searchable in ☰ Nodes.</span>
+        </div>
+      )}
+
       <div className="relative h-[550px] w-full select-none">
         {statusMessage && (
           <div

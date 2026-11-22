@@ -1,7 +1,9 @@
 'use client';
 
+import { useMemo } from 'react';
 import type { DagWorkflowDefinition, TaskRun } from '@/lib/core/types';
 import type { WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
+import { normalizeDagEdges, normalizeDagNodes } from '@/lib/workflow/layout';
 import { validateDAG } from '@/lib/workflow/topological';
 import { WorkflowCanvas } from '../WorkflowCanvas';
 
@@ -42,6 +44,14 @@ export function DagTab({
 }: DagTabProps) {
   const validation = validateDAG(nodes, edges);
   const activeDefinition = definitions.find((definition) => definition.id === activeId) ?? null;
+
+  // The canvas is also rendered directly (tests, future entry points), so it
+  // gets its own normalized graph rather than trusting the caller's payload.
+  const canvasNodes = useMemo(() => normalizeDagNodes(nodes), [nodes]);
+  const canvasEdges = useMemo(
+    () => normalizeDagEdges(edges, canvasNodes),
+    [edges, canvasNodes]
+  );
 
   return (
     <div className="space-y-4 animate-fade-in" data-testid="dag-tab-content">
@@ -160,8 +170,8 @@ export function DagTab({
 
       {/* SVG Visual Canvas */}
       <WorkflowCanvas
-        nodes={nodes}
-        edges={edges}
+        nodes={canvasNodes}
+        edges={canvasEdges}
         onNodeClick={onNodeClick}
         onNodeMove={onNodeMove}
         selectedNodeId={selectedNode?.id}

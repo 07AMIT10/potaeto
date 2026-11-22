@@ -54,4 +54,24 @@ describe('usePanZoom transforms', () => {
       scale: 0.8,
     });
   });
+
+  it('ignores nodes without a finite position instead of producing NaN', () => {
+    const apiNodes = [
+      { id: 'a' },
+      { id: 'b', position: { x: Number.NaN, y: 10 } },
+    ] as unknown as WorkflowNode[];
+
+    const view = fitView(apiNodes, 360, 520);
+
+    expect(Number.isFinite(view.x)).toBe(true);
+    expect(Number.isFinite(view.y)).toBe(true);
+    expect(Number.isFinite(view.scale)).toBe(true);
+
+    const positioned = fitView(
+      [{ id: 'a', position: { x: 10, y: 10 } } as WorkflowNode, ...apiNodes],
+      1200,
+      800
+    );
+    expect(positioned).toEqual(fitView([{ id: 'a', position: { x: 10, y: 10 } } as WorkflowNode], 1200, 800));
+  });
 });

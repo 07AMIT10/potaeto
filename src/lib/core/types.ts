@@ -266,6 +266,14 @@ export interface VisionAnalyzeInput {
   maxDimension?: number;
 }
 
+/** Options for a multipart vision upload (the file itself carries the pixels). */
+export interface VisionAnalyzeFileInput {
+  prompt?: string;
+  includeTelemetry?: boolean;
+  /** Downsample target; the core clamps it to 64–1024. */
+  maxDimension?: number;
+}
+
 export interface VisionDimensions {
   original_width: number;
   original_height: number;

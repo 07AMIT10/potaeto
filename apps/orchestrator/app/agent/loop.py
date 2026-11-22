@@ -34,7 +34,7 @@ from app.db.repositories.tool_calls import ToolCallRepo
 from app.db.repositories.usage import UsageRepo, normalize_usage
 from app.memory.service import MemoryService
 from app.providers.base import ChatMessage, ChatRequest, StreamEvent
-from app.tools.registry import ApprovalRequiredError, ToolRegistry
+from app.tools.registry import ApprovalRequiredError, ToolRegistry, classify_tool_result
 
 logger = logging.getLogger(__name__)
 
@@ -230,6 +230,41 @@ def _audit_payload(result: Any) -> dict[str, Any]:
         "_original_chars": len(encoded),
         "_preview": _truncate_text(encoded),
     }
+
+
+def _failure_detail(result: dict[str, Any], error_code: str) -> str:
+    """Return the most useful human/model-facing reason for a failed payload."""
+    for key in ("error", "detail", "message"):
+        value = result.get(key)
+        if value:
+            return str(value).strip()
+    stderr = result.get("stderr")
+    if stderr:
+        return str(stderr).strip()
+    if result.get("timed_out") is True:
+        return "tool timed out before returning a result"
+    exit_code = result.get("exit_code")
+    if exit_code not in (None, 0):
+        return f"tool exited with code {exit_code}"
+    if result.get("ok") is False:
+        return "tool reported ok:false"
+    return f"tool reported {error_code}"
+
+
+def _classify_result(result: Any) -> tuple[Any, str, str | None]:
+    """Normalize a tool result and derive its audit status and error code.
+
+    The model and the audit table both receive the annotated payload, so a
+    failure shape without an ``error`` field still carries readable text.
+    """
+    result = _normalize_result(result)
+    status, error_code = classify_tool_result(result)
+    if status != "failed":
+        return result, status, None
+    if isinstance(result, dict):
+        if not result.get("error"):
+            result = {**result, "error": _failure_detail(result, error_code or "failed")}
+    return result, status, error_code
 
 
 class AgentLoop:
@@ -887,8 +922,8 @@ class AgentLoop:
                     result = {"error": type(exc).__name__, "message": str(exc)}
                     status, error_code = "failed", type(exc).__name__
                     return result
-                status, error_code = "succeeded", None
-                return _normalize_result(result)
+                result, status, error_code = _classify_result(result)
+                return result
 
             fn = self.tools.get(name)
             if fn is None:
@@ -928,8 +963,8 @@ class AgentLoop:
                 result = {"error": type(exc).__name__, "message": str(exc)}
                 status, error_code = "failed", type(exc).__name__
                 return result
-            status, error_code = "succeeded", None
-            return _normalize_result(result)
+            result, status, error_code = _classify_result(result)
+            return result
         finally:
             self._finish_tool_audit(
                 audit_id, status=status, result=result, error_code=error_code

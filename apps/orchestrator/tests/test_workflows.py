@@ -228,6 +228,117 @@ async def test_llm_step_execution():
     assert res["outputs"]["summary"] == "Summary of: Analyze topic: quantum"
 
 
+class _RecordingTextProvider:
+    """Captures the model from every TextRequest so precedence is observable."""
+
+    def __init__(self, default_model: str | None = None) -> None:
+        self.requests = []
+        if default_model is not None:
+            self.default_model = default_model
+
+    async def generate_text(self, req):
+        self.requests.append(req)
+        return type("Resp", (), {"content": f"ok:{req.model_key}"})()
+
+
+class _RecordingStreamProvider:
+    """Captures the model from every ChatRequest and answers one token."""
+
+    def __init__(self, default_model: str | None = None) -> None:
+        self.requests = []
+        if default_model is not None:
+            self.default_model = default_model
+
+    async def stream_chat(self, req):
+        from app.providers.base import StreamEvent
+
+        self.requests.append(req)
+        yield StreamEvent.token("ok")
+        yield StreamEvent.done("stop")
+
+
+@pytest.mark.asyncio
+async def test_llm_step_uses_engine_active_model():
+    provider = _RecordingTextProvider()
+    engine = WorkflowEngine(provider=provider, model="active/model")
+
+    res = await engine.execute_workflow(
+        [{"type": "llm", "prompt": "summarize", "output_key": "out"}]
+    )
+
+    assert res["status"] == "completed"
+    assert res["outputs"]["out"] == "ok:active/model"
+    assert [req.model_key for req in provider.requests] == ["active/model"]
+
+
+@pytest.mark.asyncio
+async def test_llm_step_override_wins_over_active_model():
+    provider = _RecordingTextProvider()
+    engine = WorkflowEngine(provider=provider, model="active/model")
+
+    res = await engine.execute_workflow(
+        [{"type": "llm", "prompt": "summarize", "model": "step/model"}]
+    )
+
+    assert res["status"] == "completed"
+    assert [req.model_key for req in provider.requests] == ["step/model"]
+
+
+@pytest.mark.asyncio
+async def test_llm_step_provider_default_model_is_last_resort():
+    provider = _RecordingTextProvider(default_model="provider/default")
+    engine = WorkflowEngine(provider=provider)
+
+    res = await engine.execute_workflow([{"type": "llm", "prompt": "summarize"}])
+
+    assert res["status"] == "completed"
+    assert [req.model_key for req in provider.requests] == ["provider/default"]
+
+
+@pytest.mark.asyncio
+async def test_llm_step_without_any_model_fails_clearly():
+    provider = _RecordingTextProvider()
+    engine = WorkflowEngine(provider=provider, model="")
+
+    res = await engine.execute_workflow([{"type": "llm", "prompt": "summarize"}])
+
+    assert res["status"] == "failed"
+    assert "no model configured" in (res["error"] or "")
+    assert "default is not a valid model" not in (res["error"] or "")
+    # Nothing was sent with a placeholder model.
+    assert provider.requests == []
+
+
+@pytest.mark.asyncio
+async def test_llm_stream_step_uses_engine_active_model():
+    provider = _RecordingStreamProvider()
+    engine = WorkflowEngine(provider=provider, model="active/model")
+
+    res = await engine.execute_workflow([{"type": "llm", "prompt": "summarize"}])
+
+    assert res["status"] == "completed"
+    assert res["outputs"]["step_0"] == "ok"
+    assert [req.model for req in provider.requests] == ["active/model"]
+
+
+@pytest.mark.asyncio
+async def test_llm_stream_step_override_wins_and_missing_model_fails():
+    provider = _RecordingStreamProvider()
+    engine = WorkflowEngine(provider=provider, model="active/model")
+
+    res = await engine.execute_workflow(
+        [{"type": "llm", "prompt": "summarize", "model": "step/model"}]
+    )
+    assert res["status"] == "completed"
+    assert [req.model for req in provider.requests] == ["step/model"]
+
+    bare = WorkflowEngine(provider=_RecordingStreamProvider())
+    failed = await bare.execute_workflow([{"type": "llm", "prompt": "summarize"}])
+    assert failed["status"] == "failed"
+    assert "no model configured" in (failed["error"] or "")
+    assert "default is not a valid model" not in (failed["error"] or "")
+
+
 @pytest.mark.asyncio
 async def test_timeout_handling():
     registry = ToolRegistry()

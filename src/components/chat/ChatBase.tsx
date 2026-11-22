@@ -60,6 +60,8 @@ export interface ChatBaseProps {
   maxHeight?: string;
   /** Size of avatar face. */
   avatarSize?: number;
+  /** Conversation key; changing it resets the render window to the last 100. */
+  conversationId?: string;
   /** Toggle camera / Vision Companion HUD. */
   onToggleVision?: () => void;
   /** Screen position of Vision HUD for mascot gaze tracking. */
@@ -77,6 +79,25 @@ export interface ChatBaseProps {
 // ---------------------------------------------------------------------------
 
 const REACTION_EMOJIS = ['👍', '❤️', '😂', '😮', '😢', '🥰'];
+
+/**
+ * Off-screen message rows skip layout/paint until they scroll into the
+ * messages viewport. `contain-intrinsic-size` supplies a placeholder height so
+ * the scrollbar and `scrollIntoView` stay stable before a row is measured; the
+ * `auto` keyword remembers the real height after the first render.
+ *
+ * This is a rendering hint only: within the mounted window every message stays
+ * in order and fully selectable once visible.
+ */
+const OFFSCREEN_MESSAGE_CLASS =
+  '[content-visibility:auto] [contain-intrinsic-size:auto_120px]';
+
+/**
+ * Number of transcript rows kept mounted by default. The full transcript still
+ * lives in ChatUI state; this only bounds the DOM/React cost of long chats.
+ * "Show earlier" widens the window by one step.
+ */
+const CHAT_RENDER_WINDOW = 100;
 
 // ---------------------------------------------------------------------------
 // Component
@@ -105,6 +126,7 @@ export function ChatBase({
   minHeight,
   maxHeight,
   avatarSize = 32,
+  conversationId,
   onToggleVision,
   hudPosition,
   handsFreeActive = false,
@@ -115,6 +137,8 @@ export function ChatBase({
   const inputRef = useRef<HTMLInputElement>(null);
   const avatarRef = useRef<HTMLDivElement>(null);
   const [hoveredMessage, setHoveredMessage] = useState<number | null>(null);
+  const [renderWindow, setRenderWindow] = useState(CHAT_RENDER_WINDOW);
+  const previousMessageCountRef = useRef(messages.length);
 
   // -----------------------------------------------------------------------
   // Expression system
@@ -132,6 +156,32 @@ export function ChatBase({
   const { gazeX, gazeY } = useGaze(avatarRef, hudPosition);
 
   // -----------------------------------------------------------------------
+  // Render window
+  // -----------------------------------------------------------------------
+
+  // A conversation swap must not inherit a widened window from the previous
+  // transcript.
+  useEffect(() => {
+    setRenderWindow(CHAT_RENDER_WINDOW);
+  }, [conversationId]);
+
+  // Reloads and new conversations shrink the transcript; collapse the window
+  // so the next conversation starts at the 100-row default again.
+  useEffect(() => {
+    const previousCount = previousMessageCountRef.current;
+    previousMessageCountRef.current = messages.length;
+    if (messages.length < previousCount) {
+      setRenderWindow(CHAT_RENDER_WINDOW);
+    }
+  }, [messages.length]);
+
+  // Global index of the first mounted row. Hidden rows are older turns that
+  // stay in ChatUI state but are not part of the default DOM.
+  const windowOffset = Math.max(0, messages.length - renderWindow);
+  const hiddenMessageCount = windowOffset;
+  const visibleMessages = messages.slice(windowOffset);
+
+  // -----------------------------------------------------------------------
   // Auto-scroll
   // -----------------------------------------------------------------------
   const scrollToBottom = useCallback(() => {
@@ -142,18 +192,22 @@ export function ChatBase({
     scrollToBottom();
   }, [messages.length, scrollToBottom]);
 
-  // Renderer-memory marker: the number of mounted chat bubbles is the main
-  // DOM cost of the classic view.
+  // Renderer-memory marker: only the mounted chat bubbles cost DOM memory,
+  // so report the window rather than the full transcript length.
   useEffect(() => {
-    memMark('chat:mounted', messages.length);
-  }, [messages.length]);
+    memMark('chat:mounted', visibleMessages.length);
+  }, [visibleMessages.length]);
 
-  // Focus input after loading completes.
+  // Focus input after loading completes, unless the composer is disabled.
+  //
+  // The approval modal blurs the composer on mount to close the on-screen
+  // keyboard; focusing it here while that modal is up would immediately show
+  // the IME again and push the action row off-screen on phones.
   useEffect(() => {
-    if (!loading && !initialLoading) {
+    if (!loading && !initialLoading && !inputDisabled) {
       inputRef.current?.focus();
     }
-  }, [loading, initialLoading]);
+  }, [loading, initialLoading, inputDisabled]);
 
   // -----------------------------------------------------------------------
   // Render
@@ -254,8 +308,25 @@ export function ChatBase({
             </div>
           )}
 
+          {/* Older turns stay in state; the button widens the mounted window. */}
+          {hiddenMessageCount > 0 && (
+            <div className="flex justify-center pb-1">
+              <button
+                type="button"
+                onClick={() => setRenderWindow((size) => size + CHAT_RENDER_WINDOW)}
+                data-testid="show-earlier-messages"
+                className="text-[11px] font-medium text-[var(--muted)] hover:text-potato-600 dark:hover:text-potato-400 bg-[var(--card)] border border-[var(--card-border)] rounded-full px-3 py-1 transition-colors"
+              >
+                Show earlier ({hiddenMessageCount} hidden)
+              </button>
+            </div>
+          )}
+
           {/* Message list */}
-          {messages.map((msg, i) => {
+          {visibleMessages.map((msg, localIndex) => {
+            // Index into the full transcript: reactions, hover state, keys, and
+            // the last-assistant marker must not depend on the window offset.
+            const i = windowOffset + localIndex;
             const isLastAssistant = msg.role === 'model' && i === messages.length - 1;
             const isAssistant = msg.role === 'model';
             const isHovered = hoveredMessage === i;
@@ -263,7 +334,9 @@ export function ChatBase({
             return (
               <div
                 key={i}
-                className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-fade-in group relative`}
+                data-role={msg.role}
+                data-testid="chat-message"
+                className={`chat-message flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-fade-in group relative ${OFFSCREEN_MESSAGE_CLASS}`}
                 onMouseEnter={() => setHoveredMessage(i)}
                 onMouseLeave={() => setHoveredMessage(null)}
               >
@@ -295,11 +368,14 @@ export function ChatBase({
                     </span>
                   )}
 
-                  <div className={`${
-                    msg.role === 'user'
-                      ? 'rounded-2xl rounded-br-md bg-potato-500 text-white px-4 py-2.5'
-                      : 'rounded-2xl rounded-bl-md bg-[var(--card)] border border-[var(--card-border)] px-4 py-2.5'
-                  }`}>
+                  <div
+                    data-testid="chat-message-body"
+                    className={`${
+                      msg.role === 'user'
+                        ? 'rounded-2xl rounded-br-md bg-potato-500 text-white px-4 py-2.5'
+                        : 'rounded-2xl rounded-bl-md bg-[var(--card)] border border-[var(--card-border)] px-4 py-2.5'
+                    }`}
+                  >
                     <MessageContent text={msg.parts} isAssistant={isAssistant} />
                   </div>
 

@@ -61,4 +61,82 @@ describe('ApprovalModal component', () => {
     expect(screen.getByRole('button', { name: /approving\.\.\./i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /rejecting\.\.\./i })).toBeDisabled();
   });
+
+  it('offers Later and dismisses without resolving the approval', () => {
+    const onResolve = vi.fn();
+    const onDismiss = vi.fn();
+    render(
+      <ApprovalModal
+        approval={defaultApproval}
+        onResolve={onResolve}
+        onDismiss={onDismiss}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: /^later$/i }));
+
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onResolve).not.toHaveBeenCalled();
+  });
+
+  it('dismisses on Escape without resolving the approval', () => {
+    const onResolve = vi.fn();
+    const onDismiss = vi.fn();
+    render(
+      <ApprovalModal
+        approval={defaultApproval}
+        onResolve={onResolve}
+        onDismiss={onDismiss}
+      />
+    );
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+    expect(onResolve).not.toHaveBeenCalled();
+  });
+
+  it('does not dismiss on Escape while a decision is in flight', () => {
+    const onDismiss = vi.fn();
+    render(
+      <ApprovalModal
+        approval={defaultApproval}
+        onResolve={vi.fn()}
+        onDismiss={onDismiss}
+        loading={true}
+      />
+    );
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+
+    expect(onDismiss).not.toHaveBeenCalled();
+  });
+
+  it('drops composer focus on mount so the on-screen keyboard closes', () => {
+    const input = document.createElement('input');
+    document.body.appendChild(input);
+    input.focus();
+    expect(document.activeElement).toBe(input);
+
+    render(<ApprovalModal approval={defaultApproval} onResolve={vi.fn()} />);
+
+    // Chrome only hides the IME when the focused field loses focus; without
+    // this the action row sits under the keyboard on Android.
+    expect(document.activeElement).not.toBe(input);
+
+    input.remove();
+  });
+
+  it('top-aligns and scrolls on phones so the actions stay reachable', () => {
+    render(<ApprovalModal approval={defaultApproval} onResolve={vi.fn()} />);
+
+    const overlay = screen.getByTestId('approval-modal-overlay');
+    expect(overlay).toHaveClass('items-start', 'sm:items-center');
+    expect(overlay.className).toMatch(/safe-area-inset-top/);
+
+    const card = screen.getByTestId('approval-modal-card');
+    expect(card).toHaveClass('max-h-[calc(100dvh-1rem)]', 'overflow-y-auto');
+    // The last row must clear the Android gesture bar.
+    expect(card.className).toMatch(/safe-area-inset-bottom/);
+  });
 });

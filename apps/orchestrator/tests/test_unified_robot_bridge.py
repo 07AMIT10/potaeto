@@ -46,6 +46,54 @@ class MockBridge:
         return {"ok": True, "id": cmd_id or "mock_id", "cmd": cmd, "result": "mock_ack"}
 
 
+class TimeoutThenSuccessBridge(MockBridge):
+    """Fails the first LED ACK with a timeout, then acknowledges."""
+
+    def __init__(self, name: str) -> None:
+        super().__init__(name, connected=True, succeed=True)
+        self.calls: list[tuple[str, dict[str, Any] | None]] = []
+
+    async def send_command(self, cmd, params=None, *, cmd_id=None, timeout=None):
+        self.calls.append((cmd, params))
+        if len(self.calls) == 1:
+            return {"ok": False, "error": "Command cmd_1 timed out after 3.0s"}
+        return {"ok": True, "action": "led", "id": "cmd_2", "v": 1}
+
+
+@pytest.mark.asyncio
+async def test_unified_set_led_retries_once_after_timeout():
+    """The API/tool path uses the unified bridge, so the retry lives there too."""
+    usb = TimeoutThenSuccessBridge("usb")
+    unified = UnifiedRobotBridge(
+        usb_bridge=usb, ble_bridge=MockBridge("ble", connected=False)  # type: ignore[arg-type]
+    )
+
+    res = await unified.set_led(255, 0, 0)
+
+    assert res["ok"] is True
+    assert res["retried_after_timeout"] is True
+    assert res["attempts"] == 2
+    assert res["first_error"].startswith("Command cmd_1 timed out")
+    assert len(usb.calls) == 2
+    assert usb.calls[0] == usb.calls[1]
+    assert usb.calls[0][0] == "led"
+
+
+@pytest.mark.asyncio
+async def test_unified_set_led_does_not_retry_rejections():
+    """A firmware rejection is not a timeout and must be returned immediately."""
+    usb = MockBridge("usb", connected=True, succeed=False)
+    unified = UnifiedRobotBridge(
+        usb_bridge=usb, ble_bridge=MockBridge("ble", connected=False)  # type: ignore[arg-type]
+    )
+
+    res = await unified.set_led(255, 0, 0)
+
+    assert res["ok"] is False
+    assert "write failure" in res["error"]
+    assert "retried_after_timeout" not in res
+
+
 @pytest.mark.asyncio
 async def test_unified_bridge_active_transport_priority():
     """USB CDC is prioritized when both are connected; BLE takes over if USB drops."""

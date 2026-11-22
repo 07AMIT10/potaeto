@@ -98,6 +98,7 @@ class ApprovalRepo(BaseRepo):
             row = cur.fetchone()
             if not row:
                 return None
+            self._reconcile_tool_calls(approval_id, decision, resolved_by)
             return {
                 "id": row["id"],
                 "action_hash": row["action_hash"],
@@ -110,6 +111,99 @@ class ApprovalRepo(BaseRepo):
                 "created_at": float(row["created_at"]),
                 "resolved_at": float(row["resolved_at"]) if row["resolved_at"] is not None else None,
             }
+
+    def _reconcile_tool_calls(
+        self, approval_id: str, decision: str, resolved_by: str
+    ) -> None:
+        """Make the awaiting tool-call row terminal once its approval is decided.
+
+        A row is written ``pending_approval`` when a tool raises
+        ``ApprovalRequiredError``; the row itself is only a request, not an
+        execution. Leaving it there after the approval is resolved makes the
+        audit trail lie about work still in flight, so it becomes terminal with
+        the decision recorded in ``result_json``:
+
+        * ``rejected`` — the tool never ran and never will for this row.
+        * ``approved`` — authorization was granted, but this row did not
+          execute; it was superseded by the resumed turn, which records its own
+          tool-call row. It is deliberately *not* ``succeeded``.
+
+        Rows that already reached a terminal state are left untouched.
+        """
+        if decision == "rejected":
+            self._reconcile_rejected_tool_calls(approval_id, resolved_by)
+        else:
+            self._reconcile_approved_tool_calls(approval_id, resolved_by)
+
+    def _reconcile_rejected_tool_calls(
+        self, approval_id: str, resolved_by: str
+    ) -> None:
+        """Make the tool-call row terminal when its approval is denied.
+
+        A denial means the tool never ran, so the row must stop advertising
+        ``pending_approval``. The decision and resolver are persisted in
+        ``result_json`` so an operator can explain the terminal state later.
+        """
+        payload = json.dumps(
+            {
+                "ok": False,
+                "error": f"Approval {approval_id} was rejected by {resolved_by}",
+                "decision": "rejected",
+                "approval_id": approval_id,
+                "resolved_by": resolved_by,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        self.conn.execute(
+            """
+            UPDATE tool_calls
+            SET status = 'rejected',
+                error_code = 'approval_rejected',
+                result_json = ?,
+                finished_at = datetime('now')
+            WHERE approval_id = ? AND status = 'pending_approval'
+            """,
+            (payload, approval_id),
+        )
+
+    def _reconcile_approved_tool_calls(
+        self, approval_id: str, resolved_by: str
+    ) -> None:
+        """Mark the awaiting row ``approved`` without claiming it executed.
+
+        Approval is authorization, not execution. The row stops being
+        ``pending_approval`` and records the decision, but ``executed`` is
+        explicitly false so no operator or model can mistake it for a successful
+        run. The resumed turn writes the row that actually carries the result.
+        """
+        payload = json.dumps(
+            {
+                "approval_id": approval_id,
+                "decision": "approved",
+                "resolved_by": resolved_by,
+                "executed": False,
+                "error": None,
+                "message": (
+                    f"Approval {approval_id} was granted by {resolved_by}; "
+                    "this tool call did not execute and was superseded by the "
+                    "resumed turn"
+                ),
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        self.conn.execute(
+            """
+            UPDATE tool_calls
+            SET status = 'approved',
+                error_code = NULL,
+                result_json = ?,
+                finished_at = datetime('now')
+            WHERE approval_id = ? AND status = 'pending_approval'
+            """,
+            (payload, approval_id),
+        )
 
     def is_approved(self, action_hash: str) -> bool:
         """Return True if an unexpired approved record exists for the exact action_hash."""

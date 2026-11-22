@@ -222,6 +222,52 @@ async def test_dag_approval_pause_and_resumption(task_db):
 
 
 @pytest.mark.asyncio
+async def test_dag_approval_rejection_makes_task_terminal(task_db):
+    """A denied approval must leave no task or step paused forever."""
+    swarm = SwarmCoordinator()
+    approval_repo = ApprovalRepo(task_db)
+    engine = TaskEngine(
+        task_db,
+        swarm_coordinator=swarm,
+        approval_repo=approval_repo,
+        subagent_runner=_fake_runner,
+    )
+
+    dag = {
+        "nodes": [
+            {
+                "id": "gate_1",
+                "type": "approval_gate",
+                "label": "Approve Patch Commit",
+                "config": {
+                    "tool_name": "write_workspace_file",
+                    "arguments": {"path": "filter.c", "content": "int x = 1;"},
+                },
+            }
+        ],
+        "edges": [],
+    }
+
+    task = await engine.enqueue_task(title="Rejected Approval Task", dag=dag)
+    task_id = task["id"]
+    await asyncio.sleep(0.3)
+
+    paused = engine.task_repo.get_task(task_id)
+    assert paused["status"] == "paused_approval"
+    approval_id = approval_repo.list_pending()[0]["id"]
+
+    assert await engine.resolve_approval(approval_id, "rejected") is True
+    await asyncio.sleep(0.3)
+
+    final = engine.task_repo.get_task(task_id)
+    assert final["status"] == "failed"
+    assert "rejected" in (final.get("error") or "").lower()
+    gate = engine.step_repo.list_steps(task_id)[0]
+    assert gate["status"] == "failed"
+    assert "rejected" in (gate.get("error") or "").lower()
+
+
+@pytest.mark.asyncio
 async def test_sse_streaming_and_reconnection_replay(task_db):
     """Verify SSE streaming yields events and replays missed events with Last-Event-ID."""
     engine = TaskEngine(task_db)

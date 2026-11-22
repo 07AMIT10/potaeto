@@ -11,6 +11,7 @@ import type {
 import {
   canCancelTask,
   formatTaskAge,
+  formatTaskUsage,
   isTaskLive,
   taskDisplayName,
   taskSegment,
@@ -74,9 +75,106 @@ function TaskDetailSheetContent({
 
   const [selectedArtifact, setSelectedArtifact] = useState<TaskArtifact | null>(null);
   const [artifactContent, setArtifactContent] = useState<TaskArtifactContent | null>(null);
+  const [artifactBlobUrl, setArtifactBlobUrl] = useState<string | null>(null);
   const [artifactLoading, setArtifactLoading] = useState(false);
   const [artifactError, setArtifactError] = useState<string | null>(null);
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'error'>('idle');
   const artifactRequestRef = useRef<string | null>(null);
+  const artifactBlobUrlRef = useRef<string | null>(null);
+  const copyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  /** Revoke the download blob URL; the browser keeps the bytes alive until then. */
+  const releaseArtifactBlob = useCallback(() => {
+    const url = artifactBlobUrlRef.current;
+    artifactBlobUrlRef.current = null;
+    setArtifactBlobUrl(null);
+    if (!url) return;
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // Revoking is best-effort; a failed revoke must not break closing.
+    }
+  }, []);
+
+  /**
+   * Show fetched content and expose it as a blob URL.
+   *
+   * Download links cannot use the raw artifact URL: the device cookie is
+   * `Secure` and is not sent over plain http, so the server returns 401. The
+   * bytes here came through the authenticated client.
+   */
+  const showArtifactContent = useCallback(
+    (content: TaskArtifactContent) => {
+      setArtifactContent(content);
+      releaseArtifactBlob();
+      if (
+        typeof Blob === 'undefined' ||
+        typeof URL === 'undefined' ||
+        typeof URL.createObjectURL !== 'function'
+      ) {
+        return;
+      }
+      try {
+        const url = URL.createObjectURL(
+          new Blob([content.content], {
+            type: content.mimeType || 'text/markdown',
+          })
+        );
+        artifactBlobUrlRef.current = url;
+        setArtifactBlobUrl(url);
+      } catch {
+        // Keep the inline preview even when blob creation is unavailable.
+      }
+    },
+    [releaseArtifactBlob]
+  );
+
+  // Never leave an object URL behind when the sheet closes or the task changes.
+  useEffect(() => {
+    return () => {
+      const url = artifactBlobUrlRef.current;
+      artifactBlobUrlRef.current = null;
+      if (url) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+    };
+  }, []);
+
+  /**
+   * Copy the previewed markdown to the clipboard.
+   *
+   * In the Tauri Android WebView an `<a download>` on a `blob:` URL is a no-op:
+   * no save dialog and no file lands in Downloads. The authenticated preview
+   * already holds the real bytes, so copying them is the reliable path.
+   */
+  const copyArtifactContent = useCallback(async () => {
+    const text = artifactContent?.content;
+    if (typeof text !== 'string') return;
+    setCopyState('idle');
+    try {
+      if (typeof navigator === 'undefined' || !navigator.clipboard?.writeText) {
+        throw new Error('Clipboard is unavailable');
+      }
+      await navigator.clipboard.writeText(text);
+      setCopyState('copied');
+    } catch {
+      setCopyState('error');
+    }
+  }, [artifactContent]);
+
+  useEffect(() => {
+    if (copyState === 'idle') return;
+    if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+    copyTimeoutRef.current = setTimeout(() => setCopyState('idle'), 2000);
+    return () => {
+      if (copyTimeoutRef.current) clearTimeout(copyTimeoutRef.current);
+    };
+  }, [copyState]);
 
   const load = useCallback(async () => {
     try {
@@ -106,10 +204,12 @@ function TaskDetailSheetContent({
   const openArtifact = async (artifact: TaskArtifact) => {
     setSelectedArtifact(artifact);
     setArtifactError(null);
+    setCopyState('idle');
+    releaseArtifactBlob();
     artifactRequestRef.current = artifact.id;
 
     if (typeof artifact.content === 'string') {
-      setArtifactContent({
+      showArtifactContent({
         id: artifact.id,
         name: artifact.name,
         mimeType: artifact.mime_type,
@@ -124,7 +224,7 @@ function TaskDetailSheetContent({
     try {
       const content = await client.getTaskArtifact(taskId, artifact.id);
       if (artifactRequestRef.current !== artifact.id) return;
-      setArtifactContent(content);
+      showArtifactContent(content);
     } catch (err) {
       if (artifactRequestRef.current !== artifact.id) return;
       setArtifactError(
@@ -167,6 +267,7 @@ function TaskDetailSheetContent({
   const result = detail?.result ?? summary?.result ?? null;
   const steps = detail?.steps ?? [];
   const artifacts = detail?.artifacts ?? [];
+  const usageLabel = formatTaskUsage(detail?.usage);
   const cancellable = currentStatus ? canCancelTask(currentStatus) : false;
   const artifactCount = detail
     ? detail.artifacts.length
@@ -227,6 +328,11 @@ function TaskDetailSheetContent({
               <span className="font-mono">
                 {artifactCount} {artifactCount === 1 ? 'artifact' : 'artifacts'}
               </span>
+              {usageLabel && (
+                <span data-testid="task-detail-usage" className="font-mono">
+                  {usageLabel}
+                </span>
+              )}
             </div>
           </div>
           <button
@@ -400,17 +506,46 @@ function TaskDetailSheetContent({
                   <span className="min-w-0 break-words text-[11px] font-semibold">
                     {selectedArtifact.name}
                   </span>
-                  <a
-                    data-testid="artifact-download"
-                    href={client.artifactUrl(taskId, selectedArtifact.id)}
-                    download={selectedArtifact.name}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="shrink-0 text-[11px] font-semibold text-potato-600 hover:underline dark:text-potato-400"
-                  >
-                    Download
-                  </a>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="artifact-copy"
+                      onClick={() => void copyArtifactContent()}
+                      disabled={!artifactContent}
+                      className="rounded-md border border-potato-500/40 bg-potato-500/10 px-2 py-0.5 text-[11px] font-semibold text-potato-700 transition-colors hover:bg-potato-500/20 disabled:opacity-50 dark:text-potato-300"
+                    >
+                      {copyState === 'copied' ? 'Copied' : 'Copy markdown'}
+                    </button>
+                    <a
+                      data-testid="artifact-download"
+                      href={artifactBlobUrl ?? undefined}
+                      download={selectedArtifact.name}
+                      aria-disabled={artifactBlobUrl ? undefined : true}
+                      className={`shrink-0 text-[11px] text-[var(--muted)] underline-offset-2 hover:underline ${
+                        artifactBlobUrl ? '' : 'pointer-events-none opacity-50'
+                      }`}
+                    >
+                      Download
+                    </a>
+                  </div>
                 </div>
+
+                {copyState !== 'idle' && (
+                  <p
+                    role="status"
+                    aria-live="polite"
+                    data-testid="artifact-copy-status"
+                    className={`text-[11px] ${
+                      copyState === 'error'
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-emerald-600 dark:text-emerald-400'
+                    }`}
+                  >
+                    {copyState === 'copied'
+                      ? 'Copied to clipboard.'
+                      : 'Could not copy — select the text and copy manually.'}
+                  </p>
+                )}
 
                 {artifactError && (
                   <p

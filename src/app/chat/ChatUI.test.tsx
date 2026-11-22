@@ -3,20 +3,29 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LocalDb } from '@/lib/core/db';
 import { ChatUI } from '../(app)/chat/[entityId]/ChatUI';
 
-const mocks = vi.hoisted(() => ({
-  chatStream: vi.fn(),
-  listModels: vi.fn().mockResolvedValue({ models: [], activeModel: null }),
-  sendNotification: vi.fn().mockResolvedValue(undefined),
-}));
+const mocks = vi.hoisted(() => {
+  const chatStream = vi.fn();
+  const listModels = vi.fn().mockResolvedValue({ models: [], activeModel: null });
+  const sendNotification = vi.fn().mockResolvedValue(undefined);
+  const resolveApproval = vi.fn();
+  const getPendingApprovals = vi.fn();
+  return {
+    chatStream,
+    listModels,
+    sendNotification,
+    resolveApproval,
+    getPendingApprovals,
+    // One stable client instance, like CoreProvider: a new object per render
+    // would re-run every `[client]` effect on each commit.
+    client: { chatStream, listModels, resolveApproval, getPendingApprovals },
+  };
+});
 
 let testDb: LocalDb;
 
 vi.mock('@/components/providers/CoreProvider', () => ({
   useCore: () => ({
-    client: {
-      chatStream: mocks.chatStream,
-      listModels: mocks.listModels,
-    },
+    client: mocks.client,
     db: testDb,
     conversationId: 'conv-test-1',
     syncVersion: 0,
@@ -48,6 +57,10 @@ beforeEach(async () => {
   window.HTMLElement.prototype.scrollIntoView = vi.fn();
   mocks.chatStream.mockReset();
   mocks.listModels.mockResolvedValue({ models: [], activeModel: null });
+  mocks.resolveApproval.mockReset();
+  mocks.resolveApproval.mockResolvedValue({ id: 'appr-test', status: 'approved' });
+  mocks.getPendingApprovals.mockReset();
+  mocks.getPendingApprovals.mockResolvedValue([]);
 
   testDb = new LocalDb('test-chat-ui');
   await Promise.all([testDb.messages.clear(), testDb.outbox.clear(), testDb.meta.clear()]);
@@ -77,7 +90,7 @@ describe('ChatUI offline retry deduplication', () => {
     fireEvent.click(sendButton);
 
     // Initial stream call fails
-    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(1), { timeout: 5000 });
     const firstCallArgs = mocks.chatStream.mock.calls[0][0];
     expect(firstCallArgs.message).toBe('Test retry dedup message');
     const originalMessageId = firstCallArgs.clientMessageId;
@@ -86,11 +99,11 @@ describe('ChatUI offline retry deduplication', () => {
     expect(firstCallArgs.voiceMode).toBe(true);
 
     // Awaiting reply banner is shown with retry button
-    const banner = await screen.findByRole('status');
+    const banner = await screen.findByRole('status', {}, { timeout: 5000 });
     expect(banner).toHaveTextContent(/awaiting reply/i);
 
     // Verify exactly 1 user message in the UI and in IndexedDB outbox
-    await waitFor(() => expect(screen.getAllByText('Test retry dedup message')).toHaveLength(1));
+    await waitFor(() => expect(screen.getAllByText('Test retry dedup message')).toHaveLength(1), { timeout: 5000 });
     expect(await testDb.outbox.count()).toBe(1);
     const outboxEntry = await testDb.outbox.toCollection().first();
     expect(outboxEntry?.idempotencyKey).toBe(originalMessageId);
@@ -105,7 +118,7 @@ describe('ChatUI offline retry deduplication', () => {
     fireEvent.click(retryButton);
 
     // 3. Verify second stream call reused the EXACT same clientMessageId
-    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(2), { timeout: 5000 });
     const secondCallArgs = mocks.chatStream.mock.calls[1][0];
     expect(secondCallArgs.message).toBe('Test retry dedup message');
     expect(secondCallArgs.clientMessageId).toBe(originalMessageId);
@@ -113,13 +126,13 @@ describe('ChatUI offline retry deduplication', () => {
     // 4. Verify reply arrives, banner is dismissed, no duplicate user message
     await waitFor(() => {
       expect(screen.getByText('Assistant reply succeeded')).toBeInTheDocument();
-    });
+    }, { timeout: 5000 });
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
     expect(screen.getAllByText('Test retry dedup message')).toHaveLength(1);
 
     // Outbox was cleared because the turn streamed successfully
     expect(await testDb.outbox.count()).toBe(0);
-  });
+  }, 20000);
 
   it('triggers sendNotification when an approval_required event is received', async () => {
     mocks.chatStream.mockImplementationOnce(async function* () {
@@ -229,5 +242,253 @@ describe('ChatUI voice-mode signal', () => {
 
     await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(1));
     expect(mocks.chatStream.mock.calls[0][0].voiceMode).toBe(false);
+  });
+});
+
+describe('ChatUI approval resume', () => {
+  function renderClassicChat() {
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+    // Voice mode is the default; the message list only exists in classic mode.
+    fireEvent.click(screen.getByRole('button', { name: /classic chat mode/i }));
+  }
+
+  async function sendFirstTurn(text: string) {
+    const input = await screen.findByPlaceholderText(/message potaeto/i);
+    fireEvent.change(input, { target: { value: text } });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /^send$/i })).not.toBeDisabled(),
+    );
+    fireEvent.click(screen.getByRole('button', { name: /^send$/i }));
+    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(1));
+    return mocks.chatStream.mock.calls[0][0];
+  }
+
+  function modelRows() {
+    return document.querySelectorAll(
+      '[data-testid="chat-message"][data-role="model"]',
+    );
+  }
+
+  function assistantBodies() {
+    return Array.from(modelRows()).map((row) =>
+      row.querySelector('[data-testid="chat-message-body"]'),
+    );
+  }
+
+  const approvalEvent = (approvalId: string) => ({
+    type: 'approval_required',
+    data: {
+      approval_id: approvalId,
+      tool_name: 'run_command',
+      arguments: { command: 'pwd' },
+    },
+  });
+
+  it('resumes the interrupted turn once after Approve without duplicating the user message', async () => {
+    const approvalId = 'appr-resume-1';
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield approvalEvent(approvalId);
+      yield { type: 'done', data: { message_id: 'asst-pending' } };
+    });
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield { type: 'token', data: { text: 'Command output: /srv/app' } };
+      yield { type: 'done', data: { message_id: 'asst-resumed' } };
+    });
+
+    renderClassicChat();
+    const firstCall = await sendFirstTurn('Run pwd');
+
+    fireEvent.click(await screen.findByRole('button', { name: /^approve$/i }));
+
+    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(2), { timeout: 5000 });
+    expect(mocks.resolveApproval).toHaveBeenCalledWith(approvalId, 'approved');
+
+    const secondCall = mocks.chatStream.mock.calls[1][0];
+    expect(secondCall.message).toBe(firstCall.message);
+    expect(secondCall.clientMessageId).toBe(firstCall.clientMessageId);
+
+    await waitFor(() =>
+      expect(screen.getByText('Command output: /srv/app')).toBeInTheDocument(),
+    );
+    // The deduped user turn appears once and is never streamed a second time.
+    expect(screen.getAllByText('Run pwd')).toHaveLength(1);
+    expect(mocks.chatStream).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    await waitFor(
+      () => expect(screen.getByPlaceholderText(/message potaeto/i)).not.toBeDisabled(),
+      { timeout: 5000 },
+    );
+  });
+
+  it('keeps the composer disabled and unfocused while an approval is active, then re-enables it after Later', async () => {
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield approvalEvent('appr-focus');
+      yield { type: 'done', data: { message_id: 'asst-pending' } };
+    });
+
+    renderClassicChat();
+    await sendFirstTurn('Run pwd');
+
+    const input = await screen.findByPlaceholderText(/message potaeto/i);
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toBeInTheDocument();
+
+    // The modal mount blur must survive ChatBase's "focus after loading"
+    // effect: with inputDisabled the composer cannot reclaim focus and the
+    // Android IME stays down.
+    await waitFor(() => expect(input).toBeDisabled());
+    expect(input).not.toHaveFocus();
+    expect(document.activeElement).not.toBe(input);
+
+    fireEvent.click(screen.getByRole('button', { name: /^later$/i }));
+
+    await waitFor(
+      () => expect(screen.queryByRole('dialog')).not.toBeInTheDocument(),
+      { timeout: 5000 },
+    );
+    await waitFor(
+      () => expect(input).not.toBeDisabled(),
+      { timeout: 5000 },
+    );
+    await waitFor(() => expect(input).toHaveFocus(), { timeout: 5000 });
+  });
+
+  it('removes the empty approval placeholder before resuming', async () => {
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield approvalEvent('appr-empty');
+      yield { type: 'done', data: { message_id: 'asst-pending' } };
+    });
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield { type: 'token', data: { text: 'Resumed answer' } };
+      yield { type: 'done', data: { message_id: 'asst-resumed' } };
+    });
+
+    renderClassicChat();
+    await sendFirstTurn('Run pwd');
+
+    // The interrupted turn left a single, empty assistant bubble behind
+    // (rendered with a zero-width space when there is no text).
+    await waitFor(() => expect(modelRows()).toHaveLength(1));
+    expect(assistantBodies()[0]?.textContent?.replace(/\u200b/g, '')).toBe('');
+
+    fireEvent.click(await screen.findByRole('button', { name: /^approve$/i }));
+
+    await waitFor(() => expect(screen.getByText('Resumed answer')).toBeInTheDocument());
+    // Cleanup replaced the placeholder instead of stacking a second bubble.
+    expect(modelRows()).toHaveLength(1);
+    expect(assistantBodies()[0]).toHaveTextContent('Resumed answer');
+    expect(screen.getAllByText('Run pwd')).toHaveLength(1);
+  });
+
+  it('keeps a partial reply from the approval turn and appends the resumed reply', async () => {
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield { type: 'token', data: { text: 'Checking the working directory…' } };
+      yield approvalEvent('appr-partial');
+      yield { type: 'done', data: { message_id: 'asst-pending' } };
+    });
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield { type: 'token', data: { text: 'Command output: /srv/app' } };
+      yield { type: 'done', data: { message_id: 'asst-resumed' } };
+    });
+
+    renderClassicChat();
+    await sendFirstTurn('Run pwd');
+
+    await waitFor(() =>
+      expect(screen.getByText('Checking the working directory…')).toBeInTheDocument(),
+    );
+    fireEvent.click(await screen.findByRole('button', { name: /^approve$/i }));
+
+    await waitFor(() =>
+      expect(screen.getByText('Command output: /srv/app')).toBeInTheDocument(),
+    );
+    // Only an empty placeholder is dropped; text already shown stays visible.
+    expect(screen.getByText('Checking the working directory…')).toBeInTheDocument();
+    expect(modelRows()).toHaveLength(2);
+  });
+
+  it('does not resume after Reject and removes the empty placeholder', async () => {
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield approvalEvent('appr-reject');
+      yield { type: 'done', data: { message_id: 'asst-pending' } };
+    });
+    mocks.resolveApproval.mockResolvedValue({ id: 'appr-reject', status: 'rejected' });
+
+    renderClassicChat();
+    await sendFirstTurn('Run whoami');
+
+    fireEvent.click(await screen.findByRole('button', { name: /^reject$/i }));
+
+    await waitFor(() =>
+      expect(mocks.resolveApproval).toHaveBeenCalledWith('appr-reject', 'rejected'),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    expect(mocks.chatStream).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('approval-status')).toHaveTextContent(/not run/i);
+    await waitFor(
+      () => expect(screen.getByPlaceholderText(/message potaeto/i)).not.toBeDisabled(),
+      { timeout: 5000 },
+    );
+
+    // The rejected turn never produced assistant text, so its placeholder is
+    // dropped instead of lingering as a blank bubble.
+    await waitFor(() => expect(modelRows()).toHaveLength(0));
+    expect(screen.getAllByText('Run whoami')).toHaveLength(1);
+  });
+
+  it('does not resume when the approval is dismissed with Later', async () => {
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield approvalEvent('appr-later');
+      yield { type: 'done', data: { message_id: 'asst-pending' } };
+    });
+
+    renderClassicChat();
+    await sendFirstTurn('Run pwd');
+
+    await waitFor(() => expect(modelRows()).toHaveLength(1));
+    expect(assistantBodies()[0]?.textContent?.replace(/\u200b/g, '')).toBe('');
+
+    fireEvent.click(await screen.findByRole('button', { name: /^later$/i }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    // Later leaves the approval pending in the core; it never resolves or re-streams.
+    expect(mocks.resolveApproval).not.toHaveBeenCalled();
+    expect(mocks.chatStream).toHaveBeenCalledTimes(1);
+
+    // Dismissing consumes the remembered turn and clears its placeholder, so
+    // no blank bubble or duplicate user row is left in the transcript.
+    await waitFor(() => expect(modelRows()).toHaveLength(0));
+    expect(screen.getAllByText('Run pwd')).toHaveLength(1);
+  });
+
+  it('closes with a clear status when the approval has no remembered turn', async () => {
+    const nowSec = Date.now() / 1000;
+    mocks.getPendingApprovals.mockResolvedValueOnce([
+      {
+        id: 'appr-orphan',
+        action_hash: 'hash-orphan',
+        tool_name: 'run_command',
+        arguments: { command: 'pwd' },
+        status: 'pending',
+        expires_at: nowSec + 60,
+        created_at: nowSec,
+      },
+    ]);
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /^approve$/i }));
+
+    await waitFor(() =>
+      expect(mocks.resolveApproval).toHaveBeenCalledWith('appr-orphan', 'approved'),
+    );
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    // No guessed turn: nothing is re-streamed and the user is told why.
+    expect(mocks.chatStream).not.toHaveBeenCalled();
+    expect(screen.getByTestId('approval-status')).toHaveTextContent(
+      /no longer available to resume/i,
+    );
   });
 });

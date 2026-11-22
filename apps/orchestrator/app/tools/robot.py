@@ -6,6 +6,16 @@ Exposes physical desk robot actuation tools:
 - robot_look_at: Target yaw/pitch orientation
 - robot_express: Affective cognitive lighting/posture/sound
 - robot_chime: Piezo audio melodies
+
+Firmware honesty
+----------------
+The deployed compatibility firmware implements exactly two Protocol v1
+commands: ``ping`` and ``led``. It has no motion, expression, or chime
+commands, so the board answers ``{"ok": false, "error": "Unknown command: ..."}``.
+These tools keep sending the request (a future firmware may support it) but
+surface the rejection as ``ok: false`` with the supported-command list. They
+never translate a rejected command into success, and the agent must not claim
+that the robot nodded, waved, expressed, or chimed when the firmware refused.
 """
 
 from __future__ import annotations
@@ -16,6 +26,25 @@ from typing import Any
 from app.hardware.unified_bridge import UnifiedRobotBridge, get_unified_bridge
 
 logger = logging.getLogger(__name__)
+
+#: Commands the compatibility sketch actually implements.
+FIRMWARE_SUPPORTED_COMMANDS = ("ping", "led")
+FIRMWARE_LIMITATION = (
+    "The compatibility firmware implements only 'ping' and 'led'; "
+    "motion, expression, and chime commands are not available."
+)
+
+
+def _firmware_result(result: Any) -> Any:
+    """Annotate a firmware rejection so no caller can mistake it for success."""
+    if not isinstance(result, dict) or result.get("ok") is not False:
+        return result
+    annotated = dict(result)
+    if not annotated.get("error"):
+        annotated["error"] = "Firmware rejected the command"
+    annotated["firmware_supported_commands"] = list(FIRMWARE_SUPPORTED_COMMANDS)
+    annotated["firmware_limitation"] = FIRMWARE_LIMITATION
+    return annotated
 
 
 async def robot_nod(
@@ -29,7 +58,9 @@ async def robot_nod(
     b_inst = bridge or get_unified_bridge()
     if not b_inst.is_connected:
         return {"ok": False, "error": "Robot hardware not connected"}
-    return await b_inst.nod(count=count, angle=angle, duration_ms=duration_ms)
+    return _firmware_result(
+        await b_inst.nod(count=count, angle=angle, duration_ms=duration_ms)
+    )
 
 
 async def robot_wave(
@@ -42,7 +73,7 @@ async def robot_wave(
     b_inst = bridge or get_unified_bridge()
     if not b_inst.is_connected:
         return {"ok": False, "error": "Robot hardware not connected"}
-    return await b_inst.wave(count=count, duration_ms=duration_ms)
+    return _firmware_result(await b_inst.wave(count=count, duration_ms=duration_ms))
 
 
 async def robot_look_at(
@@ -56,7 +87,9 @@ async def robot_look_at(
     b_inst = bridge or get_unified_bridge()
     if not b_inst.is_connected:
         return {"ok": False, "error": "Robot hardware not connected"}
-    return await b_inst.look_at(pan=pan, tilt=tilt, duration_ms=duration_ms)
+    return _firmware_result(
+        await b_inst.look_at(pan=pan, tilt=tilt, duration_ms=duration_ms)
+    )
 
 
 async def robot_express(
@@ -68,7 +101,7 @@ async def robot_express(
     b_inst = bridge or get_unified_bridge()
     if not b_inst.is_connected:
         return {"ok": False, "error": "Robot hardware not connected"}
-    return await b_inst.express(state=state)
+    return _firmware_result(await b_inst.express(state=state))
 
 
 async def robot_chime(
@@ -80,7 +113,7 @@ async def robot_chime(
     b_inst = bridge or get_unified_bridge()
     if not b_inst.is_connected:
         return {"ok": False, "error": "Robot hardware not connected"}
-    return await b_inst.play_chime(melody=melody)
+    return _firmware_result(await b_inst.play_chime(melody=melody))
 
 
 class RobotTools:

@@ -336,8 +336,10 @@ def _build_job_runner(app: FastAPI) -> JobRunner:
 
     The runner gets the same tools as a chat turn and the active provider chain,
     so scheduled `tool` and `llm` steps execute for real instead of failing on an
-    empty registry. A missing provider leaves `provider=None`; LLM steps then
-    record a clear error instead of pretending they ran.
+    empty registry. It also gets the active model, so an `llm` step that does not
+    hard-code one runs on the user's selection. A missing provider leaves
+    `provider=None`; LLM steps then record a clear error instead of pretending
+    they ran.
     """
     state = app.state
     choices = choices_from_state(state)
@@ -348,6 +350,7 @@ def _build_job_runner(app: FastAPI) -> JobRunner:
             state.db, memory_scope=state.settings.memory_scope
         ),
         provider=build_provider(choices) if choices else None,
+        model=state.model or None,
     )
 
 
