@@ -38,6 +38,23 @@ MEMORY_TOOL_NAMES = frozenset(
     }
 )
 
+#: Appended when the goal tools are registered. Creating a goal is a commitment,
+#: so the model proposes it first and never fabricates progress.
+POLESTAR_INSTRUCTION = (
+    "Polestar is the user's life-goals system. Goals have a title, a why, a "
+    "horizon, a target date, and milestones. Use the polestar tools; never "
+    "invent a goal id, milestone, or date.\n"
+    "When the user states a new goal, propose the title, horizon, and target "
+    "date in one sentence; create it only after they confirm. If they are "
+    "vague, ask one clarifying question, then create a draft goal.\n"
+    "When the user reports progress, call `progress_log` with their own words "
+    "in `note`. Do not inflate percentages; the percentage comes from "
+    "milestones.\n"
+    "When asked how they are doing, call `goal_summary`. Speak plainly: what "
+    "is done, what is next, what is overdue. Do not moralize or shame.\n"
+    "In voice mode, keep the reply to two or three short spoken sentences."
+)
+
 #: Tools whose presence justifies the host/network-monitor sentence.
 MONITOR_TOOL_NAMES = frozenset({"system_health", "http_ping"})
 
@@ -133,6 +150,8 @@ def build_system_prompt(
                 "asks you to change files, run commands, or control hardware, "
                 "explain that background tasks are read-only in this version.\n"
             )
+        if tool_names and "goal_create" in tool_names:
+            tools_block += f"{POLESTAR_INSTRUCTION}\n"
         tools_block += (
             "Only the tools listed in this request exist for you. Do not claim "
             "any other capability, such as scheduling recurring jobs, "
