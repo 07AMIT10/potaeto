@@ -424,9 +424,13 @@ def test_piper_like_parallel_result_is_cached_as_real_audio(tmp_path: Path) -> N
     text = "Cache me once. Cache me twice."
 
     first = manager.synthesize_parallel_pcm(text, speed=1.0)
+    # The engine writes one WAV per sentence and the manager writes the
+    # combined cache into the same directory. Pick the largest file (the
+    # combined cache); the old ``[0]`` depended on filesystem order.
     cached_paths = list(tmp_path.glob("*.wav"))
     assert cached_paths
-    with wave.open(str(cached_paths[0]), "rb") as wf:
+    combined = max(cached_paths, key=lambda path: path.stat().st_size)
+    with wave.open(str(combined), "rb") as wf:
         cached_frames = wf.readframes(wf.getnframes())
     assert cached_frames == first
 
