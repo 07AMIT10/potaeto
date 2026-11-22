@@ -179,6 +179,22 @@ class RecordingRepo(BaseRepo):
             (work_id,),
         )
 
+    def update(self, recording_id: str, values: dict[str, Any]) -> None:
+        # The recordings table predates the `rev` column used by works.
+        self._update(
+            recording_id,
+            values,
+            (
+                "title",
+                "narrator",
+                "language",
+                "total_seconds",
+                "chapter_count",
+                "metadata_json",
+            ),
+            bump_rev=False,
+        )
+
     def update_totals(
         self, recording_id: str, total_seconds: float, chapter_count: int
     ) -> None:
@@ -234,6 +250,14 @@ class ChapterRepo(BaseRepo):
 
 class AssetRepo(BaseRepo):
     table = "assets"
+
+    def find_by_source(
+        self, source_kind: str, source_ref: str
+    ) -> sqlite3.Row | None:
+        return self._one(
+            "SELECT * FROM assets WHERE source_kind = ? AND source_ref = ?",
+            (source_kind, source_ref),
+        )
 
     def upsert(
         self,

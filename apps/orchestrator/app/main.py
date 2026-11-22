@@ -29,6 +29,7 @@ from app.api.health import router as health_router
 from app.api.jobs import router as jobs_router
 from app.api.library import router as library_router
 from app.api.library_hls import router as library_hls_router
+from app.api.library_imports import router as library_imports_router
 from app.api.memory import router as memory_router
 from app.api.models import router as models_router
 from app.api.monitor import router as monitor_router
@@ -216,6 +217,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     if library_settings().enabled:
         app.include_router(library_router)
         app.include_router(library_hls_router)
+        app.include_router(library_imports_router)
     return app
 
 

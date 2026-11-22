@@ -16,6 +16,27 @@ from app.db.repositories.users import UserRepo
 from app.library.settings import library_settings
 
 
+def test_app_mounts_library_import_routes(tmp_path, monkeypatch):
+    """Scan, upload, and LibriVox endpoints must be reachable through the app."""
+    monkeypatch.setenv("POTAETO_LIBRARY_ENABLED", "1")
+    monkeypatch.setenv("POTAETO_LIBRARY_DIR", str(tmp_path / "library"))
+    library_settings.cache_clear()
+
+    from app.config import Settings
+    from app.main import create_app
+
+    app = create_app(Settings(db_path=str(tmp_path / "app.db"), cookie_secure=False))
+    try:
+        paths = set(app.openapi()["paths"])
+        assert "/v1/library/imports" in paths
+        assert "/v1/library/imports/scan" in paths
+        assert "/v1/library/imports/upload" in paths
+        assert "/v1/library/sources/librivox/search" in paths
+    finally:
+        app.state.db.close()
+        library_settings.cache_clear()
+
+
 def _client(db):
     app = FastAPI()
     app.state.db = db

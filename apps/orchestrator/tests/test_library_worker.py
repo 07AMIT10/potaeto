@@ -46,8 +46,73 @@ def test_scan_import_creates_work_recording_and_chapters(db, tmp_path):
     chapters = ChapterRepo(db).list_for_recording(
         db.execute("SELECT id FROM recordings").fetchone()["id"]
     )
-    assert [c["title"] for c in chapters] == ["01", "02"]
+    assert [c["title"] for c in chapters] == ["Chapter 1", "Chapter 2"]
     assert ImportEventRepo(db).after(import_id)
+
+
+def test_scan_uses_filename_numbers_when_files_share_an_album_title(db, tmp_path):
+    root = tmp_path / "recordings"
+    book = root / "Tagged Book"
+    book.mkdir(parents=True)
+    for name in ("002.mp3", "004.mp3"):
+        (book / name).write_bytes(b"x" * 2048)
+
+    def album_probe(path, caps):
+        return ProbeResult(duration_seconds=12.5, title="Same Album Title")
+
+    settings = LibrarySettings(root=tmp_path / "library", scan_roots=(root,))
+    worker = LibraryIngestWorker(
+        db, settings, MediaCapabilities(), probe_fn=album_probe
+    )
+    imports = ImportRepo(db)
+    imports.create("scan", params={"roots": [str(root)]})
+    worker.run_once()
+
+    recording = db.execute("SELECT id FROM recordings").fetchone()
+    chapters = ChapterRepo(db).list_for_recording(recording["id"])
+    assert [chapter["title"] for chapter in chapters] == [
+        "Chapter 2",
+        "Chapter 4",
+    ]
+
+
+def test_rescan_reuses_the_existing_work_and_recording(db, tmp_path):
+    root = tmp_path / "recordings"
+    book = root / "The Example Book"
+    book.mkdir(parents=True)
+    for name in ("01.mp3", "02.mp3"):
+        (book / name).write_bytes(b"x" * 2048)
+
+    imports = ImportRepo(db)
+    worker = _worker(db, tmp_path, [root])
+    imports.create("scan", params={"roots": [str(root)]})
+    worker.run_once()
+
+    works = WorkRepo(db).list()
+    assert len(works) == 1
+    work_id = works[0]["id"]
+    recording = db.execute(
+        "SELECT id FROM recordings WHERE work_id = ?", (work_id,)
+    ).fetchone()
+    assert recording is not None
+    recording_id = recording["id"]
+    asset_ids = {
+        row["id"] for row in AssetRepo(db).list_for_recording(recording_id)
+    }
+
+    imports.create("scan", params={"roots": [str(root)]})
+    worker.run_once()
+
+    works = WorkRepo(db).list()
+    assert len(works) == 1
+    assert works[0]["id"] == work_id
+    recordings = db.execute(
+        "SELECT id FROM recordings WHERE work_id = ?", (work_id,)
+    ).fetchall()
+    assert [row["id"] for row in recordings] == [recording_id]
+    assert {
+        row["id"] for row in AssetRepo(db).list_for_recording(recording_id)
+    } == asset_ids
 
 
 def test_upload_import_moves_file_and_creates_asset(db, tmp_path):

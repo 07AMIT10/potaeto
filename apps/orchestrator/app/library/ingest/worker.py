@@ -25,7 +25,7 @@ from app.db.repositories.library_ingest import ImportEventRepo, ImportRepo
 from app.db.repositories.media_variants import MediaVariantRepo
 from app.library.capabilities import MediaCapabilities
 from app.library.probe import mime_for, probe_file
-from app.library.scan import ScanGroup, scan_roots
+from app.library.scan import ScanFile, ScanGroup, scan_roots
 from app.library.settings import LibrarySettings
 from app.library.storage import LibraryPaths
 
@@ -37,6 +37,24 @@ _SLUG = re.compile(r"[^A-Za-z0-9._-]+")
 def _slug(value: str) -> str:
     cleaned = _SLUG.sub("-", value).strip("-._")
     return cleaned[:80] or "chapter"
+
+
+def _chapter_title(group: ScanGroup, scan_file: ScanFile) -> str:
+    """Prefer the recording's own chapter number over a shared album tag.
+
+    Chapter-per-file rips usually carry the album title in every ID3 title
+    frame. When all files in the group share one title, derive the label from
+    the filename number (``002.mp3`` -> ``Chapter 2``) instead.
+    """
+    if len(group.files) > 1:
+        titles = [item.title for item in group.files]
+        same_title = len(set(titles)) == 1
+        numeric_titles = all(re.fullmatch(r"\D*\d+\D*", title) for title in titles)
+        if same_title or numeric_titles:
+            match = re.search(r"(\d+)", scan_file.path.stem)
+            if match:
+                return f"Chapter {int(match.group(1))}"
+    return scan_file.title
 
 
 class LibraryIngestWorker:
@@ -109,21 +127,49 @@ class LibraryIngestWorker:
     def _persist_group(
         self, group: ScanGroup, user_id: str, import_id: str | None = None
     ) -> str:
-        work_id = self.works.create(
-            user_id=user_id,
-            title=group.title,
-            author=group.author,
-            narrator=group.narrator,
-            source="personal",
-        )
-        recording_id = self.recordings.create(
-            work_id, source="personal", title=group.title, narrator=group.narrator
-        )
+        # A rescan of the same folder must not create a second work. The first
+        # file's asset identifies the recording that already owns these paths;
+        # reuse it (and its work) when it belongs to the requesting user.
+        work_id: str | None = None
+        recording_id: str | None = None
+        if group.files:
+            existing = self.assets.find_by_source("local", str(group.files[0].path))
+            if existing is not None:
+                recording = self.recordings.get(existing["recording_id"])
+                if recording is not None:
+                    work = self.works.get(recording["work_id"], user_id=user_id)
+                    if work is not None:
+                        work_id = work["id"]
+                        recording_id = recording["id"]
+                        self.works.update(
+                            work_id,
+                            {
+                                "title": group.title,
+                                "author": group.author,
+                                "narrator": group.narrator,
+                            },
+                        )
+                        self.recordings.update(
+                            recording_id,
+                            {"title": group.title, "narrator": group.narrator},
+                        )
+
+        if work_id is None or recording_id is None:
+            work_id = self.works.create(
+                user_id=user_id,
+                title=group.title,
+                author=group.author,
+                narrator=group.narrator,
+                source="personal",
+            )
+            recording_id = self.recordings.create(
+                work_id, source="personal", title=group.title, narrator=group.narrator
+            )
         chapter_ids = self.chapters.replace_for_recording(
             recording_id,
             [
                 {
-                    "title": scan_file.title,
+                    "title": _chapter_title(group, scan_file),
                     "start_seconds": 0,
                     "end_seconds": scan_file.duration_seconds,
                 }
