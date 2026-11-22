@@ -134,17 +134,25 @@ describe('ChatUI streaming speech lifecycle', () => {
 
     replyWith('A reply that is being spoken.');
     await sendTurn('Speak to me');
+    // Wait until the reply is actually streaming: the orb's interrupt button
+    // exists before the first token, and clicking it in that window is a no-op.
+    await waitForReply('A reply that is being spoken.');
+    await waitFor(() => expect(mocks.stream.startStream).toHaveBeenCalled(), {
+      timeout: 5000,
+    });
 
-    const interrupt = await screen.findByRole(
+    await screen.findByRole(
       'button',
       { name: /interrupt speech and talk/i },
       { timeout: 5000 }
     );
 
-    fireEvent.click(interrupt);
-    // Under the full 90-file jsdom run this callback can take >5 s; the test
-    // itself allows 20 s. Keep the assertion but give it headroom so a loaded
-    // worker does not turn a timing flake into a red suite.
+    // Re-query immediately before clicking: a streaming re-render can replace
+    // the orb node between `findByRole` and the click, leaving the old node's
+    // handler detached. That was the full-suite flake.
+    fireEvent.click(
+      screen.getByRole('button', { name: /interrupt speech and talk/i })
+    );
     await waitFor(() => expect(mocks.stream.stop).toHaveBeenCalled(), { timeout: 10000 });
   });
 });
