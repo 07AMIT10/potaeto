@@ -10,6 +10,7 @@ import pytest
 
 from app.auth.pairing import PairingService
 from app.db.repositories.library import AssetRepo, RecordingRepo, WorkRepo
+from app.db.repositories.listening import ProgressRepo as ListeningProgressRepo
 from app.db.repositories.reading import TextSourceRepo
 from app.db.repositories.users import UserRepo
 from app.library.playback import PlaybackService
@@ -576,6 +577,83 @@ def test_sync_without_a_text_source_is_409_but_stores_progress(
         ("auth-user", work_id),
     ).fetchone()
     assert stored is not None and stored["position_value"] == 12497
+
+
+def _asset_for_work(db, work_id: str) -> str:
+    row = db.execute(
+        "SELECT a.id FROM assets a JOIN recordings r ON r.id = a.recording_id "
+        "WHERE r.work_id = ? ORDER BY a.seq, a.id LIMIT 1",
+        (work_id,),
+    ).fetchone()
+    assert row is not None
+    return str(row["id"])
+
+
+def test_sync_uses_library_listening_progress(
+    reading_client, api_db, auth_headers
+) -> None:
+    work_id = _seed_sapiens(api_db, "auth-user")
+    asset_id = _asset_for_work(api_db, work_id)
+    ListeningProgressRepo(api_db).upsert(
+        "auth-user",
+        work_id,
+        asset_id,
+        210.22,
+        duration_seconds=55122.92,
+        client_updated_at="2026-11-23T00:00:00Z",
+    )
+
+    response = reading_client.post(
+        "/v1/reading/kindle/sync",
+        headers=auth_headers,
+        files={
+            "annotation": ("annotation_1", _annotation(12497).encode(), "text/plain"),
+            "sidecar": ("book.azw3f", _sidecar(12497), "application/octet-stream"),
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["action"] == "write"
+    assert body["lpr"] == 15556
+    assert body["audio_source"] == "library"
+
+    downloaded = reading_client.get(
+        _url_path(body["sidecar_url"]), headers=auth_headers
+    )
+    assert downloaded.status_code == 200
+    assert read_azw3f_bytes(downloaded.content)["lpr"] == 15556
+
+
+def test_sync_explicit_reading_audio_wins_over_library(
+    reading_client, api_db, auth_headers
+) -> None:
+    work_id = _seed_sapiens(api_db, "auth-user")
+    asset_id = _asset_for_work(api_db, work_id)
+    ListeningProgressRepo(api_db).upsert(
+        "auth-user",
+        work_id,
+        asset_id,
+        300,
+        duration_seconds=55122.92,
+        client_updated_at="2026-11-23T05:00:00Z",
+    )
+    ReadingService(api_db).ingest_audio(
+        "auth-user", work_id, 210.22, captured_at="2026-11-23T01:00:00Z"
+    )
+
+    response = reading_client.post(
+        "/v1/reading/kindle/sync",
+        headers=auth_headers,
+        files={
+            "annotation": ("annotation_1", _annotation(12497).encode(), "text/plain"),
+            "sidecar": ("book.azw3f", _sidecar(12497), "application/octet-stream"),
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["action"] == "write"
+    assert body["lpr"] == 15556
+    assert body["audio_source"] == "reading_progress"
 
 
 def test_sync_without_audio_returns_original_bytes(

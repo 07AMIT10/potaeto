@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from app.db.repositories.library import AssetRepo, RecordingRepo, WorkRepo
+from app.db.repositories.library import AssetRepo, ChapterRepo, RecordingRepo, WorkRepo
+from app.db.repositories.listening import ProgressRepo as ListeningProgressRepo
 from app.db.repositories.reading import TextSourceRepo
 from app.db.repositories.users import UserRepo
 from app.reading.kindle import make_sample_sidecar, read_azw3f_bytes
@@ -365,3 +366,94 @@ def test_anchors_reject_invalid_input(tmp_path: Path, db) -> None:
         service.set_anchors("u1", work_id, [{"chapter_no": 1}])
     with pytest.raises(ValueError):
         service.set_anchors("u1", work_id, "not-a-list")
+
+
+def test_status_reads_library_listening_progress(tmp_path: Path, db) -> None:
+    settings = _settings(tmp_path)
+    service = ReadingService(db, settings=settings)
+    work_id, _, asset_id = _seed_work(db, total_seconds=300)
+    _seed_text(db, settings, work_id)
+    ListeningProgressRepo(db).upsert(
+        "u1",
+        work_id,
+        asset_id,
+        210.22,
+        duration_seconds=300,
+        client_updated_at="2026-11-23T00:00:00Z",
+    )
+
+    status = service.status("u1", work_id)
+    assert status["audio"]["position_seconds"] == 210.22
+    assert status["audio"]["source"] == "library"
+    assert status["audio"]["asset_id"] == asset_id
+    assert status["audio"]["captured_at"].startswith("2026-11-23T00:00:00")
+
+    plan = service.plan("u1", work_id, direction="to_kindle")
+    assert plan["action"] == "write_kindle"
+    assert plan["lpr"] == 200  # 210.22 audio -> chapter 3, paragraph 200
+    auto = service.plan("u1", work_id, direction="auto")
+    assert auto["direction"] == "to_kindle"
+
+    payload = service.to_kindle("u1", work_id)
+    assert payload["lpr"] == 200
+    assert payload["audio_seconds"] == 210.22
+
+
+def test_effective_audio_converts_chapter_asset_offset(tmp_path: Path, db) -> None:
+    settings = _settings(tmp_path)
+    service = ReadingService(db, settings=settings)
+    work_id, recording_id, _ = _seed_work(db, total_seconds=0)
+    _seed_text(db, settings, work_id)
+    chapter_ids = ChapterRepo(db).replace_for_recording(
+        recording_id,
+        [
+            {"chapter_no": 1, "title": "One", "start_seconds": 0, "duration_seconds": 100},
+            {"chapter_no": 2, "title": "Two", "start_seconds": 0, "duration_seconds": 100},
+        ],
+    )
+    asset_id = AssetRepo(db).upsert(
+        recording_id,
+        chapter_id=chapter_ids[1],
+        source_kind="local",
+        source_ref=f"works/{work_id}/chapter2.mp3",
+        duration_seconds=100,
+    )
+    ListeningProgressRepo(db).upsert(
+        "u1",
+        work_id,
+        asset_id,
+        10,
+        duration_seconds=100,
+        client_updated_at="2026-11-23T00:00:00Z",
+    )
+
+    audio = service.effective_audio("u1", work_id)
+    assert audio is not None
+    assert audio["raw_position_seconds"] == 10
+    assert audio["chapter_offset_seconds"] == 100
+    assert audio["position_seconds"] == 110
+    assert audio["source"] == "library"
+
+
+def test_explicit_reading_audio_wins_over_library_progress(tmp_path: Path, db) -> None:
+    settings = _settings(tmp_path)
+    service = ReadingService(db, settings=settings)
+    work_id, _, asset_id = _seed_work(db, total_seconds=300)
+    _seed_text(db, settings, work_id)
+    ListeningProgressRepo(db).upsert(
+        "u1",
+        work_id,
+        asset_id,
+        250,
+        duration_seconds=300,
+        client_updated_at="2026-11-23T00:00:00Z",
+    )
+    service.ingest_audio("u1", work_id, 210.22, captured_at="2026-11-23T01:00:00Z")
+
+    status = service.status("u1", work_id)
+    assert status["audio"]["position_seconds"] == 210.22
+    assert status["audio"]["source"] == "reading_progress"
+
+    plan = service.plan("u1", work_id, direction="to_kindle")
+    assert plan["lpr"] == 200
+    assert plan["audio_seconds"] == 210.22

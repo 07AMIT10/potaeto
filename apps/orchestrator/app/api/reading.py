@@ -638,7 +638,7 @@ async def kindle_sync(
             media_type="application/json",
         )
 
-    audio = service.progress.get(ctx.user_id, resolved_work_id, "audio")
+    audio = service.effective_audio(ctx.user_id, resolved_work_id)
     if audio is None:
         sidecar_url, annotation_url = _sync_urls(
             request, settings, ctx.user_id, resolved_work_id, sidecar_bytes, annotation_bytes
@@ -660,7 +660,7 @@ async def kindle_sync(
         )
 
     kindle_time = _parse_time(captured_at)
-    audio_time = _parse_time(audio.captured_at)
+    audio_time = _parse_time(str(audio["captured_at"])) if audio.get("captured_at") else None
     if kindle_time is not None and audio_time is not None and audio_time < kindle_time:
         sidecar_url, annotation_url = _sync_urls(
             request, settings, ctx.user_id, resolved_work_id, sidecar_bytes, annotation_bytes
@@ -683,7 +683,7 @@ async def kindle_sync(
 
     try:
         mapping = service.map_for(ctx.user_id, resolved_work_id, source=source)
-        target = mapping.audio_to_lpr(audio.position_value)
+        target = mapping.audio_to_lpr(float(audio["position_seconds"]))
     except (LookupError, ValueError):
         return _sync_error(
             409,
@@ -739,14 +739,15 @@ async def kindle_sync(
                 "ok": True,
                 "action": "write",
                 "message": (
-                    f"Audio is at {_clock(audio.position_value)}; move the Kindle to "
+                    f"Audio is at {_clock(float(audio['position_seconds']))}; move the Kindle to "
                     f"lpr {target_lpr} ({target.get('percent', 0):.1f}%)."
                 ),
                 "sidecar_url": sidecar_url,
                 "annotation_url": annotation_url,
                 "lpr": target_lpr,
                 "percent": target.get("percent"),
-                "mapped_audio_seconds": round(float(audio.position_value), 3),
+                "mapped_audio_seconds": round(float(audio["position_seconds"]), 3),
+                "audio_source": audio["source"],
                 "chapter_no": target.get("chapter_no"),
                 "chapter_title": target.get("chapter_title"),
                 "confidence": target.get("confidence"),

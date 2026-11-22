@@ -19,9 +19,11 @@ from typing import Any
 
 from app.db.repositories.library import (
     AssetRepo,
+    ChapterRepo,
     RecordingRepo,
     WorkRepo,
 )
+from app.db.repositories.listening import ProgressRepo as ListeningProgressRepo
 from app.db.repositories.reading import (
     ReadingProgress,
     ReadingProgressRepo,
@@ -96,6 +98,8 @@ class ReadingService:
         self.works = WorkRepo(conn)
         self.recordings = RecordingRepo(conn)
         self.assets = AssetRepo(conn)
+        self.chapters = ChapterRepo(conn)
+        self.listening = ListeningProgressRepo(conn)
         self._anchors_override = manual_anchors
         self._audio_end_override = audio_end_seconds
 
@@ -311,6 +315,96 @@ class ReadingService:
                 best = max(best, float(asset["duration_seconds"] or 0))
         return best
 
+    def _chapter_offset_seconds(self, asset_id: str | None) -> float:
+        """Offset of a chapter-per-file asset inside its recording."""
+        if not asset_id:
+            return 0.0
+        asset = self.assets.get(asset_id)
+        if asset is None or not asset["chapter_id"]:
+            return 0.0
+        chapter = self.chapters.get(str(asset["chapter_id"]))
+        if chapter is None:
+            return 0.0
+        row = self.conn.execute(
+            """
+            SELECT COALESCE(SUM(COALESCE(duration_seconds, 0)), 0) AS offset
+              FROM chapters
+             WHERE recording_id = ? AND chapter_no < ?
+            """,
+            (str(chapter["recording_id"]), int(chapter["chapter_no"])),
+        ).fetchone()
+        offset = float(row["offset"] or 0) if row is not None else 0.0
+        if offset <= 0:
+            offset = float(chapter["start_seconds"] or 0)
+        return max(0.0, offset)
+
+    def effective_audio(
+        self, user_id: str, work_id: str
+    ) -> dict[str, Any] | None:
+        """Return the audio position the return trip should trust.
+
+        An explicit ``reading_progress`` audio row is authoritative (manual or
+        ingested by ``POST /audio``). Otherwise fall back to the phone/library
+        player's ``listening_progress`` row, which is what real playback writes.
+        Chapter-per-file assets are converted from asset-local seconds to
+        book seconds by adding the preceding chapters' durations.
+        """
+        self._work(user_id, work_id)
+        explicit = self.progress.get(user_id, work_id, "audio")
+        duration = self.audio_duration(user_id, work_id)
+        if explicit is not None:
+            percent = explicit.percent
+            if percent is None and duration > 0:
+                percent = _clamp(
+                    explicit.position_value / duration * 100.0, 0.0, 100.0
+                )
+            return {
+                "position_seconds": round(float(explicit.position_value), 3),
+                "raw_position_seconds": round(float(explicit.position_value), 3),
+                "chapter_offset_seconds": 0.0,
+                "duration_seconds": round(duration, 3) if duration > 0 else None,
+                "percent": round(percent, 3) if percent is not None else None,
+                "captured_at": explicit.captured_at,
+                "device_id": explicit.device_id,
+                "asset_id": None,
+                "chapter_id": None,
+                "source": "reading_progress",
+            }
+
+        row = self.listening.latest_for_work(user_id, work_id)
+        if row is None:
+            return None
+        offset = self._chapter_offset_seconds(str(row["asset_id"]))
+        position = max(0.0, float(row["position_seconds"])) + offset
+        timestamp = row["client_updated_at"] or row["updated_at"]
+        parsed = _parse_timestamp(str(timestamp)) if timestamp else None
+        captured_at = (
+            parsed.replace(microsecond=0).isoformat()
+            if parsed is not None
+            else (str(timestamp) if timestamp else None)
+        )
+        row_duration = float(row["duration_seconds"] or 0)
+        effective_duration = duration if duration > 0 else row_duration
+        percent = (
+            _clamp(position / effective_duration * 100.0, 0.0, 100.0)
+            if effective_duration > 0
+            else None
+        )
+        return {
+            "position_seconds": round(position, 3),
+            "raw_position_seconds": round(float(row["position_seconds"]), 3),
+            "chapter_offset_seconds": round(offset, 3),
+            "duration_seconds": (
+                round(effective_duration, 3) if effective_duration > 0 else None
+            ),
+            "percent": round(percent, 3) if percent is not None else None,
+            "captured_at": captured_at,
+            "device_id": row["device_id"],
+            "asset_id": row["asset_id"],
+            "chapter_id": row["chapter_id"],
+            "source": "library",
+        }
+
     def _map(
         self,
         user_id: str,
@@ -520,7 +614,7 @@ class ReadingService:
         work = self._work(user_id, work_id)
         source = self.sources.get(user_id, work_id)
         kindle = self.progress.get(user_id, work_id, "kindle")
-        audio = self.progress.get(user_id, work_id, "audio")
+        audio = self.effective_audio(user_id, work_id)
         duration = self.audio_duration(user_id, work_id)
         text_map = None
         mapping = None
@@ -573,12 +667,16 @@ class ReadingService:
         audio_payload = None
         if audio is not None:
             audio_payload = {
-                "position_seconds": round(audio.position_value, 3),
-                "duration_seconds": round(duration, 3) if duration > 0 else None,
-                "percent": (
-                    round(audio.percent, 3) if audio.percent is not None else None
-                ),
-                "captured_at": audio.captured_at,
+                "position_seconds": audio["position_seconds"],
+                "raw_position_seconds": audio["raw_position_seconds"],
+                "chapter_offset_seconds": audio["chapter_offset_seconds"],
+                "duration_seconds": audio["duration_seconds"],
+                "percent": audio["percent"],
+                "captured_at": audio["captured_at"],
+                "device_id": audio["device_id"],
+                "asset_id": audio["asset_id"],
+                "chapter_id": audio["chapter_id"],
+                "source": audio["source"],
             }
         kindle_payload = None
         if kindle is not None:
@@ -682,12 +780,16 @@ class ReadingService:
         status = self.status(user_id, work_id)
         source = self.sources.get(user_id, work_id)
         kindle = self.progress.get(user_id, work_id, "kindle")
-        audio = self.progress.get(user_id, work_id, "audio")
+        audio = self.effective_audio(user_id, work_id)
         duration = self.audio_duration(user_id, work_id)
 
         if normalized == "auto":
             kindle_time = _parse_timestamp(kindle.captured_at) if kindle else None
-            audio_time = _parse_timestamp(audio.captured_at) if audio else None
+            audio_time = (
+                _parse_timestamp(str(audio["captured_at"]))
+                if audio and audio.get("captured_at")
+                else None
+            )
             if kindle_time is not None and (audio_time is None or kindle_time > audio_time):
                 normalized = "to_audio"
             elif audio_time is not None:
@@ -785,7 +887,9 @@ class ReadingService:
                 "message": str(card.get("message")),
             }
 
-        audio_seconds = audio.position_value if audio is not None else None
+        audio_seconds = (
+            float(audio["position_seconds"]) if audio is not None else None
+        )
         if audio_seconds is None:
             return self._none_plan(
                 "to_kindle",
@@ -793,7 +897,6 @@ class ReadingService:
                 status,
                 reason="no_audio_progress",
             )
-        mapping.audio_to_lpr(audio_seconds)
         sidecar_template, annotation_template, template_error = self._templates()
         payload = patch_payload(
             status["work"],
@@ -915,10 +1018,10 @@ class ReadingService:
         if duration <= 0:
             raise ValueError("no_audio_duration")
         if audio_seconds is None:
-            audio = self.progress.get(user_id, work_id, "audio")
+            audio = self.effective_audio(user_id, work_id)
             if audio is None:
                 raise ValueError("no_audio_progress")
-            audio_seconds = audio.position_value
+            audio_seconds = float(audio["position_seconds"])
         value = max(0.0, float(audio_seconds))
         text_map = self.load_map(source)
         sidecar_template, annotation_template, template_error = self._templates()
@@ -965,7 +1068,7 @@ class ReadingService:
             work_id = str(row["id"])
             source = self.sources.get(user_id, work_id)
             kindle = self.progress.get(user_id, work_id, "kindle")
-            audio = self.progress.get(user_id, work_id, "audio")
+            audio = self.effective_audio(user_id, work_id)
             cards.append(
                 {
                     "id": work_id,
@@ -981,8 +1084,9 @@ class ReadingService:
                         else None
                     ),
                     "audio_seconds": (
-                        round(audio.position_value, 3) if audio else None
+                        audio["position_seconds"] if audio else None
                     ),
+                    "audio_source": audio["source"] if audio else None,
                 }
             )
         return cards
