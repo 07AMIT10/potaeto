@@ -89,6 +89,19 @@ LIBRARY_INSTRUCTION = (
     "position or claim audio is playing."
 )
 
+#: Appended only when the Kindle reading-sync tools are registered.
+READING_INSTRUCTION = (
+    "Reading tools: when the user asks to continue a Kindle book in audio, "
+    "call `reading_play`; it starts the audiobook one paragraph earlier than "
+    "the last Kindle position. When asked where they are, call "
+    "`reading_status`. `reading_sync` plans the return trip; it only returns a "
+    "sidecar payload when explicitly asked and never writes to the Kindle "
+    "itself. If the Kindle has not synced in a day, say the position may be "
+    "stale and include the last-synced time. Never claim audio is playing "
+    "unless the tool returns status queued, and never claim a sidecar was "
+    "written unless a tool returned it."
+)
+
 #: Never let the model narrate an execution it did not observe. The E2E saw a
 #: reply quote a previous turn's ``run_command`` failure with no tool call, no
 #: approval, and no audit row in the current turn.
@@ -187,6 +200,8 @@ def build_system_prompt(
             tools_block += f"{POLESTAR_INSTRUCTION}\n"
         if tool_names and "library_play" in tool_names:
             tools_block += LIBRARY_INSTRUCTION + "\n"
+        if tool_names and "reading_play" in tool_names:
+            tools_block += READING_INSTRUCTION + "\n"
         tools_block += (
             "Only the tools listed in this request exist for you. Do not claim "
             "any other capability, such as scheduling recurring jobs, "

@@ -1,0 +1,292 @@
+"""Agent tools for Kindle <-> audiobook reading sync.
+
+The tools are honest about the two halves: ``reading_play`` only reports
+``queued`` after ``PlaybackService.enqueue`` returns a command id, and
+``reading_sync`` only reports a sidecar when it actually builds one. The agent
+never gets write access to the Kindle; the return payload is for the USB watcher
+or the on-device scriptlet.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from typing import Any
+
+from app.db.repositories.library import WorkRepo
+from app.db.repositories.listening import ProgressRepo as ListeningProgressRepo
+from app.db.repositories.reading import ReadingProgressRepo
+from app.library.playback import NoActivePlayerError, PlaybackService
+from app.reading.service import ReadingService
+
+
+def _error(code: str, message: str, **extra: Any) -> dict[str, Any]:
+    return {"ok": False, "status": code, "error": code, "message": message, **extra}
+
+
+def _capped(value: str | None, limit: int = 240) -> str:
+    text = value or ""
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+class ReadingTools:
+    """Resolve a work, read its sync status, and queue the mapped audio play."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.service = ReadingService(conn)
+        self.works = WorkRepo(conn)
+        self.progress_repo = ReadingProgressRepo(conn)
+        self.listening = ListeningProgressRepo(conn)
+        self.playback = PlaybackService(conn)
+
+    def _resolve_work(
+        self,
+        user_id: str,
+        work_id: str | None,
+        title_query: str | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        if work_id:
+            row = self.works.get(work_id, user_id=user_id)
+            if row is None:
+                return None, _error("work_not_found", "That work is not in the library.")
+            return str(row["id"]), None
+        if title_query and title_query.strip():
+            matches = self.works.list(
+                user_id=user_id, q=title_query.strip(), limit=5
+            )
+            if not matches:
+                return None, _error("work_not_found", "No library work matches that title.")
+            wanted = title_query.strip().casefold()
+            exact = [
+                row
+                for row in matches
+                if str(row["title"]).casefold() == wanted
+                or wanted in str(row["title"]).casefold()
+            ]
+            if len(exact) == 1:
+                return str(exact[0]["id"]), None
+            if len(exact) > 1:
+                return None, _error(
+                    "ambiguous",
+                    "More than one work matches; ask which one.",
+                    matches=[
+                        {"id": str(row["id"]), "title": row["title"]}
+                        for row in exact[:3]
+                    ],
+                )
+            if len(matches) == 1:
+                return str(matches[0]["id"]), None
+            return None, _error(
+                "ambiguous",
+                "More than one work matches; ask which one.",
+                matches=[
+                    {"id": str(row["id"]), "title": row["title"]}
+                    for row in matches[:3]
+                ],
+            )
+
+        latest = self.progress_repo.latest_work_id(user_id)
+        if latest:
+            return latest, None
+        state = self.playback.state(user_id)
+        work = state.get("work")
+        if work:
+            return str(work["id"]), None
+        recent = self.listening.recent(user_id, limit=1)
+        if recent:
+            return str(recent[0]["work_id"]), None
+        return None, _error("no_target", "There is no current reading or audiobook.")
+
+    # -- tools ----------------------------------------------------------
+
+    def reading_status(
+        self,
+        user_id: str,
+        work_id: str | None = None,
+        title_query: str | None = None,
+    ) -> dict[str, Any]:
+        """Where the Kindle and audiobook are, and what the next play would do."""
+        resolved, error = self._resolve_work(user_id, work_id, title_query)
+        if error:
+            return error
+        try:
+            status = self.service.status(user_id, str(resolved))
+        except LookupError:
+            return _error("work_not_found", "That work is not in the library.")
+        mapped = status.get("mapped") or {}
+        return {
+            "ok": True,
+            "work": status["work"],
+            "has_text": status["has_text"],
+            "text_format": (status.get("text") or {}).get("format"),
+            "kindle": status.get("kindle"),
+            "audio": status.get("audio"),
+            "mapped": (
+                {
+                    "audio_seconds": mapped.get("audio_seconds"),
+                    "mapped_audio_seconds": mapped.get("mapped_audio_seconds"),
+                    "recall_seconds": mapped.get("recall_seconds"),
+                    "chapter_no": mapped.get("chapter_no"),
+                    "chapter_title": mapped.get("chapter_title"),
+                    "percent": mapped.get("percent"),
+                    "narrated": mapped.get("narrated"),
+                    "confidence": mapped.get("confidence"),
+                    "method": mapped.get("method"),
+                    "paragraph": _capped(mapped.get("paragraph_text")),
+                    "reason": mapped.get("reason"),
+                }
+                if mapped
+                else None
+            ),
+            "stale": status.get("stale"),
+            "last_synced_at": status.get("last_synced_at"),
+            "confidence": status.get("confidence"),
+            "message": status.get("message"),
+        }
+
+    def reading_play(
+        self,
+        user_id: str,
+        work_id: str | None = None,
+        title_query: str | None = None,
+        recall: bool = True,
+    ) -> dict[str, Any]:
+        """Start the audiobook one paragraph before the Kindle position."""
+        resolved, error = self._resolve_work(user_id, work_id, title_query)
+        if error:
+            return error
+        try:
+            plan = self.service.plan(user_id, str(resolved), direction="to_audio")
+        except LookupError:
+            return _error("work_not_found", "That work is not in the library.")
+        except ValueError as exc:
+            return _error("invalid_argument", str(exc))
+
+        if plan.get("action") != "play_audio":
+            reason = str(plan.get("reason") or plan.get("status") or "no_audio")
+            status = {
+                "not_narrated": "not_narrated",
+                "no_audio": "no_audio",
+                "no_audio_window": "no_audio",
+                "no_audio_duration": "no_audio",
+                "no_kindle_progress": "no_kindle_progress",
+                "no_text_source": "no_text",
+            }.get(reason, reason)
+            return {
+                "ok": False,
+                "status": status,
+                "error": status,
+                "work": plan.get("work"),
+                "message": plan.get("message"),
+                "confidence": plan.get("confidence"),
+            }
+
+        if not self.playback.active(user_id):
+            return {
+                "ok": False,
+                "status": "no_active_player",
+                "error": "no_active_player",
+                "work": plan.get("work"),
+                "message": "No audiobook player is connected right now.",
+            }
+        audio_seconds = float(plan["audio_seconds"])
+        if not recall:
+            audio_seconds = float(plan.get("mapped_audio_seconds") or audio_seconds)
+        try:
+            target = self.playback.enqueue(
+                "play",
+                user_id,
+                work_id=str(resolved),
+                position_seconds=audio_seconds,
+                resume=False,
+                issued_by="agent",
+            )
+        except NoActivePlayerError:
+            return _error("no_active_player", "No audiobook player is connected.")
+        except LookupError:
+            return _error("work_not_found", "That work is not in the library.")
+        except ValueError as exc:
+            return _error("invalid_request", str(exc))
+        return {
+            "ok": True,
+            "status": "queued",
+            "command_id": target.get("command_id"),
+            "work": plan.get("work"),
+            "audio_seconds": round(audio_seconds, 3),
+            "mapped_audio_seconds": plan.get("mapped_audio_seconds"),
+            "recall_seconds": plan.get("recall_seconds") if recall else 0.0,
+            "chapter_title": plan.get("chapter_title"),
+            "mapped_from": "kindle",
+            "confidence": plan.get("confidence"),
+            "message": (
+                f"Queued {plan.get('work', {}).get('title', 'the book')} at "
+                f"{plan.get('chapter_title') or 'the mapped chapter'}, one paragraph "
+                "earlier."
+            ),
+        }
+
+    def reading_sync(
+        self,
+        user_id: str,
+        work_id: str | None = None,
+        title_query: str | None = None,
+        direction: str = "auto",
+        include_payload: bool = False,
+    ) -> dict[str, Any]:
+        """Plan the return trip; only include a sidecar when explicitly asked."""
+        resolved, error = self._resolve_work(user_id, work_id, title_query)
+        if error:
+            return error
+        try:
+            plan = self.service.plan(user_id, str(resolved), direction=direction)
+        except LookupError:
+            return _error("work_not_found", "That work is not in the library.")
+        except ValueError as exc:
+            return _error("invalid_argument", str(exc))
+
+        result = {
+            "ok": bool(plan.get("ok")),
+            "direction": plan.get("direction"),
+            "action": plan.get("action"),
+            "status": plan.get("status"),
+            "work": plan.get("work"),
+            "audio_seconds": plan.get("audio_seconds"),
+            "mapped_audio_seconds": plan.get("mapped_audio_seconds"),
+            "recall_seconds": plan.get("recall_seconds"),
+            "lpr": plan.get("lpr"),
+            "percent": plan.get("percent"),
+            "chapter_title": plan.get("chapter_title"),
+            "chapter_fraction": plan.get("chapter_fraction"),
+            "paragraph": _capped(plan.get("paragraph_text")),
+            "confidence": plan.get("confidence"),
+            "mapping_method": plan.get("mapping_method"),
+            "needs_template": plan.get("needs_template"),
+            "message": plan.get("message"),
+        }
+        if plan.get("action") == "write_kindle" and include_payload:
+            try:
+                payload = self.service.to_kindle(user_id, str(resolved))
+            except (LookupError, ValueError) as exc:
+                result["payload_error"] = str(exc)
+            else:
+                result["payload"] = {
+                    "lpr": payload.get("lpr"),
+                    "percent": payload.get("percent"),
+                    "sidecar_b64": payload.get("sidecar_b64"),
+                    "annotation": payload.get("annotation"),
+                    "applied": False,
+                    "message": payload.get("message"),
+                }
+        elif plan.get("action") == "write_kindle":
+            result["message"] = (
+                str(plan.get("message") or "")
+                + " Plug the Kindle in (or run PoSync) to apply it; no sidecar was written."
+            )
+        return result
+
+    def as_tool_map(self) -> dict[str, Any]:
+        return {
+            "reading_status": self.reading_status,
+            "reading_play": self.reading_play,
+            "reading_sync": self.reading_sync,
+        }
