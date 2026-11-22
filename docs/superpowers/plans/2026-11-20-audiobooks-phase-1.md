@@ -277,12 +277,12 @@ git commit -m "feat(library): add audiobook foundations and schema"
 - Resume resolution: explicit `position_seconds` → `progress.position_seconds` → chapter start.
 - Command TTL 60 s; `no_active_player` when heartbeat older than 90 s.
 
-- [ ] **Step 1: Write failing tests** for state upsert, resume resolution, chapter navigation, command expiry, ack idempotency, progress LWW guard.
-- [ ] **Step 2: RED.**
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: GREEN.**
-- [ ] **Step 5: Full suite.**
-- [ ] **Step 6: Commit** `feat(library): add player state and command queue`.
+- [x] **Step 1: Write failing tests** for state upsert, resume resolution, chapter navigation, command expiry, ack idempotency, progress LWW guard.
+- [x] **Step 2: RED.**
+- [x] **Step 3: Implement.**
+- [x] **Step 4: GREEN.**
+- [x] **Step 5: Full suite.**
+- [x] **Step 6: Commit** `feat(library): add player state and command queue`.
 
 ---
 
@@ -294,12 +294,12 @@ git commit -m "feat(library): add audiobook foundations and schema"
 
 **Interfaces:** `LibraryTools(...).as_tool_map()` returning the 7 tools from the spec; each returns `{ok, ...}`; playback tools enqueue exactly one command; no `requires_approval`.
 
-- [ ] **Step 1: Write failing tests** for registration, one-command-per-call, `no_active_player` honesty, read-only search, job-runner exclusion.
-- [ ] **Step 2: RED.**
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: GREEN.**
-- [ ] **Step 5: Full suite.**
-- [ ] **Step 6: Commit** `feat(library): add audiobook agent tools`.
+- [x] **Step 1: Write failing tests** for registration, one-command-per-call, `no_active_player` honesty, read-only search, job-runner exclusion.
+- [x] **Step 2: RED.**
+- [x] **Step 3: Implement.**
+- [x] **Step 4: GREEN.**
+- [x] **Step 5: Full suite.**
+- [x] **Step 6: Commit** `feat(library): add audiobook agent tools`.
 
 ---
 
@@ -313,13 +313,32 @@ git commit -m "feat(library): add audiobook foundations and schema"
 
 **Interfaces:** reuse `CoreProvider`/`CoreClient`; static export (query params, no dynamic segments); one `<audio>` element; Media Session; 10 s progress throttle + flush on pause/hide.
 
-- [ ] **Step 1: Write failing Vitest tests** for API normalization, player next/prev, resume-vs-restart, ticket URL construction, empty/error states.
-- [ ] **Step 2: RED.**
-- [ ] **Step 3: Implement.**
-- [ ] **Step 4: GREEN** (`npm test`, `npm run lint`, `npm run build`).
-- [ ] **Step 5: Commit** `feat(library): add audiobook PWA UI`.
+- [x] **Step 1: Write failing Vitest tests** for API normalization, player next/prev, resume-vs-restart, ticket URL construction, empty/error states.
+- [x] **Step 2: RED.**
+- [x] **Step 3: Implement.**
+- [x] **Step 4: GREEN** (`npm test`, `npm run lint`, `npm run build`).
+- [x] **Step 5: Commit** `feat(library): add audiobook PWA UI`.
 
 ---
+
+
+## Implementation notes (2026-11-23, integration/audiobooks)
+
+- Tasks 7/8 and the Task 9 frontend are implemented on the integration branch.
+- Player commands are delivered by polling `GET /v1/library/player/commands`
+  every 2 s (no SSE command stream in Phase 1); expiry is enforced server-side
+  before each poll.
+- Task 8 ships the seven spec tools plus `library_seek` and
+  `library_set_speed`; the queue and UI already supported both, so the wrappers
+  are thin. Playback tools remain unapproved and are excluded from read-only
+  background-task profiles.
+- The player bridge lives in `PlaybackCommandBridge` and is mounted by
+  `PlayerProvider`; `/library` uses the full player shell, and the chat page
+  mounts a `renderPlayers={false}` provider so "play my book" works from
+  `Ask Po` without rendering a second mini player.
+- Actual Task 9 filenames differ slightly from the sketch: player mapping lives
+  in `src/lib/library/playback.ts` and the player hook in
+  `src/components/library/useLibraryPlayback.ts`.
 
 ### Task 10: Additive integration, deploy, E2E
 
