@@ -59,7 +59,7 @@ export function JourneyTimeline({ events, goals }: JourneyTimelineProps) {
               </div>
               <p className="mt-1 text-sm text-[var(--foreground)]">{event.note}</p>
               <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--muted)]">
-                {event.metric && (
+                {(event.metric || event.delta !== 1) && (
                   <span className="rounded-full bg-[var(--card-border)] px-2 py-0.5">
                     {formatDelta(event.delta, event.metric)}
                   </span>
