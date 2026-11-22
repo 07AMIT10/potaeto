@@ -10,7 +10,10 @@ import type { PlayRequest } from '@/lib/audio/types';
 import type { Chapter } from './types';
 
 export interface LibraryPlaybackRequest {
+  /** Asset to start with: the requested chapter's file, or the work asset. */
   assetId: string;
+  /** Work id, so the UI can tell which book the player is showing. */
+  workId?: string;
   /** Same-origin M4B or HLS playlist URL from the ticket endpoint. */
   url: string;
   title: string;
@@ -26,6 +29,8 @@ export function toPlayRequest(request: LibraryPlaybackRequest): PlayRequest {
   return {
     url: request.url,
     mediaId: request.assetId,
+    assetId: request.assetId,
+    ...(request.workId ? { workId: request.workId } : {}),
     title: request.title,
     artist: request.author ?? 'Unknown author',
     durationMs: Math.round(request.durationSeconds * 1000),
@@ -36,6 +41,7 @@ export function toPlayRequest(request: LibraryPlaybackRequest): PlayRequest {
       title: chapter.title,
       startMs: Math.round(chapter.startSeconds * 1000),
       endMs: Math.round(chapter.endSeconds * 1000),
+      assetId: chapter.assetId ?? null,
     })),
   };
 }

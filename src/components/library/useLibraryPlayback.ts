@@ -14,6 +14,7 @@
  */
 
 import { usePlayer } from '@/components/library/PlayerProvider';
+import type { Book, Chapter, PlayerState } from '@/lib/audio/types';
 import type { LibraryPlaybackRequest } from '@/lib/library/playback';
 import { toPlayRequest } from '@/lib/library/playback';
 
@@ -23,6 +24,15 @@ export interface LibraryPlayback {
   /** True once the provider (and therefore an engine) is mounted. */
   available: true;
   play: (request: LibraryPlaybackRequest) => Promise<void>;
+  /** Jump to a chapter in the currently loaded book. */
+  playChapter: (index: number) => void;
+  state: PlayerState;
+  book: Book | null;
+  chapters: Chapter[];
+  chapterIndex: number;
+  chapter: Chapter | null;
+  /** Work id of the loaded recording, when the request carried one. */
+  workId: string | null;
 }
 
 export function useLibraryPlayback(): LibraryPlayback {
@@ -32,5 +42,15 @@ export function useLibraryPlayback(): LibraryPlayback {
     await player.play(toPlayRequest(request));
   };
 
-  return { available: true, play };
+  return {
+    available: true,
+    play,
+    playChapter: player.playChapter,
+    state: player.state,
+    book: player.book,
+    chapters: player.chapters,
+    chapterIndex: player.chapterIndex,
+    chapter: player.chapter,
+    workId: player.store.getRequest()?.workId ?? null,
+  };
 }

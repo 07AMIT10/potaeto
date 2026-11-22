@@ -21,6 +21,11 @@ export interface Chapter {
   startMs: number;
   /** Optional; derived from the next chapter's start (or the duration). */
   endMs?: number;
+  /**
+   * Asset backing this chapter. Chapter-per-file books use a distinct asset per
+   * chapter (all `startMs` are typically 0); single-file books leave it null.
+   */
+  assetId?: string | null;
 }
 
 /** Metadata needed to render the mini player and the full player sheet. */
@@ -60,6 +65,13 @@ export interface PlayerState {
 export interface PlayRequest {
   url: string;
   mediaId: string;
+  /**
+   * Asset currently loaded. For chapter-per-file books this changes as
+   * playback advances; `mediaId` mirrors it for progress and Media Session.
+   */
+  assetId?: string | null;
+  /** Work owning the recording, used to scope UI state across chapters. */
+  workId?: string;
   title: string;
   artist: string;
   artworkUrl?: string;
@@ -120,7 +132,12 @@ export function withChapterBounds(
     const endMs =
       chapter.endMs ??
       (next ? next.startMs : durationMs > chapter.startMs ? durationMs : undefined);
-    return { title: chapter.title, startMs: chapter.startMs, ...(endMs !== undefined ? { endMs } : {}) };
+    return {
+      title: chapter.title,
+      startMs: chapter.startMs,
+      ...(endMs !== undefined ? { endMs } : {}),
+      ...(chapter.assetId !== undefined ? { assetId: chapter.assetId } : {}),
+    };
   });
 }
 

@@ -1,7 +1,8 @@
 'use client';
 
-import type { ReactNode } from 'react';
+import { useCallback, useMemo, type ReactNode } from 'react';
 import { useCore } from '@/components/providers/CoreProvider';
+import { LibraryApi } from '@/lib/library/api';
 import { PlayerProvider } from './PlayerProvider';
 
 /**
@@ -11,8 +12,24 @@ import { PlayerProvider } from './PlayerProvider';
  * library, a book, and the add screen never tears down the audio engine or the
  * mini player. The native Android service keeps playing independently; this
  * shell only keeps the React store and UI attached.
+ *
+ * Chapter-per-MP3 books need a URL per chapter. The shell owns one `LibraryApi`
+ * built from the shared `CoreClient` and resolves each chapter asset's ticket
+ * lazily when the player advances. Multi-file assets are MP3s; the `m4b` ticket
+ * endpoint serves the original file with its own MIME type, so it is the right
+ * call for both formats.
  */
 export function LibraryShell({ children }: { children: ReactNode }) {
   const { client } = useCore();
-  return <PlayerProvider progressClient={client}>{children}</PlayerProvider>;
+  const api = useMemo(() => new LibraryApi(client), [client]);
+  const resolveChapterUrl = useCallback(
+    (assetId: string) => api.getTicket(assetId, 'm4b').then((ticket) => ticket.url),
+    [api],
+  );
+
+  return (
+    <PlayerProvider progressClient={client} resolveChapterUrl={resolveChapterUrl}>
+      {children}
+    </PlayerProvider>
+  );
 }

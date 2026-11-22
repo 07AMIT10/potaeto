@@ -84,6 +84,7 @@ export function normalizeChapter(raw: unknown): Chapter {
     startSeconds: num(row.start_seconds),
     endSeconds: num(row.end_seconds),
     durationSeconds: num(row.duration_seconds),
+    assetId: str(row.asset_id),
   };
 }
 

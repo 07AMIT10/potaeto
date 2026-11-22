@@ -13,7 +13,7 @@ import {
 import type { CoreClient } from '@/lib/core/client';
 import { createProgressSink, type ProgressSink } from '@/lib/audio/progress';
 import { PlayerStore, type SleepTimerState } from '@/lib/audio/store';
-import { chapterIndexAt, type Book, type Chapter, type PlayRequest, type PlayerState } from '@/lib/audio/types';
+import { type Book, type Chapter, type PlayRequest, type PlayerState } from '@/lib/audio/types';
 import { MiniPlayer } from './MiniPlayer';
 import { PlayerSheet } from './PlayerSheet';
 
@@ -24,6 +24,11 @@ export interface PlayerProviderProps {
   /** Pre-built sink (tests, or a caller that already owns one). */
   progress?: ProgressSink | null;
   onBookmark?: (positionMs: number) => void;
+  /**
+   * Resolve a chapter asset's ticket URL. Chapter-per-file books need this to
+   * advance between files; single-file playback works without it.
+   */
+  resolveChapterUrl?: (assetId: string) => Promise<string>;
   /** Inject a store (tests and Storybook-like harnesses). */
   store?: PlayerStore;
   /** Disable the built-in mini player + sheet for embedded use. */
@@ -73,6 +78,7 @@ export function PlayerProvider({
   progressClient,
   progress,
   onBookmark,
+  resolveChapterUrl,
   store: injectedStore,
   renderPlayers = true,
 }: PlayerProviderProps) {
@@ -81,6 +87,7 @@ export function PlayerProvider({
     return new PlayerStore({
       progress: progress ?? (progressClient ? createProgressSink(progressClient) : null),
       onBookmark: (bookmark) => onBookmark?.(bookmark.positionMs),
+      ...(resolveChapterUrl ? { resolveChapterUrl } : {}),
     });
   });
 
@@ -96,7 +103,7 @@ export function PlayerProvider({
   const sleep = useSyncExternalStore(store.subscribeSleep, store.getSleepTimer, store.getSleepTimer);
 
   const chapters = store.getChapters();
-  const chapterIndex = chapterIndexAt(chapters, state.positionMs);
+  const chapterIndex = store.getChapterIndex();
   const book = store.getBook();
 
   const openSheet = useCallback(() => setSheetOpen(true), []);
@@ -150,8 +157,7 @@ export function PlayerProvider({
   }, [store]);
   const playChapter = useCallback(
     (index: number) => {
-      const chapter = store.getChapters()[index];
-      if (chapter) void store.seek(chapter.startMs);
+      void store.playChapter(index);
     },
     [store],
   );

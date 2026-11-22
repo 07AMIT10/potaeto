@@ -91,7 +91,7 @@ def _recording(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _chapter(row: sqlite3.Row) -> dict[str, Any]:
+def _chapter(row: sqlite3.Row, asset_id: str | None = None) -> dict[str, Any]:
     return {
         "id": row["id"],
         "chapter_no": row["chapter_no"],
@@ -99,6 +99,9 @@ def _chapter(row: sqlite3.Row) -> dict[str, Any]:
         "start_seconds": row["start_seconds"],
         "end_seconds": row["end_seconds"],
         "duration_seconds": row["duration_seconds"],
+        # Chapter-per-file books store one asset per chapter; single-file books
+        # keep this ``null`` and rely on the work-level ``asset_id``.
+        "asset_id": asset_id,
     }
 
 
@@ -176,6 +179,29 @@ def _recording_asset(db, recording_id: str | None) -> sqlite3.Row | None:
     )
 
 
+def _chapter_asset_map(db, recording_id: str | None) -> dict[str, str]:
+    """Ready chapter-backed assets for a recording, keyed by chapter id.
+
+    A chapter-per-file book has one asset per chapter; a single-file book has a
+    recording-level asset (``chapter_id IS NULL``) instead, which is deliberately
+    excluded so its chapters keep ``asset_id: null``.
+    """
+    if not recording_id:
+        return {}
+    assets = AssetRepo(db).list_for_recording(recording_id)
+    # A recording-level asset means the work is a single file; the player uses
+    # the work-level `asset_id` and every chapter keeps its asset null.
+    if any(asset["chapter_id"] is None for asset in assets):
+        return {}
+    mapping: dict[str, str] = {}
+    for asset in assets:
+        chapter_id = asset["chapter_id"]
+        if chapter_id is None or str(asset["status"]) != "ready":
+            continue
+        mapping.setdefault(str(chapter_id), str(asset["id"]))
+    return mapping
+
+
 def _variant_availability(db, asset: sqlite3.Row | None) -> dict[str, bool]:
     if asset is None:
         return {"m4b": False, "hls": False}
@@ -227,10 +253,13 @@ def get_work(
     chapters = ChapterRepo(db).list_for_recording(selected) if selected else []
     progress = ProgressRepo(db).latest_for_work(auth.user_id, work_id)
     asset = _recording_asset(db, selected)
+    chapter_assets = _chapter_asset_map(db, selected)
     return {
         "work": _work(work),
         "recordings": [_recording(row) for row in recordings],
-        "chapters": [_chapter(row) for row in chapters],
+        "chapters": [
+            _chapter(row, chapter_assets.get(str(row["id"]))) for row in chapters
+        ],
         "asset_id": str(asset["id"]) if asset is not None else None,
         "variants": _variant_availability(db, asset),
         "progress": _progress(progress) if progress else None,
@@ -276,7 +305,10 @@ def list_chapters(
     recordings = RecordingRepo(db).list_for_work(work_id)
     selected = recording_id or (recordings[0]["id"] if recordings else None)
     rows = ChapterRepo(db).list_for_recording(selected) if selected else []
-    return {"chapters": [_chapter(row) for row in rows]}
+    chapter_assets = _chapter_asset_map(db, selected)
+    return {
+        "chapters": [_chapter(row, chapter_assets.get(str(row["id"]))) for row in rows]
+    }
 
 
 @router.get("/works/{work_id}/progress")

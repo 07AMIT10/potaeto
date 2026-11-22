@@ -42,6 +42,11 @@ export interface Chapter {
   startSeconds: number;
   endSeconds: number;
   durationSeconds: number;
+  /**
+   * Playable asset for this chapter, when the core stores one file per
+   * chapter. Null for single-file recordings, which use the work asset.
+   */
+  assetId?: string | null;
 }
 
 /** A recording (an edition) belonging to a work. */

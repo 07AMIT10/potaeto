@@ -15,6 +15,8 @@ import type { Bookmark, WorkDetail as WorkDetailData } from '@/lib/library/types
 
 export interface PlayOptions {
   chapterId?: string;
+  /** Chapter asset to start; overrides the work-level asset when set. */
+  assetId?: string | null;
   /** Explicit start position; defaults to saved progress (or the chapter start). */
   positionSeconds?: number;
 }
@@ -30,6 +32,8 @@ export interface WorkDetailProps {
   playError?: string | null;
   /** False when the native/web player bridge is unavailable. */
   playerAvailable?: boolean;
+  /** Chapter index the player is currently on for this work, if any. */
+  currentChapterIndex?: number | null;
   bookmarks?: Bookmark[];
   bookmarksLoading?: boolean;
   onAddBookmark?: () => void | Promise<void>;
@@ -78,6 +82,7 @@ export function WorkDetail({
   playBusy = false,
   playError = null,
   playerAvailable = true,
+  currentChapterIndex = null,
   bookmarks = [],
   bookmarksLoading = false,
   onAddBookmark,
@@ -121,6 +126,8 @@ export function WorkDetail({
   const primaryLabel = resumeLabel(position, duration, finished);
   const chapterCount = work.chapters.length || work.chapterCount;
   const canPlay = Boolean(onPlay) && playerAvailable;
+  const nowPlayingChapter =
+    currentChapterIndex !== null ? work.chapters[currentChapterIndex] ?? null : null;
 
   const play = (options?: PlayOptions) => {
     if (!canPlay || playBusy) return;
@@ -208,6 +215,14 @@ export function WorkDetail({
               </div>
             )}
 
+            {nowPlayingChapter && (
+              <p className="mt-2 text-xs font-medium text-potato-600" role="status">
+                Now playing ·{' '}
+                {nowPlayingChapter.chapterNo ? `${nowPlayingChapter.chapterNo}. ` : ''}
+                {nowPlayingChapter.title}
+              </p>
+            )}
+
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -290,7 +305,13 @@ export function WorkDetail({
                       <button
                         type="button"
                         className="text-[11px] font-medium text-potato-600 hover:underline"
-                        onClick={() => play({ positionSeconds: bookmark.positionSeconds })}
+                        onClick={() =>
+                          play({
+                            chapterId: bookmark.chapterId ?? undefined,
+                            assetId: bookmark.assetId,
+                            positionSeconds: bookmark.positionSeconds,
+                          })
+                        }
                         disabled={!canPlay}
                       >
                         Play
@@ -334,11 +355,14 @@ export function WorkDetail({
           </p>
         ) : (
           <ol className="divide-y divide-[var(--card-border)]">
-            {work.chapters.map((chapter) => {
+            {work.chapters.map((chapter, index) => {
               const active =
-                progress?.positionSeconds !== undefined &&
-                progress.positionSeconds >= chapter.startSeconds &&
-                (chapter.endSeconds <= 0 || progress.positionSeconds < chapter.endSeconds);
+                currentChapterIndex !== null
+                  ? index === currentChapterIndex
+                  : progress?.positionSeconds !== undefined &&
+                    progress.positionSeconds >= chapter.startSeconds &&
+                    (chapter.endSeconds <= 0 ||
+                      progress.positionSeconds < chapter.endSeconds);
               return (
                 <li key={chapter.id}>
                   <button
@@ -346,8 +370,13 @@ export function WorkDetail({
                     className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-potato-500/5 sm:px-5 ${
                       active ? 'bg-potato-500/5' : ''
                     }`}
+                    aria-current={active ? 'true' : undefined}
                     onClick={() =>
-                      play({ chapterId: chapter.id, positionSeconds: chapter.startSeconds })
+                      play({
+                        chapterId: chapter.id,
+                        assetId: chapter.assetId ?? null,
+                        positionSeconds: chapter.startSeconds,
+                      })
                     }
                     disabled={!canPlay || playBusy}
                   >

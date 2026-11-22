@@ -20,8 +20,6 @@ import {
   clampPosition,
   clampRate,
   idlePlayerState,
-  nextChapterStart,
-  previousChapterStart,
   withChapterBounds,
   INITIAL_PLAYER_STATE,
   type AudioEngine,
@@ -67,9 +65,46 @@ export interface PlayerStoreOptions {
   storage?: StorageLike | null;
   localIntervalMs?: number;
   serverIntervalMs?: number;
+  /**
+   * Resolve a playable ticket URL for another chapter asset. Required for
+   * chapter-per-file books; without it the store can only seek within the file
+   * it already loaded.
+   */
+  resolveChapterUrl?: (assetId: string) => Promise<string>;
 }
 
 type Listener = () => void;
+
+/**
+ * `true` when the chapter list points at more than one asset, i.e. the book is
+ * stored as one file per chapter. Single-file books return `false` even when
+ * every chapter nominally repeats the work asset id.
+ */
+export function bookUsesChapterAssets(
+  chapters: Chapter[],
+  primaryAssetId?: string | null,
+): boolean {
+  const ids = new Set<string>();
+  for (const chapter of chapters) {
+    const assetId = chapter.assetId ?? primaryAssetId ?? null;
+    if (assetId) ids.add(assetId);
+  }
+  return ids.size > 1;
+}
+
+/** Length of one chapter inside its own asset, used when loading a new file. */
+function chapterAssetDurationMs(
+  chapters: Chapter[],
+  index: number,
+  fallbackMs: number,
+): number {
+  const chapter = chapters[index];
+  if (!chapter) return fallbackMs;
+  const end = chapterEndMs(chapters, index, fallbackMs);
+  if (end === null) return fallbackMs;
+  const length = end - chapter.startMs;
+  return length > 0 ? length : fallbackMs;
+}
 
 function defaultStorage(): StorageLike | null {
   if (typeof window === 'undefined') return null;
@@ -149,11 +184,19 @@ export class PlayerStore {
   private readonly localIntervalMs: number;
   private readonly serverIntervalMs: number;
   private readonly onBookmark: ((bookmark: Bookmark) => void) | null;
+  private readonly resolveChapterUrl: ((assetId: string) => Promise<string>) | null;
 
   private state: PlayerState = idlePlayerState();
   private coarseSnapshot: PlayerState = idlePlayerState();
   private positionSnapshot = 0;
   private request: PlayRequest | null = lastKnownRequest;
+  /**
+   * Explicit chapter cursor for chapter-per-file books. Position-based lookup
+   * fails there because every chapter starts at 0 ms, so the store tracks the
+   * loaded asset's chapter directly. `null` means "derive from position".
+   */
+  private chapterIndexOverride: number | null = null;
+  private chapterSwitch: Promise<PlayerState> | null = null;
 
   private readonly coarseListeners = new Set<Listener>();
   private readonly positionListeners = new Set<Listener>();
@@ -193,11 +236,15 @@ export class PlayerStore {
     this.localIntervalMs = options.localIntervalMs ?? LOCAL_PROGRESS_INTERVAL_MS;
     this.serverIntervalMs = options.serverIntervalMs ?? SERVER_PROGRESS_INTERVAL_MS;
     this.onBookmark = options.onBookmark ?? null;
+    this.resolveChapterUrl = options.resolveChapterUrl ?? null;
 
     this.engineUnsub = this.engine
       ? this.engine.onState((state) => this.applyEngineState(state))
       : null;
-    if (this.request) this.loadBookmarksFromStorage(this.request.mediaId);
+    if (this.request) {
+      this.chapterIndexOverride = this.resolveInitialChapterIndex(this.request);
+      this.loadBookmarksFromStorage(this.request.mediaId);
+    }
     this.bindLifecycle();
   }
 
@@ -282,6 +329,7 @@ export class PlayerStore {
   }
 
   getChapterIndex(): number {
+    if (this.chapterIndexOverride !== null) return this.chapterIndexOverride;
     return chapterIndexAt(this.getChapters(), this.positionSnapshot);
   }
 
@@ -319,6 +367,7 @@ export class PlayerStore {
 
     this.request = normalized;
     lastKnownRequest = normalized;
+    this.chapterIndexOverride = this.resolveInitialChapterIndex(normalized);
     this.lastPersistedPosition = startPositionMs;
     this.lastLocalSaveAt = this.now();
     this.lastServerSaveAt = this.now();
@@ -388,20 +437,47 @@ export class PlayerStore {
 
   async nextChapter(): Promise<PlayerState> {
     const chapters = this.getChapters();
-    const start = nextChapterStart(chapters, this.getChapterIndex());
-    if (start === null) return this.state;
-    return this.seek(start);
+    const index = this.getChapterIndex();
+    if (index < 0 || index + 1 >= chapters.length) return this.state;
+    return this.playChapter(index + 1);
   }
 
   async previousChapter(): Promise<PlayerState> {
     const chapters = this.getChapters();
-    const start = previousChapterStart(
-      chapters,
-      this.getChapterIndex(),
-      this.positionSnapshot,
-    );
-    if (start === null) return this.state;
-    return this.seek(start);
+    const index = this.getChapterIndex();
+    const current = chapters[index];
+    if (!current) return this.state;
+
+    const multiAsset = this.usesChapterAssets(chapters);
+    const chapterStart = multiAsset ? 0 : current.startMs;
+    // Restart the current chapter when the listener is already inside it.
+    if (this.positionSnapshot - chapterStart > 3000 || index <= 0) {
+      if (multiAsset) return this.playChapter(index);
+      return this.seek(current.startMs);
+    }
+    return this.playChapter(index - 1);
+  }
+
+  /**
+   * Jump to a chapter by index. Chapter-per-file books resolve and load that
+   * chapter's asset; single-file books seek within the loaded file.
+   */
+  async playChapter(
+    index: number,
+    options: { autoplay?: boolean } = {},
+  ): Promise<PlayerState> {
+    const chapters = this.getChapters();
+    const chapter = chapters[index];
+    const request = this.request;
+    if (!chapter || !request) return this.state;
+
+    const targetAsset = chapter.assetId ?? null;
+    const currentAsset = request.assetId ?? request.mediaId ?? null;
+    if (targetAsset && targetAsset !== currentAsset) {
+      return this.switchToChapter(index, options.autoplay ?? true);
+    }
+    if (this.usesChapterAssets(chapters)) this.chapterIndexOverride = index;
+    return this.seek(chapter.startMs);
   }
 
   // ---------------------------------------------------------------------------
@@ -429,7 +505,7 @@ export class PlayerStore {
       // Without chapters, the end of the book is the only boundary.
       this.sleepChapterIndex = 0;
     } else {
-      this.sleepChapterIndex = Math.max(0, chapterIndexAt(chapters, this.positionSnapshot));
+      this.sleepChapterIndex = Math.max(0, this.getChapterIndex());
     }
     this.emitSleep();
   }
@@ -541,6 +617,153 @@ export class PlayerStore {
 
     this.evaluateSleep(prev, next);
     this.trackProgress(prev, next);
+    this.maybeAdvanceChapter(prev, next);
+  }
+
+  /** `true` when the book is stored as one asset per chapter. */
+  private usesChapterAssets(chapters?: Chapter[]): boolean {
+    const request = this.request;
+    return bookUsesChapterAssets(
+      chapters ?? this.getChapters(),
+      request?.assetId ?? request?.mediaId ?? null,
+    );
+  }
+
+  /**
+   * Initial chapter cursor after `load`. Multi-asset books resolve the chapter
+   * from the requested asset id (every chapter starts at 0 ms); everything
+   * else keeps the position-derived index.
+   */
+  private resolveInitialChapterIndex(request: PlayRequest): number | null {
+    const chapters = request.chapters;
+    if (chapters.length === 0) return null;
+    const primary = request.assetId ?? request.mediaId ?? null;
+    if (!bookUsesChapterAssets(chapters, primary)) return null;
+    if (request.assetId) {
+      const found = chapters.findIndex((chapter) => chapter.assetId === request.assetId);
+      if (found >= 0) return found;
+    }
+    const byPosition = chapterIndexAt(chapters, request.startPositionMs);
+    return Math.max(0, Math.min(chapters.length - 1, byPosition));
+  }
+
+  /**
+   * Load the next/previous chapter's own asset at its start and keep playing.
+   * The engine instance is reused; only the source URL changes.
+   */
+  private async switchToChapter(
+    index: number,
+    autoplay: boolean,
+  ): Promise<PlayerState> {
+    const chapters = this.getChapters();
+    const chapter = chapters[index];
+    const request = this.request;
+    if (!chapter || !request) return this.state;
+
+    const assetId = chapter.assetId ?? null;
+    if (!assetId) return this.seek(chapter.startMs);
+    if (this.chapterSwitch) return this.chapterSwitch;
+
+    const resolveUrl = this.resolveChapterUrl;
+    if (!resolveUrl) {
+      // No ticket resolver (embedded/test stores): fall back to a seek.
+      if (this.usesChapterAssets(chapters)) this.chapterIndexOverride = index;
+      return this.seek(chapter.startMs);
+    }
+
+    this.chapterSwitch = (async () => {
+      try {
+        const url = await resolveUrl(assetId);
+        if (this.disposed) return this.state;
+
+        // Persist where the outgoing chapter stopped before swapping sources.
+        await this.flush();
+        const durationMs = chapterAssetDurationMs(chapters, index, request.durationMs);
+        const nextRequest: PlayRequest = {
+          ...request,
+          url,
+          mediaId: assetId,
+          assetId,
+          startPositionMs: 0,
+          durationMs,
+        };
+
+        this.request = nextRequest;
+        lastKnownRequest = nextRequest;
+        this.chapterIndexOverride = index;
+        this.lastPersistedPosition = 0;
+        this.lastLocalSaveAt = this.now();
+        this.lastServerSaveAt = this.now();
+        this.positionSnapshot = 0;
+        this.coarseSnapshot = {
+          ...idlePlayerState(),
+          status: 'loading',
+          mediaId: assetId,
+          durationMs,
+          positionMs: 0,
+          rate: nextRequest.rate,
+        };
+        this.emitCoarse();
+        this.emitPosition(true);
+        this.loadBookmarksFromStorage(assetId);
+
+        const loaded = await this.ensureEngine().load(nextRequest);
+        this.applyEngineState(loaded);
+        if (autoplay) {
+          const playing = await this.ensureEngine().play();
+          this.applyEngineState(playing);
+        }
+        return this.state;
+      } catch (error) {
+        this.applyEngineState({
+          ...this.state,
+          status: 'error',
+          isPlaying: false,
+          buffering: false,
+          error: error instanceof Error ? error.message : 'chapter-load-failed',
+        });
+        return this.state;
+      } finally {
+        this.chapterSwitch = null;
+      }
+    })();
+
+    return this.chapterSwitch;
+  }
+
+  /** Continue inside the same asset after `ended` (single-file books). */
+  private async advanceWithinAsset(positionMs: number): Promise<PlayerState> {
+    await this.seek(positionMs);
+    const played = await this.ensureEngine().play();
+    this.applyEngineState(played);
+    return this.state;
+  }
+
+  /**
+   * Auto-advance when the engine reports `ended`. Chapter-per-file books load
+   * the next asset; single-file books seek to the next chapter marker.
+   */
+  private maybeAdvanceChapter(prev: PlayerState, next: PlayerState): void {
+    if (this.disposed || next.status !== 'ended' || next.isPlaying) return;
+    if (prev.status === 'ended' && prev.mediaId === next.mediaId) return;
+    if (this.chapterSwitch) return;
+
+    const chapters = this.getChapters();
+    const index = this.getChapterIndex();
+    const current = chapters[index];
+    const following = chapters[index + 1];
+    if (!following) return;
+
+    const currentAsset =
+      current?.assetId ?? this.request?.assetId ?? this.request?.mediaId ?? null;
+    const nextAsset = following.assetId ?? null;
+    if (nextAsset && currentAsset && nextAsset !== currentAsset) {
+      void this.switchToChapter(index + 1, true);
+      return;
+    }
+    // Guard against malformed all-zero chapter markers looping forever.
+    if (following.startMs <= (current?.startMs ?? 0)) return;
+    void this.advanceWithinAsset(following.startMs);
   }
 
   private coarseDiffers(next: PlayerState): boolean {

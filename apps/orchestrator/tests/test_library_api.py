@@ -168,6 +168,48 @@ def test_media_rejects_hls_ticket(db, library_env):
     assert response.status_code == 403
 
 
+def _seed_multifile(db, root, user_id="u1"):
+    """A chapter-per-MP3 book: one chapter and one asset per file."""
+    from app.db.repositories.library import (
+        AssetRepo,
+        ChapterRepo,
+        RecordingRepo,
+        WorkRepo,
+    )
+
+    work_id = WorkRepo(db).create(
+        title="Chaptered Book", author="Example Author", user_id=user_id
+    )
+    recording_id = RecordingRepo(db).create(
+        work_id, source="personal", title="Read at home"
+    )
+    chapter_ids = ChapterRepo(db).replace_for_recording(
+        recording_id,
+        [
+            {"title": "Chapter 1", "start_seconds": 0, "end_seconds": 20},
+            {"title": "Chapter 2", "start_seconds": 0, "end_seconds": 30},
+        ],
+    )
+    asset_ids = []
+    for index, chapter_id in enumerate(chapter_ids):
+        path = root / "works" / "w_2" / f"{index + 1:02d}.mp3"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(bytes(range(256)) * 8)
+        asset_ids.append(
+            AssetRepo(db).upsert(
+                recording_id,
+                chapter_id=chapter_id,
+                source_kind="local",
+                source_ref=f"works/w_2/{index + 1:02d}.mp3",
+                mime_type="audio/mpeg",
+                bytes=2048,
+                duration_seconds=20 + index * 10,
+                seq=index,
+            )
+        )
+    return work_id, recording_id, chapter_ids, asset_ids
+
+
 def test_work_detail_exposes_recording_asset_and_variants(db, library_env):
     from app.db.repositories.library import AssetRepo
 
@@ -188,6 +230,37 @@ def test_work_detail_exposes_recording_asset_and_variants(db, library_env):
     assert body["variants"] == {"m4b": True, "hls": False}
     assert body["chapters"][0]["start_seconds"] == 0
     assert body["chapters"][0]["end_seconds"] == 20
+    # Single-file books keep chapter asset ids null and use the work asset.
+    assert body["chapters"][0]["asset_id"] is None
+
+
+def test_work_detail_exposes_per_chapter_assets(db, library_env):
+    work_id, _, chapter_ids, asset_ids = _seed_multifile(db, library_env)
+    client = _client(db)
+    headers = _auth(db)
+
+    body = client.get(f"/v1/library/works/{work_id}", headers=headers).json()
+    assert body["asset_id"] == asset_ids[0]
+    assert [chapter["asset_id"] for chapter in body["chapters"]] == asset_ids
+
+    chapters = client.get(
+        f"/v1/library/works/{work_id}/chapters", headers=headers
+    ).json()["chapters"]
+    assert [chapter["id"] for chapter in chapters] == chapter_ids
+    assert [chapter["asset_id"] for chapter in chapters] == asset_ids
+
+
+def test_work_detail_hides_assets_that_are_not_ready(db, library_env):
+    from app.db.repositories.library import AssetRepo
+
+    work_id, _, _, asset_ids = _seed_multifile(db, library_env)
+    AssetRepo(db).mark_status(asset_ids[0], "pending")
+
+    body = _client(db).get(f"/v1/library/works/{work_id}", headers=_auth(db)).json()
+    assert [chapter["asset_id"] for chapter in body["chapters"]] == [
+        None,
+        asset_ids[1],
+    ]
 
 
 def test_work_detail_falls_back_to_first_asset(db, library_env):

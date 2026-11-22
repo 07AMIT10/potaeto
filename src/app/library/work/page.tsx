@@ -73,19 +73,73 @@ function WorkView({ api }: { api: LibraryApi }) {
         return;
       }
 
-      const assetId = work.assetId;
+      const chapters = work.chapters;
+      // A chapter-per-file book has one distinct asset per chapter (and every
+      // chapter marker starts at 0 s). Single-file books share one asset.
+      const distinctAssets = new Set(
+        chapters.map((chapter) => chapter.assetId).filter((id): id is string => Boolean(id)),
+      );
+      const chapterPerFile = distinctAssets.size > 1;
+      const progress = work.progress;
+
+      const requestedChapter =
+        (options?.chapterId
+          ? chapters.find((chapter) => chapter.id === options.chapterId)
+          : undefined) ??
+        (options?.assetId
+          ? chapters.find((chapter) => chapter.assetId === options.assetId)
+          : undefined) ??
+        null;
+      const resumeChapter = progress
+        ? chapters.find((chapter) => chapter.id === progress.chapterId) ??
+          chapters.find(
+            (chapter) => chapter.assetId && chapter.assetId === progress.assetId,
+          ) ??
+          null
+        : null;
+
+      let chapter = requestedChapter;
+      let startPosition = options?.positionSeconds;
+
+      if (!chapter && startPosition === undefined) {
+        // Resume: prefer the saved chapter/asset, then the first playable one.
+        chapter =
+          resumeChapter ??
+          chapters.find((item) => Boolean(item.assetId)) ??
+          chapters[0] ??
+          null;
+        startPosition = progress?.positionSeconds ?? chapter?.startSeconds ?? 0;
+      } else if (!chapter && startPosition === 0) {
+        chapter = chapters[0] ?? null;
+      } else if (!chapter && startPosition !== undefined) {
+        // A position without a chapter (e.g. an old bookmark): locate it.
+        chapter =
+          chapters.find(
+            (item) =>
+              startPosition! >= item.startSeconds &&
+              (item.endSeconds <= 0 || startPosition! < item.endSeconds),
+          ) ?? null;
+        if (chapterPerFile && chapter?.assetId && !requestedChapter) {
+          // Per-file positions restart at 0 inside the chapter's asset.
+          startPosition = Math.max(0, startPosition! - chapter.startSeconds);
+        }
+      }
+
+      const assetId = chapter?.assetId || work.assetId;
       if (!assetId) {
         setPlayError('This book has no playable audio yet. Check the import status on the Add screen.');
         return;
       }
 
-      const startPosition = Math.max(
-        0,
-        options?.positionSeconds ?? work.progress?.positionSeconds ?? 0,
-      );
+      const startSeconds = Math.max(0, startPosition ?? 0);
       // Prefer the single-file M4B for broad web/PWA support; HLS is the
-      // fallback when only the segmented variant exists.
-      const variant = work.variants.m4b || !work.variants.hls ? 'm4b' : 'hls';
+      // fallback when only the segmented variant exists. Chapter files are
+      // MP3s served by the M4B (original) ticket endpoint.
+      const variant = chapterPerFile
+        ? 'm4b'
+        : work.variants.m4b || !work.variants.hls
+          ? 'm4b'
+          : 'hls';
 
       setPlayBusy(true);
       try {
@@ -93,7 +147,7 @@ function WorkView({ api }: { api: LibraryApi }) {
         try {
           ticket = await api.getTicket(assetId, variant);
         } catch (firstError) {
-          if (variant === 'm4b' && work.variants.hls) {
+          if (variant === 'm4b' && (chapterPerFile || work.variants.hls)) {
             ticket = await api.getTicket(assetId, 'hls');
           } else {
             throw firstError;
@@ -102,13 +156,19 @@ function WorkView({ api }: { api: LibraryApi }) {
 
         await playback.play({
           assetId,
+          workId: work.id,
           url: ticket.url,
           title: work.title,
           author: work.author,
-          durationSeconds: ticket.durationSeconds || work.totalSeconds,
-          startPositionSeconds: startPosition,
+          durationSeconds:
+            ticket.durationSeconds ||
+            (chapter
+              ? Math.max(0, chapter.endSeconds - chapter.startSeconds)
+              : 0) ||
+            work.totalSeconds,
+          startPositionSeconds: startSeconds,
           isHls: ticket.url.includes('/hls/'),
-          chapters: work.chapters,
+          chapters,
         });
       } catch (err) {
         setPlayError(err instanceof Error ? err.message : 'Could not start playback');
@@ -171,6 +231,7 @@ function WorkView({ api }: { api: LibraryApi }) {
         playBusy={playBusy}
         playError={playError}
         playerAvailable={playback.available}
+        currentChapterIndex={playback.workId === work?.id ? playback.chapterIndex : null}
         bookmarks={bookmarks}
         bookmarksLoading={bookmarksLoading}
         onAddBookmark={() => void addBookmark()}
