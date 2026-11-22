@@ -15,7 +15,7 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable
 from dataclasses import asdict
-from typing import Any
+from typing import Any, Literal
 
 from app.db.repositories.goals import (
     Goal,
@@ -25,6 +25,13 @@ from app.db.repositories.goals import (
     ProgressEvent,
     ProgressRepo,
 )
+
+#: Enum values surfaced to the model as JSON-schema enums; keep them in sync
+#: with ``app.db.repositories.goals`` when the repository constants change.
+Horizon = Literal["life", "10y", "5y", "3y", "1y", "quarter", "custom"]
+GoalStatus = Literal["active", "paused", "achieved", "abandoned"]
+GoalStatusFilter = Literal["active", "paused", "achieved", "abandoned", "all"]
+ProgressSource = Literal["voice", "chat", "manual", "derived"]
 
 AGENT_WHY_CHAR_CAP = 1_000
 AGENT_NOTE_CHAR_CAP = 500
@@ -103,7 +110,7 @@ class PolestarTools:
         user_id: str,
         title: str,
         why: str = "",
-        horizon: str = "1y",
+        horizon: Horizon = "1y",
         target_date: str | None = None,
         parent_id: str | None = None,
     ) -> dict[str, Any]:
@@ -126,7 +133,7 @@ class PolestarTools:
         }
 
     def goal_list(
-        self, user_id: str, status: str = "active", limit: int = 10
+        self, user_id: str, status: GoalStatusFilter = "active", limit: int = 10
     ) -> dict[str, Any]:
         """List compact goal rows with progress and the next milestone."""
         try:
@@ -176,8 +183,8 @@ class PolestarTools:
         goal_id: str,
         title: str | None = None,
         why: str | None = None,
-        horizon: str | None = None,
-        status: str | None = None,
+        horizon: Horizon | None = None,
+        status: GoalStatus | None = None,
         target_date: str | None = None,
     ) -> dict[str, Any]:
         """Patch a goal; only the supplied fields change."""
@@ -251,7 +258,7 @@ class PolestarTools:
         milestone_id: str | None = None,
         delta: float = 1.0,
         metric: str | None = None,
-        source: str = "voice",
+        source: ProgressSource = "voice",
     ) -> dict[str, Any]:
         """Append a progress event using the user's own words."""
         try:

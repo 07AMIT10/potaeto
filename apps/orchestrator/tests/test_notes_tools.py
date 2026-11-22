@@ -156,3 +156,67 @@ def test_tool_map_exposes_the_six_note_tools(tools):
         "note_get",
     }
     assert tool_map["note_capture"] == tools.note_capture
+
+
+def test_capture_uses_the_users_exact_casing(tools, db):
+    result = tools.note_capture(
+        "u1",
+        quote="Discipline is choosing what you want most.",
+        user_message="Note that discipline is choosing what you want most.",
+    )
+    assert result["ok"] is True
+    assert result["quote"] == "discipline is choosing what you want most."
+    stored = NoteRepo(db).get("u1", result["note_id"])
+    assert stored.quote == "discipline is choosing what you want most."
+
+
+def test_capture_leaves_a_non_substring_correction_alone(tools, db):
+    result = tools.note_capture(
+        "u1",
+        quote="I should ship on Monday",
+        user_message="Change it to Monday",
+    )
+    assert result["ok"] is True
+    stored = NoteRepo(db).get("u1", result["note_id"])
+    assert stored.quote == "I should ship on Monday"
+
+
+def test_tool_schema_exposes_enums_and_numeric_types(db):
+    """The model sees valid lifecycle values, not free-form strings."""
+    from app.agent.loop import AgentLoop
+
+    tools = NoteTools(db)
+    loop = AgentLoop(db, None)
+
+    capture = loop._tool_schema("note_capture", tools.note_capture)
+    capture_props = capture["function"]["parameters"]["properties"]
+    assert capture_props["source"]["enum"] == [
+        "voice",
+        "chat",
+        "manual",
+        "kindle",
+        "audio",
+        "import",
+    ]
+    assert capture_props["source"]["type"] == "string"
+    assert "one of" in capture_props["source"]["description"]
+    assert capture_props["anchor_type"]["enum"] == [
+        "none",
+        "goal",
+        "book",
+        "audio",
+        "day",
+    ]
+
+    listing = loop._tool_schema("note_list", tools.note_list)
+    listing_props = listing["function"]["parameters"]["properties"]
+    assert listing_props["status"]["enum"] == [
+        "draft",
+        "confirmed",
+        "archived",
+        "all",
+    ]
+    assert listing_props["limit"]["type"] == "integer"
+
+    search = loop._tool_schema("note_search", tools.note_search)
+    assert search["function"]["parameters"]["properties"]["limit"]["type"] == "integer"

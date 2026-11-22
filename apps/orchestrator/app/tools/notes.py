@@ -10,9 +10,15 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from app.db.repositories.notes import Note, NoteRepo
+
+#: Enum values surfaced to the model as JSON-schema enums; keep them in sync
+#: with ``NoteRepo``'s constants.
+NoteSource = Literal["voice", "chat", "manual", "kindle", "audio", "import"]
+NoteStatus = Literal["draft", "confirmed", "archived", "all"]
+AnchorType = Literal["none", "goal", "book", "audio", "day"]
 
 CAPTURE_QUOTE_CHAR_CAP = 2_000
 SEARCH_QUOTE_CHAR_CAP = 400
@@ -30,6 +36,28 @@ def _cap(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[: max(0, limit - 1)] + "…"
+
+
+def _preserve_user_span(quote: str, user_message: str) -> str:
+    """Return ``quote`` exactly as the user wrote it when it appears there.
+
+    Models sometimes title-case or otherwise normalize a quoted phrase even
+    when told not to. The capture promise is verbatim user text, so when the
+    model's quote is a case-insensitive substring of the turn's user message,
+    prefer the user's exact characters. A corrected quote that is no longer a
+    substring is left untouched.
+    """
+    if not quote or not user_message:
+        return quote
+    candidate = quote.strip()
+    if not candidate:
+        return quote
+    if candidate in user_message:
+        return candidate
+    index = user_message.lower().find(candidate.lower())
+    if index < 0:
+        return quote
+    return user_message[index : index + len(candidate)]
 
 
 def _compact(note: Note, quote_cap: int) -> dict[str, Any]:
@@ -76,17 +104,18 @@ class NoteTools:
         quote: str,
         title: str = "",
         body: str = "",
-        source: str = "voice",
-        anchor_type: str = "none",
+        source: NoteSource = "voice",
+        anchor_type: AnchorType = "none",
         anchor_id: str | None = None,
         anchor_label: str | None = None,
         tags: Any = None,
+        user_message: str = "",
     ) -> dict[str, Any]:
         """Capture the user's exact words as a draft note (not saved yet)."""
         try:
             note = self.repo.create_draft(
                 user_id,
-                quote=quote,
+                quote=_preserve_user_span(quote, user_message),
                 title=title,
                 body=body,
                 source=source,
@@ -113,10 +142,11 @@ class NoteTools:
         title: str | None = None,
         body: str | None = None,
         tags: Any = None,
-        anchor_type: str | None = None,
+        anchor_type: AnchorType | None = None,
         anchor_id: str | None = None,
         anchor_label: str | None = None,
         quote: str | None = None,
+        user_message: str = "",
     ) -> dict[str, Any]:
         """Confirm a draft, optionally applying the user's corrections."""
         try:
@@ -129,7 +159,11 @@ class NoteTools:
                 anchor_type=anchor_type,
                 anchor_id=anchor_id,
                 anchor_label=anchor_label,
-                quote=quote,
+                quote=(
+                    _preserve_user_span(quote, user_message)
+                    if quote is not None
+                    else None
+                ),
             )
         except LookupError:
             return _error("not_found", "note not found")
@@ -175,7 +209,7 @@ class NoteTools:
     def note_list(
         self,
         user_id: str,
-        status: str = "draft",
+        status: NoteStatus = "draft",
         limit: int = 10,
     ) -> dict[str, Any]:
         """List the user's notes, drafts by default, newest first."""

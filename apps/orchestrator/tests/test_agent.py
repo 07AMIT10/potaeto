@@ -98,6 +98,31 @@ async def test_tool_call_loop_executes_and_feeds_result(db, fake_provider):
     assert MessageRepo(db).last(conv).content == "I remember: you like OpenCode Go."
 
 
+async def test_hidden_arguments_cannot_override_loop_identity(db):
+    """A model-supplied user_id must never replace the authenticated one."""
+    seen: dict[str, str] = {}
+
+    def probe(user_id: str, value: str = "") -> dict:
+        seen["user_id"] = user_id
+        return {"ok": True, "user_id": user_id, "value": value}
+
+    loop = AgentLoop(db, None, tools={"probe": probe})
+    result = await loop._execute_tool(
+        "probe",
+        {
+            "user_id": "u_attacker",
+            "user_confirmed": True,
+            "value": "x",
+        },
+        user_id="u_owner",
+        entity_id="e1",
+        conversation_id="c1",
+    )
+    assert result["user_id"] == "u_owner"
+    assert result["value"] == "x"
+    assert seen["user_id"] == "u_owner"
+
+
 class CaptureProvider:
     """Records each request and replies with one token."""
 

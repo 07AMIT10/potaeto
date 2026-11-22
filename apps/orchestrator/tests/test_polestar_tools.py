@@ -212,3 +212,45 @@ def test_registry_registers_polestar_tools(db):
         "progress_log",
         "goal_summary",
     } <= names
+
+
+def test_tool_schema_exposes_polestar_enums_and_numeric_types(db):
+    """A guessed horizon/source must be impossible to express."""
+    from app.agent.loop import AgentLoop
+
+    tools = PolestarTools(db)
+    loop = AgentLoop(db, None)
+
+    goal = loop._tool_schema("goal_create", tools.goal_create)
+    goal_props = goal["function"]["parameters"]["properties"]
+    assert goal_props["horizon"]["enum"] == [
+        "life",
+        "10y",
+        "5y",
+        "3y",
+        "1y",
+        "quarter",
+        "custom",
+    ]
+    assert "one of" in goal_props["horizon"]["description"]
+
+    progress = loop._tool_schema("progress_log", tools.progress_log)
+    progress_props = progress["function"]["parameters"]["properties"]
+    assert progress_props["source"]["enum"] == [
+        "voice",
+        "chat",
+        "manual",
+        "derived",
+    ]
+    assert progress_props["delta"]["type"] == "number"
+    assert "goal_id" in progress["function"]["parameters"]["required"]
+    assert "user_id" not in progress_props
+
+    listing = loop._tool_schema("goal_list", tools.goal_list)
+    assert listing["function"]["parameters"]["properties"]["status"]["enum"] == [
+        "active",
+        "paused",
+        "achieved",
+        "abandoned",
+        "all",
+    ]

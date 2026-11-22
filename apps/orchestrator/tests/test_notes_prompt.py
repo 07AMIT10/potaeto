@@ -10,6 +10,9 @@ def test_notes_instruction_is_included_with_the_capture_tool():
     assert NOTES_INSTRUCTION in prompt
     assert "note_capture" in prompt
     assert "Never claim a note is confirmed" in prompt
+    assert "call `note_list` first" in prompt
+    assert "update `title`" in prompt
+    assert "preserve the user's capitalization" in prompt
 
 
 def test_notes_instruction_absent_without_the_capture_tool():

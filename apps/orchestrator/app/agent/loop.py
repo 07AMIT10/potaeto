@@ -18,6 +18,7 @@ import json
 import logging
 import sqlite3
 import time
+import types
 import typing
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, field
@@ -56,8 +57,22 @@ AgentEventType = Literal[
 # is deliberately included: only an authenticated UI/API may confirm a fact, so
 # the model must not see the switch at all.
 _HIDDEN_PARAMS = frozenset(
-    {"user_id", "entity_id", "conversation_id", "user_confirmed"}
+    {"user_id", "entity_id", "conversation_id", "user_confirmed", "user_message"}
 )
+
+
+def _model_arguments(arguments: dict[str, Any] | None) -> dict[str, Any]:
+    """Drop loop-owned parameters from model-supplied tool arguments.
+
+    Hiding these keys from the tool schema is necessary but not sufficient: a
+    model can still emit one, and accepting it would let a turn impersonate
+    another user or pre-confirm a memory. The loop's context is authoritative.
+    """
+    return {
+        key: value
+        for key, value in (arguments or {}).items()
+        if key not in _HIDDEN_PARAMS
+    }
 
 
 @dataclass(frozen=True)
@@ -146,16 +161,30 @@ class TurnQueue:
         return self._active.get(conversation_id, 0)
 
 
+def _literal_type(values: tuple[Any, ...]) -> str:
+    """Infer the JSON type of a ``Literal``'s values."""
+    kinds = {type(value) for value in values}
+    if kinds == {bool}:
+        return "boolean"
+    if kinds == {int}:
+        return "integer"
+    if kinds and kinds <= {int, float}:
+        return "number"
+    return "string"
+
+
 def _json_type(annotation: Any) -> str:
     """Map a Python annotation to a JSON-schema type for tool parameters."""
     if annotation is inspect.Parameter.empty or annotation is None:
         return "string"
     origin = typing.get_origin(annotation)
-    if origin is typing.Union:
+    if origin in (typing.Union, types.UnionType):
         for member in typing.get_args(annotation):
             if member is type(None):
                 continue
             return _json_type(member)
+    if origin is typing.Literal:
+        return _literal_type(typing.get_args(annotation))
     if origin is list or annotation is list:
         return "array"
     if origin is dict or annotation is dict:
@@ -169,11 +198,40 @@ def _json_type(annotation: Any) -> str:
     return "string"
 
 
+def _json_schema(annotation: Any) -> dict[str, Any]:
+    """Return a JSON-schema fragment for one resolved tool annotation.
+
+    ``Literal`` annotations become an ``enum``: the model otherwise guesses
+    plausible but invalid values (``source="user"``, ``horizon="medium-term"``)
+    and burns a tool turn on an avoidable validation error.
+    """
+    origin = typing.get_origin(annotation)
+    if origin is typing.Literal:
+        return {
+            "type": _json_type(annotation),
+            "enum": list(typing.get_args(annotation)),
+        }
+    if origin in (typing.Union, types.UnionType):
+        members = [
+            member
+            for member in typing.get_args(annotation)
+            if member is not type(None)
+        ]
+        if len(members) == 1:
+            return _json_schema(members[0])
+    return {"type": _json_type(annotation)}
+
+
 def _call_with_context(fn: Callable[..., Any], arguments: dict[str, Any], context: dict[str, Any]) -> Any:
     """Invoke a tool, injecting loop-owned parameters the model did not supply."""
     signature = inspect.signature(fn)
     params = signature.parameters
     kwargs = dict(arguments or {})
+    # Loop-owned identity always wins when the loop supplied it. Standalone
+    # callers (tests, CLI) that provide no context keep their explicit user_id.
+    for key in _HIDDEN_PARAMS:
+        if key == "user_confirmed" or key in context:
+            kwargs.pop(key, None)
     for key, value in context.items():
         if key in params and key not in kwargs:
             kwargs[key] = value
@@ -480,6 +538,7 @@ class AgentLoop:
                         entity_id=entity_id,
                         conversation_id=conversation_id,
                         message_id=None,
+                        user_message=user_message,
                     )
                     transcript.append(
                         {
@@ -652,6 +711,7 @@ class AgentLoop:
                             entity_id=entity_id,
                             conversation_id=conversation_id,
                             message_id=user_message_row.id,
+                            user_message=user_message,
                         )
                     except ApprovalRequiredError as exc:
                         yield AgentEvent.approval_required(
@@ -870,7 +930,9 @@ class AgentLoop:
         entity_id: str,
         conversation_id: str,
         message_id: str | None = None,
+        user_message: str = "",
     ) -> Any:
+        arguments = _model_arguments(arguments)
         audit_id = self._start_tool_audit(name, arguments, message_id)
         # Defaults describe an execution that never returns: if the client
         # disconnects mid-tool the ``finally`` still closes the audit row
@@ -883,6 +945,7 @@ class AgentLoop:
                 "user_id": user_id,
                 "entity_id": entity_id,
                 "conversation_id": conversation_id,
+                "user_message": user_message,
             }
             if hasattr(self, "registry") and self.registry and name in self.registry:
                 try:
@@ -1021,12 +1084,24 @@ class AgentLoop:
 
     def _tool_schema(self, name: str, fn: Callable[..., Any]) -> dict[str, Any]:
         signature = inspect.signature(fn)
+        # Tool modules use ``from __future__ import annotations``, which leaves
+        # annotations as strings. Resolve them so ints/numbers and Literal enums
+        # reach the model as real schema constraints instead of all strings.
+        try:
+            hints = typing.get_type_hints(fn)
+        except Exception:  # noqa: BLE001 - a bad annotation must not hide the tool
+            hints = {}
         properties: dict[str, Any] = {}
         required: list[str] = []
         for pname, param in signature.parameters.items():
             if pname == "self" or pname in _HIDDEN_PARAMS:
                 continue
-            properties[pname] = {"type": _json_type(param.annotation), "description": pname}
+            schema = _json_schema(hints.get(pname, param.annotation))
+            description = pname
+            if "enum" in schema:
+                allowed = ", ".join(str(value) for value in schema["enum"])
+                description = f"{pname} (one of: {allowed})"
+            properties[pname] = {**schema, "description": description}
             if param.default is inspect.Parameter.empty:
                 required.append(pname)
         doc = (inspect.getdoc(fn) or "").strip().split("\n")[0]

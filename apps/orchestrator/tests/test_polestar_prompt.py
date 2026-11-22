@@ -11,6 +11,10 @@ def test_polestar_instruction_requires_confirmation_and_honest_progress():
     assert "Do not inflate percentages" in POLESTAR_INSTRUCTION
     assert "goal_summary" in POLESTAR_INSTRUCTION
     assert "two or three short spoken sentences" in POLESTAR_INSTRUCTION
+    assert "Dates are YYYY-MM-DD" in POLESTAR_INSTRUCTION
+    assert "call `goal_list`" in POLESTAR_INSTRUCTION
+    assert "next occurrence" in POLESTAR_INSTRUCTION
+    assert "mention the conflict once" in POLESTAR_INSTRUCTION
 
 
 def test_prompt_includes_polestar_only_when_goal_create_is_registered():
