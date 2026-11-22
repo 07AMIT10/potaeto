@@ -25,7 +25,7 @@ def test_defaults_are_safe(monkeypatch, tmp_path):
     assert settings.max_upload_bytes == 2 * 1024**3
     assert settings.min_free_bytes == 512 * 1024**2
     assert settings.media_ticket_secret == ""
-    assert settings.media_ticket_ttl_sec == 900
+    assert settings.media_ticket_ttl_sec == 86_400
 
 
 def test_scan_roots_split_on_pathsep(monkeypatch, tmp_path):

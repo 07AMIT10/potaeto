@@ -22,6 +22,7 @@ from app.db.repositories.library import (
     WorkRepo,
 )
 from app.db.repositories.library_ingest import ImportEventRepo, ImportRepo
+from app.db.repositories.media_variants import MediaVariantRepo
 from app.library.capabilities import MediaCapabilities
 from app.library.probe import mime_for, probe_file
 from app.library.scan import ScanGroup, scan_roots
@@ -61,6 +62,7 @@ class LibraryIngestWorker:
         self.recordings = RecordingRepo(db)
         self.chapters = ChapterRepo(db)
         self.assets = AssetRepo(db)
+        self.transcodes = MediaVariantRepo(db)
 
     def run_once(self) -> int:
         row = self.imports.claim_next(self.lease_owner)
@@ -95,7 +97,7 @@ class LibraryIngestWorker:
         self.events.append(import_id, "stage", {"stage": "scanning"})
         plan = scan_roots(roots, caps=self.caps, probe_fn=self.probe_fn)
         for group in plan.groups:
-            self._persist_group(group, row["user_id"])
+            self._persist_group(group, row["user_id"], import_id)
         counts = {
             "groups": len(plan.groups),
             "chapters": sum(len(group.files) for group in plan.groups),
@@ -104,7 +106,9 @@ class LibraryIngestWorker:
         self.imports.finish(import_id, counts=counts)
         self.events.append(import_id, "done", counts)
 
-    def _persist_group(self, group: ScanGroup, user_id: str) -> str:
+    def _persist_group(
+        self, group: ScanGroup, user_id: str, import_id: str | None = None
+    ) -> str:
         work_id = self.works.create(
             user_id=user_id,
             title=group.title,
@@ -127,27 +131,44 @@ class LibraryIngestWorker:
             ],
         )
         total = 0.0
+        asset_ids: list[str] = []
         for index, (scan_file, chapter_id) in enumerate(zip(group.files, chapter_ids)):
             try:
                 size = scan_file.path.stat().st_size
             except OSError:
                 size = 0
-            self.assets.upsert(
-                recording_id,
-                chapter_id=chapter_id,
-                source_kind="local",
-                source_ref=str(scan_file.path),
-                mime_type=mime_for(scan_file.path),
-                bytes=size,
-                duration_seconds=scan_file.duration_seconds,
-                seq=index,
+            asset_ids.append(
+                self.assets.upsert(
+                    recording_id,
+                    chapter_id=chapter_id,
+                    source_kind="local",
+                    source_ref=str(scan_file.path),
+                    mime_type=mime_for(scan_file.path),
+                    bytes=size,
+                    duration_seconds=scan_file.duration_seconds,
+                    seq=index,
+                )
             )
             total += scan_file.duration_seconds
+        if len(asset_ids) == 1:
+            self._enqueue_transcode(asset_ids[0], "scan", import_id)
         self.recordings.update_totals(recording_id, total, len(group.files))
         self.works.update(
             work_id, {"total_seconds": total, "chapter_count": len(group.files)}
         )
         return work_id
+
+    def _enqueue_transcode(
+        self, asset_id: str, kind: str, import_id: str | None = None
+    ) -> None:
+        """Queue a derivative without letting a queue error block the import."""
+        try:
+            self.transcodes.enqueue(asset_id, params={"kind": kind})
+        except Exception as exc:  # noqa: BLE001 - recorded, import still succeeds
+            if import_id is not None:
+                self.events.append(
+                    import_id, "transcode_error", {"error": str(exc)}
+                )
 
     def _run_upload(self, row) -> None:
         import_id = row["id"]
@@ -186,7 +207,7 @@ class LibraryIngestWorker:
                 }
             ],
         )
-        self.assets.upsert(
+        asset_id = self.assets.upsert(
             recording_id,
             chapter_id=chapter_ids[0],
             source_kind="local",
@@ -197,6 +218,7 @@ class LibraryIngestWorker:
             sha256=params.get("sha256"),
             seq=0,
         )
+        self._enqueue_transcode(asset_id, "upload", import_id)
         self.recordings.update_totals(recording_id, duration, 1)
         self.works.update(work_id, {"total_seconds": duration, "chapter_count": 1})
         counts = {"groups": 1, "chapters": 1}

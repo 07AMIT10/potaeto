@@ -158,6 +158,142 @@ def test_ticket_is_scoped_to_asset(db, library_env):
     assert response.status_code == 403
 
 
+def test_media_rejects_hls_ticket(db, library_env):
+    from app.library.media_token import MediaTicketSigner
+
+    _, _, _, asset_id = _seed(db, library_env)
+    client = _client(db)
+    token = MediaTicketSigner("test-secret").issue(asset_id, "u1", "d1", kind="hls")
+    response = client.get(f"/v1/library/media/{asset_id}?t={token}")
+    assert response.status_code == 403
+
+
+def test_work_detail_exposes_recording_asset_and_variants(db, library_env):
+    from app.db.repositories.library import AssetRepo
+
+    work_id, recording_id, _, _ = _seed(db, library_env)
+    recording_asset = AssetRepo(db).upsert(
+        recording_id,
+        chapter_id=None,
+        source_kind="local",
+        source_ref="works/w_1/book.m4b",
+        variant="m4b",
+        mime_type="audio/mp4",
+        bytes=4096,
+        duration_seconds=60,
+    )
+    client = _client(db)
+    body = client.get(f"/v1/library/works/{work_id}", headers=_auth(db)).json()
+    assert body["asset_id"] == recording_asset
+    assert body["variants"] == {"m4b": True, "hls": False}
+    assert body["chapters"][0]["start_seconds"] == 0
+    assert body["chapters"][0]["end_seconds"] == 20
+
+
+def test_work_detail_falls_back_to_first_asset(db, library_env):
+    work_id, _, _, chapter_asset = _seed(db, library_env)
+    client = _client(db)
+    body = client.get(f"/v1/library/works/{work_id}", headers=_auth(db)).json()
+    assert body["asset_id"] == chapter_asset
+    assert body["variants"] == {"m4b": True, "hls": False}
+
+
+def test_work_detail_reports_hls_variant_available(db, library_env, monkeypatch):
+    from app.api import library_hls
+
+    work_id, _, _, asset_id = _seed(db, library_env)
+    monkeypatch.setattr(
+        library_hls,
+        "variant_rows",
+        lambda conn, lookup_asset_id: {
+            "hls": {"asset_id": lookup_asset_id, "kind": "hls", "status": "ready"}
+        },
+    )
+    client = _client(db)
+    body = client.get(f"/v1/library/works/{work_id}", headers=_auth(db)).json()
+    assert body["asset_id"] == asset_id
+    assert body["variants"] == {"m4b": True, "hls": True}
+
+
+def test_ticket_rejects_unknown_variant(db, library_env):
+    _, _, _, asset_id = _seed(db, library_env)
+    client = _client(db)
+    response = client.post(
+        f"/v1/library/assets/{asset_id}/ticket",
+        json={"variant": "dash"},
+        headers=_auth(db),
+    )
+    assert response.status_code == 422
+
+
+def test_media_serves_derived_m4b_variant(db, library_env, monkeypatch):
+    from app.api import library_hls
+
+    _, _, _, asset_id = _seed(db, library_env)
+    derived = library_env / "derived" / asset_id / "book.m4b"
+    derived.parent.mkdir(parents=True, exist_ok=True)
+    derived.write_bytes(bytes(range(256)) * 4)
+    monkeypatch.setattr(
+        library_hls,
+        "variant_rows",
+        lambda conn, lookup_asset_id: {
+            "m4b": {
+                "asset_id": lookup_asset_id,
+                "kind": "m4b",
+                "path": f"derived/{lookup_asset_id}/book.m4b",
+                "status": "ready",
+                "mime_type": "audio/mp4",
+                "bytes": 1024,
+                "duration_ms": 60_000,
+            }
+        },
+    )
+    client = _client(db)
+    headers = _auth(db)
+    ticket = client.post(
+        f"/v1/library/assets/{asset_id}/ticket",
+        json={"variant": "m4b"},
+        headers=headers,
+    )
+    assert ticket.status_code == 200
+    body = ticket.json()
+    assert body["url"] == f"/v1/library/media/{asset_id}?t={body['token']}"
+    assert body["mime_type"] == "audio/mp4"
+    assert body["bytes"] == 1024
+    assert body["duration_seconds"] == 60.0
+    response = client.get(body["url"], headers={"Range": "bytes=0-99"})
+    assert response.status_code == 206
+    assert response.headers["content-range"] == "bytes 0-99/1024"
+    assert len(response.content) == 100
+
+
+def test_media_ignores_variant_outside_library(db, library_env, monkeypatch, tmp_path):
+    from app.api import library_hls
+
+    _, _, _, asset_id = _seed(db, library_env)
+    outside = tmp_path / "outside.m4b"
+    outside.write_bytes(b"x" * 16)
+    monkeypatch.setattr(
+        library_hls,
+        "variant_rows",
+        lambda conn, lookup_asset_id: {
+            "m4b": {
+                "asset_id": lookup_asset_id,
+                "kind": "m4b",
+                "path": str(outside),
+                "status": "ready",
+            }
+        },
+    )
+    client = _client(db)
+    response = client.get(
+        f"/v1/library/media/{asset_id}",
+        headers={**_auth(db), "Range": "bytes=0-99"},
+    )
+    assert response.status_code == 206
+    assert response.headers["content-range"] == "bytes 0-99/2048"
+
+
 def test_media_accepts_device_auth(db, library_env):
     _, _, _, asset_id = _seed(db, library_env)
     client = _client(db)

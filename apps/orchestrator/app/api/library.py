@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from app.api import library_hls
 from app.auth.dependencies import AuthContext, get_db, require_device
 from app.db.repositories.base import fetch_one
 from app.db.repositories.library import (
@@ -54,6 +55,10 @@ class BookmarkCreate(BaseModel):
     chapter_id: str | None = None
     label: str | None = None
     note: str | None = None
+
+
+class TicketRequest(BaseModel):
+    variant: Literal["m4b", "hls"] | None = None
 
 
 def _work(row: sqlite3.Row) -> dict[str, Any]:
@@ -136,12 +141,7 @@ def _bookmark(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def _signer() -> MediaTicketSigner | None:
-    settings = library_settings()
-    if not settings.media_ticket_secret:
-        return None
-    return MediaTicketSigner(
-        settings.media_ticket_secret, ttl_seconds=settings.media_ticket_ttl_sec
-    )
+    return library_hls.ticket_signer()
 
 
 def _resolve_local(source_ref: str, settings) -> Path:
@@ -162,6 +162,35 @@ def _work_for_asset(db, asset_id: str) -> str | None:
         (asset_id,),
     )
     return str(row["work_id"]) if row else None
+
+
+def _recording_asset(db, recording_id: str | None) -> sqlite3.Row | None:
+    """Recording-level asset (``chapter_id IS NULL``), else the first asset."""
+    if not recording_id:
+        return None
+    return fetch_one(
+        db,
+        "SELECT * FROM assets WHERE recording_id = ? "
+        "ORDER BY (chapter_id IS NOT NULL), seq, id LIMIT 1",
+        (recording_id,),
+    )
+
+
+def _variant_availability(db, asset: sqlite3.Row | None) -> dict[str, bool]:
+    if asset is None:
+        return {"m4b": False, "hls": False}
+    rows = library_hls.variant_rows(db, str(asset["id"]))
+
+    def ready(kind: str) -> bool:
+        row = rows.get(kind)
+        return row is not None and str(
+            library_hls.row_value(row, "status", "ready")
+        ) == "ready"
+
+    return {
+        "m4b": str(asset["status"]) == "ready" or ready("m4b"),
+        "hls": ready("hls"),
+    }
 
 
 @router.get("/works")
@@ -197,10 +226,13 @@ def get_work(
     selected = recording_id or (recordings[0]["id"] if recordings else None)
     chapters = ChapterRepo(db).list_for_recording(selected) if selected else []
     progress = ProgressRepo(db).latest_for_work(auth.user_id, work_id)
+    asset = _recording_asset(db, selected)
     return {
         "work": _work(work),
         "recordings": [_recording(row) for row in recordings],
         "chapters": [_chapter(row) for row in chapters],
+        "asset_id": str(asset["id"]) if asset is not None else None,
+        "variants": _variant_availability(db, asset),
         "progress": _progress(progress) if progress else None,
     }
 
@@ -382,6 +414,7 @@ def library_status(
 @router.post("/assets/{asset_id}/ticket")
 def create_media_ticket(
     asset_id: str,
+    body: TicketRequest | None = None,
     auth: AuthContext = Depends(require_device),
     db=Depends(get_db),
 ) -> dict[str, Any]:
@@ -391,16 +424,51 @@ def create_media_ticket(
     signer = _signer()
     if signer is None:
         raise HTTPException(status_code=503, detail="media_ticket_disabled")
-    token = signer.issue(asset_id, auth.user_id, auth.device_id)
+    kind = (body.variant if body is not None else None) or "m4b"
+
+    if kind == "hls":
+        row = library_hls.ready_variant(db, asset_id, "hls")
+        if row is None:
+            raise HTTPException(status_code=409, detail="variant_unavailable")
+        token = signer.issue(
+            asset_id, auth.user_id, auth.device_id, kind="hls", variant="hls"
+        )
+        return {
+            "asset_id": asset_id,
+            "token": token,
+            "url": f"/v1/library/hls/{token}/index.m3u8",
+            "expires_at": signer.verify(token)["e"],
+            "mime_type": library_hls.PLAYLIST_MIME,
+            "bytes": int(library_hls.row_value(row, "bytes", 0) or 0),
+            "duration_seconds": library_hls.variant_duration_seconds(
+                row, asset["duration_seconds"]
+            ),
+        }
+
+    token = signer.issue(asset_id, auth.user_id, auth.device_id, kind="m4b")
     payload = signer.verify(token)
+    variant = library_hls.ready_variant(db, asset_id, "m4b")
+    derived = library_hls.variant_file(variant) if variant is not None else None
+    if derived is not None:
+        mime_type = (
+            library_hls.row_value(variant, "mime_type", "audio/mp4") or "audio/mp4"
+        )
+        bytes_ = int(library_hls.row_value(variant, "bytes", 0) or 0)
+        duration_seconds = library_hls.variant_duration_seconds(
+            variant, asset["duration_seconds"]
+        )
+    else:
+        mime_type = asset["mime_type"]
+        bytes_ = asset["bytes"]
+        duration_seconds = asset["duration_seconds"]
     return {
         "asset_id": asset_id,
         "token": token,
         "url": f"/v1/library/media/{asset_id}?t={token}",
         "expires_at": payload["e"],
-        "mime_type": asset["mime_type"],
-        "bytes": asset["bytes"],
-        "duration_seconds": asset["duration_seconds"],
+        "mime_type": mime_type,
+        "bytes": bytes_,
+        "duration_seconds": duration_seconds,
     }
 
 
@@ -421,12 +489,23 @@ async def media(
             raise HTTPException(status_code=403, detail="invalid_ticket") from exc
         if payload.get("a") != asset_id:
             raise HTTPException(status_code=403, detail="ticket_asset_mismatch")
+        if payload.get("k", "m4b") != "m4b":
+            raise HTTPException(status_code=403, detail="ticket_kind_mismatch")
     else:
         require_device(request)
 
     asset = AssetRepo(db).get(asset_id)
     if asset is None:
         raise HTTPException(status_code=404, detail="asset_not_found")
+
+    variant = library_hls.ready_variant(db, asset_id, "m4b")
+    if variant is not None:
+        derived = library_hls.variant_file(variant)
+        if derived is not None:
+            return local_media_response(
+                derived,
+                library_hls.row_value(variant, "mime_type", "audio/mp4") or "audio/mp4",
+            )
 
     if asset["source_kind"] == "local":
         path = _resolve_local(asset["source_ref"], library_settings())

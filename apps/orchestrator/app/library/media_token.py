@@ -1,8 +1,11 @@
-"""Short-lived, asset-scoped HMAC tickets for media element playback.
+"""Asset-scoped HMAC tickets for media element playback.
 
 ``<audio src>`` cannot send an Authorization header, and Tauri's cross-site
 origin drops the SameSite cookie. A ticket is scoped to one asset/user/device
-and expires quickly, so no long-lived credential appears in a URL.
+and expires after 24 h by default, so no long-lived credential appears in a URL.
+
+HLS segments cannot carry a query string reliably, so an HLS ticket is placed in
+the URL path instead; the ``k`` claim namespaces the two delivery kinds.
 """
 
 from __future__ import annotations
@@ -14,13 +17,20 @@ import json
 import time
 from typing import Any
 
+# Audiobooks are long-form: a 12 h book with a 15 min ticket would refresh the
+# source URL dozens of times. The ticket is still asset/user/device scoped and
+# the client falls back to re-issuing on 403.
+DEFAULT_TTL_SECONDS = 86_400
+
+KINDS = frozenset({"m4b", "hls"})
+
 
 class MediaTicketError(ValueError):
     """Raised when a media ticket is missing, malformed, tampered, or expired."""
 
 
 class MediaTicketSigner:
-    def __init__(self, secret: str, *, ttl_seconds: int = 900) -> None:
+    def __init__(self, secret: str, *, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> None:
         if not secret:
             raise ValueError("media ticket secret is not configured")
         self._secret = secret.encode("utf-8")
@@ -30,13 +40,28 @@ class MediaTicketSigner:
     def _b64(raw: bytes) -> str:
         return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
-    def issue(self, asset_id: str, user_id: str, device_id: str) -> str:
-        payload = {
+    def issue(
+        self,
+        asset_id: str,
+        user_id: str,
+        device_id: str,
+        *,
+        kind: str = "m4b",
+        variant: str | None = None,
+        ttl_seconds: int | None = None,
+    ) -> str:
+        if kind not in KINDS:
+            raise ValueError(f"unsupported media ticket kind: {kind!r}")
+        ttl = self.ttl_seconds if ttl_seconds is None else max(1, int(ttl_seconds))
+        payload: dict[str, Any] = {
             "a": asset_id,
+            "k": kind,
             "u": user_id,
             "d": device_id,
-            "e": int(time.time()) + self.ttl_seconds,
+            "e": int(time.time()) + ttl,
         }
+        if variant:
+            payload["v"] = str(variant)
         body = self._b64(
             json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
         )
@@ -68,4 +93,9 @@ class MediaTicketSigner:
             raise MediaTicketError("malformed media ticket expiry") from exc
         if expires_at < int(time.time()):
             raise MediaTicketError("media ticket expired")
+        # Tickets issued before `k` existed are single-asset M4B tickets.
+        kind = payload.get("k") or "m4b"
+        if kind not in KINDS:
+            raise MediaTicketError("unsupported media ticket kind")
+        payload["k"] = kind
         return payload

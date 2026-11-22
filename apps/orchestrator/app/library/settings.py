@@ -77,7 +77,7 @@ class LibrarySettings:
     min_free_bytes: int = _DEFAULT_MIN_FREE
     probe_timeout_sec: float = 20.0
     media_ticket_secret: str = ""
-    media_ticket_ttl_sec: int = 900
+    media_ticket_ttl_sec: int = 86_400
     librivox_api_base: str = "https://librivox.org"
     librivox_timeout_sec: float = 15.0
     worker_enabled: bool = True
@@ -108,7 +108,7 @@ def library_settings() -> LibrarySettings:
         min_free_bytes=_env_int("POTAETO_LIBRARY_MIN_FREE_BYTES", _DEFAULT_MIN_FREE),
         probe_timeout_sec=_env_float("POTAETO_PROBE_TIMEOUT_SEC", 20.0),
         media_ticket_secret=os.getenv("POTAETO_MEDIA_TICKET_SECRET", ""),
-        media_ticket_ttl_sec=_env_int("POTAETO_MEDIA_TICKET_TTL_SEC", 900),
+        media_ticket_ttl_sec=_env_int("POTAETO_MEDIA_TICKET_TTL_SEC", 86_400),
         librivox_api_base=os.getenv("LIBRIVOX_API_BASE", "https://librivox.org").rstrip("/"),
         librivox_timeout_sec=_env_float("POTAETO_LIBRIVOX_TIMEOUT_SEC", 15.0),
         worker_enabled=_env_bool("POTAETO_LIBRARY_WORKER", True),
