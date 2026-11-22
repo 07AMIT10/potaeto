@@ -1,0 +1,26 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = """
+This permission set configures the audiobook plugin.
+
+#### Granted Permissions
+
+It allows the webview to control the native Android Media3 player,
+including the state event listener used by the player UI.
+"""
+
+permissions = [
+  "allow-initialize",
+  "allow-play",
+  "allow-pause",
+  "allow-resume",
+  "allow-stop",
+  "allow-seek-to",
+  "allow-set-rate",
+  "allow-set-sleep-timer",
+  "allow-get-state",
+  "allow-dispose",
+  "allow-register-listener",
+  "allow-remove-listener",
+]

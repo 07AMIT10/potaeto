@@ -345,6 +345,156 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player,\nincluding the state event listener used by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-register-listener`\n- `allow-remove-listener`",
+          "type": "string",
+          "const": "audiobook:default",
+          "markdownDescription": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player,\nincluding the state event listener used by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-register-listener`\n- `allow-remove-listener`"
+        },
+        {
+          "description": "Enables the dispose command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-dispose",
+          "markdownDescription": "Enables the dispose command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-get-state",
+          "markdownDescription": "Enables the get_state command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the initialize command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-initialize",
+          "markdownDescription": "Enables the initialize command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the pause command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-pause",
+          "markdownDescription": "Enables the pause command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the play command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-play",
+          "markdownDescription": "Enables the play command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-register-listener",
+          "markdownDescription": "Enables the register_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-remove-listener",
+          "markdownDescription": "Enables the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the resume command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-resume",
+          "markdownDescription": "Enables the resume command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the seek_to command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-seek-to",
+          "markdownDescription": "Enables the seek_to command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_rate command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-set-rate",
+          "markdownDescription": "Enables the set_rate command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_sleep_timer command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-set-sleep-timer",
+          "markdownDescription": "Enables the set_sleep_timer command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-stop",
+          "markdownDescription": "Enables the stop command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the dispose command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-dispose",
+          "markdownDescription": "Denies the dispose command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_state command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-get-state",
+          "markdownDescription": "Denies the get_state command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the initialize command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-initialize",
+          "markdownDescription": "Denies the initialize command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the pause command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-pause",
+          "markdownDescription": "Denies the pause command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the play command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-play",
+          "markdownDescription": "Denies the play command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-register-listener",
+          "markdownDescription": "Denies the register_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-remove-listener",
+          "markdownDescription": "Denies the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the resume command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-resume",
+          "markdownDescription": "Denies the resume command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the seek_to command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-seek-to",
+          "markdownDescription": "Denies the seek_to command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_rate command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-set-rate",
+          "markdownDescription": "Denies the set_rate command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_sleep_timer command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-set-sleep-timer",
+          "markdownDescription": "Denies the set_sleep_timer command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the stop command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-stop",
+          "markdownDescription": "Denies the stop command without any pre-configured scope."
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",

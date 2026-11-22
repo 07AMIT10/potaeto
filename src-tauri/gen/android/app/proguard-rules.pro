@@ -19,3 +19,14 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Jackson serializes the native audio state and parses play/seek arguments by
+# property name. Keep these models intact so R8 cannot rename their fields or
+# merge them with unrelated types. A merged getStatics() previously reached
+# androidx.webkit's incompatible-provider stub and broke release playback.
+-keep class com.potaeto.audiobook.AudioState { *; }
+-keep class com.potaeto.audiobook.Chapter { *; }
+-keep class com.potaeto.audiobook.PlayRequest { *; }
+-keep class com.potaeto.audiobook.SeekArgs { *; }
+-keep class com.potaeto.audiobook.RateArgs { *; }
+-keep class com.potaeto.audiobook.SleepTimerArgs { *; }

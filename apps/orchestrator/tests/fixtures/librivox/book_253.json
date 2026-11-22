@@ -1,0 +1,46 @@
+{
+  "books": {
+    "1": {
+      "id": "253",
+      "title": "Pride and Prejudice",
+      "description": "<p>A novel of manners.</p>",
+      "language": "English",
+      "copyright_year": "1813",
+      "num_sections": "3",
+      "totaltimesecs": "100",
+      "url_librivox": "https://librivox.org/pride-and-prejudice-by-jane-austen/",
+      "url_rss": "https://librivox.org/rss/253",
+      "url_zip_file": "https://archive.org/compress/pride_librivox/formats=64KBPS MP3&file=/pride_librivox.zip",
+      "url_iarchive": "https://archive.org/details/pride_librivox",
+      "authors": [
+        {"id": "1", "first_name": "Jane", "last_name": "Austen"}
+      ],
+      "sections": [
+        {
+          "id": "3",
+          "section_number": "3",
+          "title": "Chapter 3 ",
+          "listen_url": "https://archive.org/download/pride_librivox/ch03.mp3",
+          "playtime": "40",
+          "readers": [{"reader_id": "r1", "display_name": "Reader One"}]
+        },
+        {
+          "id": "1",
+          "section_number": "1",
+          "title": "Chapter 1",
+          "listen_url": "https://archive.org/download/pride_librivox/ch01.mp3",
+          "playtime": "30",
+          "readers": [{"reader_id": "r1", "display_name": "Reader One"}]
+        },
+        {
+          "id": "2",
+          "section_number": "2",
+          "title": "Chapter 2",
+          "listen_url": "https://archive.org/download/pride_librivox/ch02.mp3",
+          "playtime": "30",
+          "readers": [{"reader_id": "r2", "display_name": "Reader Two"}]
+        }
+      ]
+    }
+  }
+}

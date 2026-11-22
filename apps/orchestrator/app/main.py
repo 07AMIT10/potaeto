@@ -27,6 +27,9 @@ from app.api.executive import router as executive_router
 from app.api.hardware import router as hardware_router
 from app.api.health import router as health_router
 from app.api.jobs import router as jobs_router
+from app.api.library import router as library_router
+from app.api.library_hls import router as library_hls_router
+from app.api.library_imports import router as library_imports_router
 from app.api.memory import router as memory_router
 from app.api.models import router as models_router
 from app.api.monitor import router as monitor_router
@@ -40,6 +43,8 @@ from app.config import Settings, get_settings
 from app.db.connection import connect_db, run_migrations
 from app.hardware.arduino import ArduinoBridge
 from app.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
+from app.library.runtime import run_ingest_worker, run_transcode_worker
+from app.library.settings import library_settings
 from app.logging_setup import configure_logging
 from app.memory.indexer import MemoryIndexer
 from app.model_selection import read_active_selection, select_providers
@@ -86,9 +91,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else None
         )
         robot_bridge, robot_task = _start_robot_bridge(app)
+        library_cfg = library_settings()
+        library_tasks: list[asyncio.Task] = []
+        if (
+            library_cfg.enabled
+            and library_cfg.worker_enabled
+            and settings.scheduler_enabled
+        ):
+            library_tasks = [
+                asyncio.create_task(
+                    run_ingest_worker(app.state.db, settings=library_cfg),
+                    name="library-ingest",
+                ),
+                asyncio.create_task(
+                    run_transcode_worker(app.state.db, settings=library_cfg),
+                    name="library-transcode",
+                ),
+            ]
         try:
             yield
         finally:
+            for library_task in library_tasks:
+                library_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await library_task
             if task_poller is not None:
                 task_poller.cancel()
                 with suppress(asyncio.CancelledError):
@@ -188,6 +214,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(workflows_router)
     app.include_router(executive_router)
     app.include_router(tasks_router)
+    if library_settings().enabled:
+        app.include_router(library_router)
+        app.include_router(library_hls_router)
+        app.include_router(library_imports_router)
     return app
 
 
