@@ -28,7 +28,7 @@ function RelatedNotes() {
 
 function GoalDetailView() {
   const searchParams = useSearchParams();
-  const goalId = searchParams.get('id') ?? '';
+  const goalId = searchParams?.get('id') ?? '';
   const { client, booted, online, agent } = useCore();
   const api = useMemo(() => new PolestarApi(client), [client]);
 
