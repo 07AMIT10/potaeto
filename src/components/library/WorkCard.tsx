@@ -39,8 +39,12 @@ function Cover({ work }: { work: WorkSummary }) {
 
 /** One book in the library grid or the continue-listening row. */
 export function WorkCard({ work, progress }: WorkCardProps) {
-  const fraction = progressFraction(progress?.positionSeconds, work.totalSeconds);
-  const percent = formatProgressPercent(progress?.positionSeconds, work.totalSeconds);
+  // Chapter files store a position relative to their own asset; add the
+  // chapter offset so the card shows the place in the whole book.
+  const position =
+    (progress?.positionSeconds ?? 0) + (progress?.chapterStartSeconds ?? 0);
+  const fraction = progressFraction(position, work.totalSeconds);
+  const percent = formatProgressPercent(position, work.totalSeconds);
   const ready = work.status === 'ready' || work.status === 'published';
 
   return (
@@ -96,13 +100,13 @@ export function WorkCard({ work, progress }: WorkCardProps) {
               </span>
             </>
           )}
-          {progress && progress.positionSeconds > 0 && (
+          {progress && position > 0 && (
             <>
               <span aria-hidden>·</span>
               <span className="font-medium text-potato-600">
                 {progress.finished
                   ? 'Finished'
-                  : `${percent} · ${formatRemaining(work.totalSeconds, progress.positionSeconds)}`}
+                  : `${percent} · ${formatRemaining(work.totalSeconds, position)}`}
               </span>
             </>
           )}

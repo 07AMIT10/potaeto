@@ -118,12 +118,39 @@ def _asset(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _progress(row: sqlite3.Row) -> dict[str, Any]:
+def _chapter_start_seconds(db, asset_id: str | None) -> float:
+    """Offset of the asset's chapter inside a chapter-per-file recording.
+
+    Per-chapter progress is stored relative to its own asset. The library UI
+    needs the position inside the whole book, so sum the durations of the
+    chapters before this one. Single-file assets (``chapter_id IS NULL``) have
+    no offset.
+    """
+    if db is None or not asset_id:
+        return 0.0
+    row = fetch_one(
+        db,
+        """
+        SELECT COALESCE(SUM(prev.duration_seconds), 0) AS start_seconds
+          FROM assets a
+          JOIN chapters cur ON cur.id = a.chapter_id
+          LEFT JOIN chapters prev
+            ON prev.recording_id = cur.recording_id
+           AND prev.chapter_no < cur.chapter_no
+         WHERE a.id = ?
+        """,
+        (asset_id,),
+    )
+    return float(row["start_seconds"] or 0.0) if row else 0.0
+
+
+def _progress(row: sqlite3.Row, db=None) -> dict[str, Any]:
     return {
         "work_id": row["work_id"],
         "chapter_id": row["chapter_id"],
         "asset_id": row["asset_id"],
         "position_seconds": row["position_seconds"],
+        "chapter_start_seconds": _chapter_start_seconds(db, row["asset_id"]),
         "duration_seconds": row["duration_seconds"],
         "finished": bool(row["finished"]),
         "updated_at": row["updated_at"],
@@ -262,7 +289,7 @@ def get_work(
         ],
         "asset_id": str(asset["id"]) if asset is not None else None,
         "variants": _variant_availability(db, asset),
-        "progress": _progress(progress) if progress else None,
+        "progress": _progress(progress, db) if progress else None,
     }
 
 
@@ -322,7 +349,7 @@ def get_work_progress(
     row = ProgressRepo(db).latest_for_work(auth.user_id, work_id)
     if row is None:
         raise HTTPException(status_code=404, detail="progress_not_found")
-    return _progress(row)
+    return _progress(row, db)
 
 
 @router.get("/progress")
@@ -332,7 +359,7 @@ def list_progress(
     db=Depends(get_db),
 ) -> dict[str, Any]:
     rows = ProgressRepo(db).recent(auth.user_id, limit=max(1, min(limit, 100)))
-    return {"progress": [_progress(row) for row in rows]}
+    return {"progress": [_progress(row, db) for row in rows]}
 
 
 @router.put("/progress/{asset_id}")
@@ -357,7 +384,7 @@ def put_progress(
         finished=body.finished,
         client_updated_at=body.client_updated_at,
     )
-    return _progress(row)
+    return _progress(row, db)
 
 
 @router.delete("/progress/{asset_id}", status_code=204)

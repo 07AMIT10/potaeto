@@ -48,7 +48,12 @@ function LibraryPageContent() {
   const progressByWork = useMemo(() => {
     const map: Record<string, WorkProgress> = {};
     for (const row of progress) {
-      map[row.workId] = row;
+      // Multi-file books have one progress row per chapter asset. Keep the
+      // most recently updated row per work so a book appears only once.
+      const existing = map[row.workId];
+      if (!existing || (row.updatedAt ?? '') > (existing.updatedAt ?? '')) {
+        map[row.workId] = row;
+      }
     }
     return map;
   }, [progress]);
@@ -56,12 +61,17 @@ function LibraryPageContent() {
   const continueListening = useMemo(() => {
     if (query.trim()) return [];
     const byId = new Map(works.map((work) => [work.id, work]));
-    return progress
-      .filter((row) => !row.finished && row.positionSeconds > 5 && byId.has(row.workId))
+    return Object.values(progressByWork)
+      .filter(
+        (row) =>
+          !row.finished &&
+          row.positionSeconds + (row.chapterStartSeconds ?? 0) > 5 &&
+          byId.has(row.workId),
+      )
       .sort((a, b) => (b.updatedAt ?? '').localeCompare(a.updatedAt ?? ''))
       .slice(0, 6)
       .map((row) => ({ work: byId.get(row.workId) as WorkSummary, progress: row }));
-  }, [progress, query, works]);
+  }, [progressByWork, query, works]);
 
   if (!booted) {
     return (

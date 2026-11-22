@@ -271,6 +271,25 @@ def test_work_detail_exposes_per_chapter_assets(db, library_env):
     assert [chapter["asset_id"] for chapter in chapters] == asset_ids
 
 
+def test_progress_reports_the_chapter_offset_for_multifile_books(db, library_env):
+    work_id, _, _, asset_ids = _seed_multifile(db, library_env)
+    client = _client(db)
+    headers = _auth(db)
+
+    response = client.put(
+        f"/v1/library/progress/{asset_ids[1]}",
+        headers=headers,
+        json={"position_seconds": 10, "duration_seconds": 30},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["chapter_start_seconds"] == 20
+
+    rows = client.get("/v1/library/progress", headers=headers).json()["progress"]
+    row = next(item for item in rows if item["asset_id"] == asset_ids[1])
+    assert row["position_seconds"] == 10
+    assert row["chapter_start_seconds"] == 20
+
+
 def test_work_detail_hides_assets_that_are_not_ready(db, library_env):
     from app.db.repositories.library import AssetRepo
 

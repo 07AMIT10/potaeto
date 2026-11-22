@@ -119,15 +119,32 @@ export function WorkDetail({
   }
 
   const progress = work.progress;
-  const position = progress?.positionSeconds ?? 0;
+  // Display the place in the whole book. Resume still seeks inside the
+  // current chapter asset (see the work page).
+  const position =
+    (progress?.positionSeconds ?? 0) + (progress?.chapterStartSeconds ?? 0);
   const duration = work.totalSeconds;
   const fraction = progressFraction(position, duration);
   const finished = Boolean(progress?.finished);
   const primaryLabel = resumeLabel(position, duration, finished);
   const chapterCount = work.chapters.length || work.chapterCount;
   const canPlay = Boolean(onPlay) && playerAvailable;
+  const chapterPerFile =
+    new Set(
+      work.chapters
+        .map((chapter) => chapter.assetId)
+        .filter((assetId): assetId is string => Boolean(assetId)),
+    ).size > 1;
+  // When the player is attached, its index wins. Otherwise fall back to the
+  // saved asset (multi-file) or the saved time range (single-file). Chapter
+  // files all start at 0 s, so the time-range fallback would mark every row.
+  const savedChapterIndex = progress?.assetId
+    ? work.chapters.findIndex((chapter) => chapter.assetId === progress.assetId)
+    : -1;
+  const activeChapterIndex =
+    currentChapterIndex ?? (savedChapterIndex >= 0 ? savedChapterIndex : null);
   const nowPlayingChapter =
-    currentChapterIndex !== null ? work.chapters[currentChapterIndex] ?? null : null;
+    activeChapterIndex !== null ? work.chapters[activeChapterIndex] ?? null : null;
 
   const play = (options?: PlayOptions) => {
     if (!canPlay || playBusy) return;
@@ -161,7 +178,7 @@ export function WorkDetail({
               )}
               {work.variants.m4b && (
                 <span className="rounded-full bg-sky-500/10 px-2 py-0.5 text-[10px] font-semibold text-sky-700">
-                  M4B
+                  {chapterPerFile ? 'MP3' : 'M4B'}
                 </span>
               )}
               {!work.variants.hls && !work.variants.m4b && (
@@ -357,9 +374,10 @@ export function WorkDetail({
           <ol className="divide-y divide-[var(--card-border)]">
             {work.chapters.map((chapter, index) => {
               const active =
-                currentChapterIndex !== null
-                  ? index === currentChapterIndex
-                  : progress?.positionSeconds !== undefined &&
+                activeChapterIndex !== null
+                  ? index === activeChapterIndex
+                  : !chapterPerFile &&
+                    progress?.positionSeconds !== undefined &&
                     progress.positionSeconds >= chapter.startSeconds &&
                     (chapter.endSeconds <= 0 ||
                       progress.positionSeconds < chapter.endSeconds);

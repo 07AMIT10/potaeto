@@ -130,6 +130,7 @@ export function normalizeProgress(raw: unknown): WorkProgress {
     chapterId: str(row.chapter_id),
     assetId: str(row.asset_id),
     positionSeconds: num(row.position_seconds),
+    chapterStartSeconds: num(row.chapter_start_seconds),
     durationSeconds: num(row.duration_seconds),
     finished: Boolean(row.finished),
     updatedAt: str(row.updated_at),

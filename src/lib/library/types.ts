@@ -67,7 +67,10 @@ export interface WorkProgress {
   workId: string;
   chapterId: string | null;
   assetId: string | null;
+  /** Position inside the current asset/file. */
   positionSeconds: number;
+  /** Offset of that asset's chapter inside a chapter-per-file book. */
+  chapterStartSeconds?: number;
   durationSeconds: number;
   finished: boolean;
   updatedAt: string | null;
