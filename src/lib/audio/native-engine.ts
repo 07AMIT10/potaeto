@@ -273,17 +273,35 @@ export class NativeAudioEngine implements AudioEngine {
     if (this.fallback) return Promise.resolve(false);
     if (this.bridgePromise) return this.bridgePromise;
     this.bridgePromise = (async () => {
+      let bridge: AudiobookBridge;
       try {
-        const bridge = await this.loadBridge();
-        const raw = await bridge.invoke(AUDIOBOOK_COMMANDS.initialize);
-        this.bridge = bridge;
-        this.publish(mapNativeState(raw, this.state));
-        await this.attachListener(bridge);
-        return true;
+        bridge = await this.loadBridge();
       } catch {
         this.degrade();
         return false;
       }
+
+      // The plugin bridge is not always ready on a fast start-up. Retry with a
+      // short backoff before falling back to the HTML engine.
+      for (let attempt = 0; attempt < 6; attempt += 1) {
+        try {
+          const raw = await bridge.invoke(AUDIOBOOK_COMMANDS.initialize);
+          this.bridge = bridge;
+          this.publish(mapNativeState(raw, this.state));
+          await this.attachListener(bridge);
+          return true;
+        } catch {
+          if (attempt < 5) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, 120 * (attempt + 1)),
+            );
+            continue;
+          }
+          this.degrade();
+          return false;
+        }
+      }
+      return false;
     })();
     return this.bridgePromise;
   }
