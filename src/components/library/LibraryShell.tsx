@@ -47,6 +47,7 @@ export function LibraryShell({ children }: { children: ReactNode }) {
   return (
     <PlayerProvider
       progressClient={client}
+      playerClient={client}
       resolveChapterUrl={resolveChapterUrl}
       onBookmark={onBookmark}
     >
