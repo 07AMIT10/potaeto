@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.auth.tokens import hash_token
+from app.db.repositories.base import fetch_one
 
 
 class VoiceAuthUnavailable(RuntimeError):
@@ -32,11 +33,15 @@ def resolve_device(conn: sqlite3.Connection, token: str) -> DeviceIdentity | Non
 
     One plain autocommit read: no transaction, cache, index, or ``SELECT *``.
     Rows are read by position so this works with and without ``sqlite3.Row``.
+    Use ``fetch_one`` so execute+fetch stay under the shared connection's lock;
+    a bare ``conn.execute(...).fetchone()`` can lose the cursor to another
+    request mid-read and return a row with the wrong columns.
     """
-    row = conn.execute(
+    row = fetch_one(
+        conn,
         "SELECT id, user_id, revoked_at FROM devices WHERE token_hash = ?",
         (hash_token(token),),
-    ).fetchone()
+    )
     if row is None or row[2] is not None:
         return None
     return DeviceIdentity(user_id=row[1], device_id=row[0])

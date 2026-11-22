@@ -196,6 +196,15 @@ export class NativeAudioEngine implements AudioEngine {
 
   async play(): Promise<PlayerState> {
     if (!(await this.ensureBridge())) return this.fallbackPlay();
+    // Media3 keeps `playWhenReady` false at STATE_ENDED, so play() alone is a
+    // no-op after the book finishes. Rewind first, matching <audio>, whose
+    // play() restarts an ended element from zero.
+    if (this.state.status === 'ended') {
+      const rewound = await this.runCommand(AUDIOBOOK_COMMANDS.seekTo, {
+        positionMs: 0,
+      });
+      if (!rewound) return this.fallbackPlay();
+    }
     const state = await this.runCommand(AUDIOBOOK_COMMANDS.resume);
     if (state) return state;
     return this.fallbackPlay();

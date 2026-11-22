@@ -85,6 +85,8 @@ export function PlaybackCommandBridge({
   const lastReportAt = useRef(0);
   const lastReportKey = useRef('');
   const deviceRef = useRef<string | null>(deviceId ?? null);
+  const reportNow = useRef<((force?: boolean) => void) | null>(null);
+  const reportAfterCommand = useRef(false);
   if (deviceRef.current === null) deviceRef.current = getPlayerDeviceId();
 
   const apply = useCallback(
@@ -162,6 +164,14 @@ export function PlaybackCommandBridge({
               outcome.ok ? 'applied' : 'failed',
               outcome.result,
             );
+            if (outcome.ok) {
+              // A transport command may have changed the native player from a
+              // surface with no loaded book (for example the library list).
+              // Publish the resulting position/status immediately instead of
+              // waiting for a book to be opened on this screen.
+              reportAfterCommand.current = true;
+              reportNow.current?.(true);
+            }
           } catch (error) {
             await api
               .ack(command.id, 'failed', {
@@ -192,11 +202,21 @@ export function PlaybackCommandBridge({
       const snapshot = store.getSnapshot();
       const request = store.getRequest();
       const assetId = request?.assetId ?? request?.mediaId ?? null;
-      const status = statusFor(
-        snapshot.isPlaying,
-        snapshot.status,
-        Boolean(request),
-      );
+      // A player-less surface normally reports `idle` so a chat heartbeat
+      // cannot overwrite a native player. Right after a transport command,
+      // though, the store mirrors the native player and its real paused/playing
+      // state must be published.
+      const status = reportAfterCommand.current
+        ? snapshot.isPlaying || snapshot.status === 'buffering'
+          ? 'playing'
+          : snapshot.status === 'idle'
+            ? 'idle'
+            : 'paused'
+        : statusFor(
+            snapshot.isPlaying,
+            snapshot.status,
+            Boolean(request),
+          );
       const at = now();
       const key = `${status}|${assetId ?? ''}`;
       const changed = key !== lastReportKey.current;
@@ -207,14 +227,30 @@ export function PlaybackCommandBridge({
       lastReportKey.current = key;
 
       // A player-less surface (the chat page) only refreshes the heartbeat: it
-      // must not reset a native player's book, status, or position.
+      // must not reset a native player's book, status, or position. The
+      // exception is the report right after applying a transport command: the
+      // store then mirrors the native player, so its position must be published
+      // or the core keeps showing the pre-command position.
       if (!request) {
+        const publishState = reportAfterCommand.current;
+        reportAfterCommand.current = false;
         void api
-          .putState({ deviceId: deviceRef.current })
+          .putState({
+            deviceId: deviceRef.current,
+            ...(publishState
+              ? {
+                  positionSeconds: Math.max(0, store.getPosition()) / 1000,
+                  status,
+                }
+              : {}),
+          })
           .catch(() => undefined);
         return;
       }
 
+      reportAfterCommand.current = false;
+      const chapterId =
+        store.getChapters()[store.getChapterIndex()]?.id ?? undefined;
       void api
         .putState({
           workId: request.workId ?? null,
@@ -224,16 +260,19 @@ export function PlaybackCommandBridge({
           rate: snapshot.rate || 1,
           volume: 1,
           deviceId: deviceRef.current,
+          ...(chapterId ? { chapterId } : {}),
         })
         .catch(() => undefined);
     };
 
+    reportNow.current = report;
     const unsubscribe = store.subscribe(() => report(false));
     report(true);
     const timer = setInterval(() => report(true), heartbeatMs);
     return () => {
       unsubscribe();
       clearInterval(timer);
+      reportNow.current = null;
     };
   }, [api, enabled, heartbeatMs, now, reportThrottleMs, store]);
 

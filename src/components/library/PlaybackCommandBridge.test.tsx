@@ -1,6 +1,6 @@
 import { act, cleanup, render } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { PlayerStore } from '@/lib/audio/store';
+import { PlayerStore, resetLastKnownRequestForTests } from '@/lib/audio/store';
 import type { PlayerState } from '@/lib/audio/types';
 import { FakeEngine, makeRequest, memoryStorage } from '@/lib/audio/fake-engine.test-helper';
 import {
@@ -106,6 +106,7 @@ function mount(store: PlayerStore, api: PlaybackBridgeApi) {
 beforeEach(() => {
   vi.useFakeTimers();
   clock = 1_700_000_000_000;
+  resetLastKnownRequestForTests();
 });
 
 afterEach(() => {
@@ -156,6 +157,50 @@ describe('PlaybackCommandBridge', () => {
     await flush(1_000);
     expect(engine.seekCalls).toContain(30_000);
     expect(ack).toHaveBeenCalledWith('pc-seek', 'applied', undefined);
+  });
+
+  it('publishes the new position after a command on a book-less surface', async () => {
+    // The chat page has the bridge but no loaded book; a remote seek must still
+    // update the core's player state, not just refresh the heartbeat.
+    const { store, engine } = makeStore();
+    const { api, putState } = fakeApi([
+      [command({ id: 'pc-seek', action: 'seek', positionSeconds: 30 })],
+    ]);
+
+    mount(store, api);
+    await flush();
+    await flush(1_000);
+
+    expect(engine.seekCalls).toContain(30_000);
+    expect(
+      putState.mock.calls.some(
+        ([input]) =>
+          (input as PlayerStateInput).positionSeconds === 30 &&
+          (input as PlayerStateInput).assetId === undefined,
+      ),
+    ).toBe(true);
+  });
+
+  it('reports the current chapter id with player state', async () => {
+    const { store } = makeStore();
+    await store.start(
+      makeRequest({
+        chapters: [
+          { id: 'c1', title: 'One', startMs: 0 },
+          { id: 'c2', title: 'Two', startMs: 60_000 },
+        ],
+      }),
+    );
+    const { api, putState } = fakeApi([]);
+
+    mount(store, api);
+    await flush();
+
+    expect(
+      putState.mock.calls.some(
+        ([input]) => (input as PlayerStateInput).chapterId === 'c1',
+      ),
+    ).toBe(true);
   });
 
   it('acks a failed play as autoplay_blocked', async () => {
