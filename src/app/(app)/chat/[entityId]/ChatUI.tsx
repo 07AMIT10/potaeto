@@ -1089,6 +1089,24 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
               <span aria-hidden>🎧</span>
               <span className="truncate">Audiobooks</span>
             </Link>
+            <Link
+              href="/notes"
+              onClick={() => setIsOverflowOpen(false)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
+              title="Notes — verbatim capture"
+            >
+              <span aria-hidden>📝</span>
+              <span className="truncate">Notes</span>
+            </Link>
+            <Link
+              href="/polestar"
+              onClick={() => setIsOverflowOpen(false)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
+              title="Polestar — life goals"
+            >
+              <span aria-hidden>⭐</span>
+              <span className="truncate">Polestar</span>
+            </Link>
           </div>
         </div>
       </div>

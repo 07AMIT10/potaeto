@@ -6,6 +6,9 @@ import { useSearchParams } from 'next/navigation';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
 import { JourneyTimeline } from '@/components/polestar/JourneyTimeline';
 import { ProgressComposer } from '@/components/polestar/ProgressComposer';
+import { RelatedNotes } from '@/components/polestar/RelatedNotes';
+import { NotesApi } from '@/lib/notes/api';
+import type { Note } from '@/lib/notes/types';
 import { PolestarApi } from '@/lib/polestar/api';
 import {
   formatDate,
@@ -18,21 +21,15 @@ import {
 } from '@/lib/polestar/format';
 import type { GoalDetail, ProgressInput } from '@/lib/polestar/types';
 
-/**
- * Related notes is deliberately empty in v1. The Notes integration fills this
- * slot with `anchor_type='goal'` rows; until then it renders nothing.
- */
-function RelatedNotes() {
-  return null;
-}
-
 function GoalDetailView() {
   const searchParams = useSearchParams();
   const goalId = searchParams?.get('id') ?? '';
   const { client, booted, online, agent } = useCore();
   const api = useMemo(() => new PolestarApi(client), [client]);
+  const notesApi = useMemo(() => new NotesApi(client), [client]);
 
   const [detail, setDetail] = useState<GoalDetail | null>(null);
+  const [relatedNotes, setRelatedNotes] = useState<Note[]>([]);
   const [loading, setLoading] = useState(Boolean(goalId));
   const [error, setError] = useState<string | null>(null);
   const [showProgress, setShowProgress] = useState(false);
@@ -43,18 +40,26 @@ function GoalDetailView() {
     if (!goalId) {
       setLoading(false);
       setDetail(null);
+      setRelatedNotes([]);
       return;
     }
     setLoading(true);
     setError(null);
     try {
-      setDetail(await api.getGoal(goalId));
+      const [nextDetail, noteList] = await Promise.all([
+        api.getGoal(goalId),
+        notesApi
+          .list({ anchorType: 'goal', anchorId: goalId, status: 'all', limit: 20 })
+          .catch(() => ({ notes: [] as Note[] })),
+      ]);
+      setDetail(nextDetail);
+      setRelatedNotes(noteList.notes);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load this goal');
     } finally {
       setLoading(false);
     }
-  }, [api, goalId]);
+  }, [api, goalId, notesApi]);
 
   useEffect(() => {
     if (agent) void load();
@@ -332,7 +337,7 @@ function GoalDetailView() {
             <JourneyTimeline events={detail.events} goals={[detail.summary]} />
           </section>
 
-          <RelatedNotes />
+          <RelatedNotes notes={relatedNotes} />
         </div>
       )}
     </main>
