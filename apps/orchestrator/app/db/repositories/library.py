@@ -241,6 +241,9 @@ class ChapterRepo(BaseRepo):
                 )
         return ids
 
+    def get(self, chapter_id: str) -> sqlite3.Row | None:
+        return self._one("SELECT * FROM chapters WHERE id = ?", (chapter_id,))
+
     def list_for_recording(self, recording_id: str) -> list[sqlite3.Row]:
         return self._all(
             "SELECT * FROM chapters WHERE recording_id = ? ORDER BY chapter_no, id",
