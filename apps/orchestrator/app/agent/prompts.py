@@ -41,6 +41,23 @@ MEMORY_TOOL_NAMES = frozenset(
 #: Tools whose presence justifies the host/network-monitor sentence.
 MONITOR_TOOL_NAMES = frozenset({"system_health", "http_ping"})
 
+#: Appended only when ``note_capture`` is registered. Notes are verbatim user
+#: artifacts, so the model must never paraphrase or claim a draft is saved.
+NOTES_INSTRUCTION = (
+    "Notes tools: when the user says note this, note that down, remember this, "
+    "or quote me, call `note_capture` with their exact words in `quote`. Never "
+    "paraphrase the quote. `title` is your short label; `body` is optional extra "
+    "context only if the user gave it.\n"
+    "A captured note is a draft, not saved. Quote it back in one or two sentences "
+    "and ask the user to confirm. If they say yes/save it, call `note_confirm`. "
+    "If they say no/discard, call `note_archive`. If they correct the wording, "
+    "call `note_confirm` with the corrected `quote` (or `note_capture` again).\n"
+    "If the user asks what they noted about something, call `note_search` before "
+    "answering. Cite note ids.\n"
+    "Never claim a note is confirmed until the tool returns status confirmed.\n"
+    "In voice mode, keep the confirmation to one short spoken sentence."
+)
+
 #: Never let the model narrate an execution it did not observe. The E2E saw a
 #: reply quote a previous turn's ``run_command`` failure with no tool call, no
 #: approval, and no audit row in the current turn.
@@ -133,6 +150,8 @@ def build_system_prompt(
                 "asks you to change files, run commands, or control hardware, "
                 "explain that background tasks are read-only in this version.\n"
             )
+        if tool_names and "note_capture" in tool_names:
+            tools_block += f"{NOTES_INSTRUCTION}\n"
         tools_block += (
             "Only the tools listed in this request exist for you. Do not claim "
             "any other capability, such as scheduling recurring jobs, "
