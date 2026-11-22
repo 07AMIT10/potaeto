@@ -1,8 +1,10 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
+import { PlayerProvider } from '@/components/library/PlayerProvider';
+import { LibraryApi } from '@/lib/library/api';
 import { ChatUI } from '@/app/(app)/chat/[entityId]/ChatUI';
 import { ServerConnectionModal } from '@/components/chat/ServerConnectionModal';
 
@@ -120,10 +122,35 @@ function ChatPageContent() {
   );
 }
 
+/**
+ * Keep a player bridge alive on the chat screen so "play my book" works from
+ * `Ask Po`, not only from `/library`. Players are not rendered here, so the
+ * library layout remains the only surface with a mini player/sheet.
+ */
+function ChatPlayerShell() {
+  const { client, agent, online } = useCore();
+  const api = useMemo(() => new LibraryApi(client), [client]);
+  const resolveChapterUrl = useCallback(
+    (assetId: string) => api.getTicket(assetId, 'm4b').then((ticket) => ticket.url),
+    [api],
+  );
+
+  return (
+    <PlayerProvider
+      progressClient={client}
+      playerClient={agent && online ? client : undefined}
+      resolveChapterUrl={resolveChapterUrl}
+      renderPlayers={false}
+    >
+      <ChatPageContent />
+    </PlayerProvider>
+  );
+}
+
 export default function ChatPage() {
   return (
     <CoreProvider>
-      <ChatPageContent />
+      <ChatPlayerShell />
     </CoreProvider>
   );
 }

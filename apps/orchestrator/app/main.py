@@ -30,6 +30,7 @@ from app.api.jobs import router as jobs_router
 from app.api.library import router as library_router
 from app.api.library_hls import router as library_hls_router
 from app.api.library_imports import router as library_imports_router
+from app.api.library_player import router as library_player_router
 from app.api.memory import router as memory_router
 from app.api.models import router as models_router
 from app.api.monitor import router as monitor_router
@@ -222,6 +223,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.include_router(library_router)
         app.include_router(library_hls_router)
         app.include_router(library_imports_router)
+        app.include_router(library_player_router)
     return app
 
 

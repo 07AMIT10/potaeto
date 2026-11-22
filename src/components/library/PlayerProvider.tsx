@@ -14,13 +14,22 @@ import type { CoreClient } from '@/lib/core/client';
 import { createProgressSink, type ProgressSink } from '@/lib/audio/progress';
 import { PlayerStore, type Bookmark, type SleepTimerState } from '@/lib/audio/store';
 import { type Book, type Chapter, type PlayRequest, type PlayerState } from '@/lib/audio/types';
+import {
+  createPlaybackBridgeApi,
+  type PlaybackBridgeApi,
+} from '@/lib/library/player-api';
 import { MiniPlayer } from './MiniPlayer';
+import { PlaybackCommandBridge } from './PlaybackCommandBridge';
 import { PlayerSheet } from './PlayerSheet';
 
 export interface PlayerProviderProps {
   children?: ReactNode;
   /** Reuse the core HTTP client so progress uses the same auth/session. */
   progressClient?: Pick<CoreClient, 'fetch'>;
+  /** Core client for the player heartbeat/command queue (enables the bridge). */
+  playerClient?: CoreClient;
+  /** Pre-built bridge API (tests, or a caller that owns one). */
+  playerApi?: PlaybackBridgeApi;
   /** Pre-built sink (tests, or a caller that already owns one). */
   progress?: ProgressSink | null;
   onBookmark?: (bookmark: Bookmark, request: PlayRequest | null) => void;
@@ -76,6 +85,8 @@ const PlayerContext = createContext<PlayerContextValue | null>(null);
 export function PlayerProvider({
   children,
   progressClient,
+  playerClient,
+  playerApi,
   progress,
   onBookmark,
   resolveChapterUrl,
@@ -92,6 +103,12 @@ export function PlayerProvider({
   });
 
   const [sheetOpen, setSheetOpen] = useState(false);
+
+  const bridgeApi = useMemo<PlaybackBridgeApi | null>(() => {
+    if (playerApi) return playerApi;
+    if (playerClient) return createPlaybackBridgeApi(playerClient);
+    return null;
+  }, [playerApi, playerClient]);
 
   useEffect(() => {
     store.attach();
@@ -232,6 +249,7 @@ export function PlayerProvider({
 
   return (
     <PlayerContext.Provider value={value}>
+      {bridgeApi ? <PlaybackCommandBridge store={store} api={bridgeApi} /> : null}
       {children}
       {renderPlayers ? (
         <>

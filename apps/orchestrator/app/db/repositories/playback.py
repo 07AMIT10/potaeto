@@ -118,15 +118,28 @@ class PlaybackRepo(BaseRepo):
         if after_id is None:
             return self._all(
                 "SELECT * FROM playback_commands WHERE user_id = ? AND status = 'pending' "
-                "AND expires_at > datetime('now') ORDER BY created_at, id",
+                "AND expires_at > datetime('now') ORDER BY created_at, rowid",
                 (user_id,),
             )
+        # `created_at` has one-second precision, and ULIDs generated in the
+        # same millisecond do not preserve insert order. `rowid` is the actual
+        # insertion order, so `(created_at, rowid)` is the stable cursor.
         return self._all(
             "SELECT * FROM playback_commands WHERE user_id = ? AND status = 'pending' "
-            "AND expires_at > datetime('now') AND created_at > "
-            "COALESCE((SELECT created_at FROM playback_commands WHERE id = ?), '') "
-            "ORDER BY created_at, id",
-            (user_id, after_id),
+            "AND expires_at > datetime('now') AND ("
+            "created_at > COALESCE((SELECT created_at FROM playback_commands "
+            "WHERE id = ? AND user_id = ?), '') "
+            "OR (created_at = COALESCE((SELECT created_at FROM playback_commands "
+            "WHERE id = ? AND user_id = ?), '') "
+            "AND rowid > COALESCE((SELECT rowid FROM playback_commands "
+            "WHERE id = ? AND user_id = ?), 0))) "
+            "ORDER BY created_at, rowid",
+            (user_id, after_id, user_id, after_id, user_id, after_id, user_id),
+        )
+
+    def get_command(self, command_id: str) -> sqlite3.Row | None:
+        return self._one(
+            "SELECT * FROM playback_commands WHERE id = ?", (command_id,)
         )
 
     def ack_command(

@@ -14,6 +14,7 @@ from app.agent.context import compute_context_budget
 from app.agent.loop import AgentLoop, TurnQueue
 from app.config import Settings
 from app.db.repositories.approvals import ApprovalRepo
+from app.library.settings import library_settings
 from app.memory.tools import MemoryTools
 from app.providers.registry import (
     ProviderChoice,
@@ -61,6 +62,10 @@ def build_tool_registry(
         **VisionTools().as_tool_map(),
         "run_command": run_command,
     }
+    if library_settings().enabled:
+        from app.tools.library import LibraryTools
+
+        tools.update(LibraryTools(db).as_tool_map())
     if task_engine is not None:
         from app.tools.tasks import TaskTools
 
