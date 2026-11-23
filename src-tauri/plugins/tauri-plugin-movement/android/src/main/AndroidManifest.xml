@@ -1,0 +1,28 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Step watcher / activity recognition. Also the prerequisite for the
+         `health` foreground service type. Runtime permission. -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <!-- Persistent low-importance notification while capture is active. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- GNSS track. The coarse grant keeps a degraded session possible. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Separate settings-page grant; without it automatic mode degrades to a
+         notification prompt and tap-start keeps working. -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!-- One service, two phases: health while armed, health|location while a
+         walk is being recorded. The service is declared with the recorder. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_HEALTH" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- BOOT_COMPLETED re-arms the watcher after a reboot. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Location is required in practice but the app must still install and
+         run the manual path on devices without a GPS receiver. -->
+    <uses-feature
+        android:name="android.hardware.location.gps"
+        android:required="false" />
+
+</manifest>
