@@ -17,8 +17,8 @@ export interface AgentEvent {
 
 export type StreamEvent =
   | { type: 'token'; data: { text: string } }
-  | { type: 'tool_call'; data: { tool_name: string; arguments: Record<string, unknown> } }
-  | { type: 'tool_result'; data: { tool_name: string; result: unknown } }
+  | { type: 'tool_call'; data: { id: string; name: string; arguments: Record<string, unknown> } }
+  | { type: 'tool_result'; data: { id: string; name: string; result: unknown } }
   | { type: 'approval_required'; data: { approval_id: string; tool_name: string; arguments: Record<string, unknown> } }
   | { type: 'done'; data: { message_id?: string; [key: string]: unknown } }
   | { type: 'error'; data: { message?: string; code?: string; [key: string]: unknown } };

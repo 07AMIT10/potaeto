@@ -9,6 +9,8 @@ import { useTalkingMouth } from '@/lib/expressions/useTalkingMouth';
 import { useGaze } from '@/lib/expressions/useGaze';
 import type { AvatarTemplateId } from '@/lib/avatar/template';
 import type { ExpressionState } from '@/lib/expressions/types';
+import type { MovementCard } from '@/lib/movement/types';
+import { MovementRouteCard } from '@/components/movement/MovementRouteCard';
 import { memMark } from '@/lib/perf/mem-markers';
 
 // ---------------------------------------------------------------------------
@@ -21,6 +23,8 @@ export interface ChatMessage {
   proactive?: boolean;
   /** Client-side emoji reactions (not persisted to DB). */
   reactions?: string[];
+  /** Ephemeral route cards attached to a live tool result (Task 10A). */
+  cards?: MovementCard[];
 }
 
 export interface ChatBaseProps {
@@ -378,6 +382,18 @@ export function ChatBase({
                   >
                     <MessageContent text={msg.parts} isAssistant={isAssistant} />
                   </div>
+
+                  {/* Route cards from a live movement tool result */}
+                  {isAssistant && msg.cards && msg.cards.length > 0 && (
+                    <div className="mt-1.5 space-y-1.5" data-testid="chat-message-cards">
+                      {msg.cards.map((card) => (
+                        <MovementRouteCard
+                          key={`${card.type}:${card.activityId}`}
+                          card={card}
+                        />
+                      ))}
+                    </div>
+                  )}
 
                   {/* Speak button for assistant message */}
                   {isAssistant && msg.parts && (
