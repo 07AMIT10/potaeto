@@ -16,7 +16,9 @@ from zoneinfo import ZoneInfo
 import gpxpy
 import pytest
 
+from app.auth.pairing import PairingService
 from app.db.repositories.movement import SessionRepo
+from app.db.repositories.users import UserRepo
 from app.movement.settings import movement_settings
 from app.movement.types import Derived, Point
 
@@ -113,6 +115,33 @@ def _count_sessions(db) -> int:
     return int(row[0])
 
 
+def _second_headers(db, user_id: str = "u2") -> dict[str, str]:
+    UserRepo(db).create(user_id, user_id=user_id)
+    service = PairingService(db)
+    token = service.exchange(service.create_code(user_id), f"{user_id}-device").token
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _gpx_bytes(count: int = 200) -> bytes:
+    """A synthetic 1 Hz GPX that starts when the clean fixture does."""
+    start = datetime(2024, 1, 1, tzinfo=UTC)
+    prefix = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<gpx version="1.1" creator="fixture" '
+        'xmlns="http://www.topografix.com/GPX/1/1"><trk><name>synthetic</name>'
+        "<trkseg>"
+    )
+    parts = [prefix]
+    for index in range(count):
+        stamp = (start + timedelta(seconds=index)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        parts.append(
+            f'<trkpt lat="{index * 0.00001:.9f}" lon="0.000000000">'
+            f"<ele>10.00</ele><time>{stamp}</time></trkpt>"
+        )
+    parts.append("</trkseg></trk></gpx>")
+    return "".join(parts).encode()
+
+
 def _raw_dir(monkeypatch, tmp_path) -> Path:
     raw = tmp_path / "movement-raw"
     monkeypatch.setenv("POTAETO_MOVEMENT_RAW_DIR", str(raw))
@@ -135,14 +164,15 @@ def test_summary_week_uses_owner_local_week(client, api_db, auth_headers):
         api_db,
         "act_mon",
         started=_local(monday, 9),
-        moving_s=1800,
+        moving_s=600,
         distance_m=3000.0,
     )
     _seed(
         api_db,
         "act_wed",
         started=_local(monday + timedelta(days=2), 18),
-        moving_s=900,
+        duration_s=2400,
+        moving_s=2100,
         distance_m=1200.0,
     )
     # Outside the local week, and never counted in totals.
@@ -181,8 +211,32 @@ def test_summary_week_uses_owner_local_week(client, api_db, auth_headers):
     assert body["distance_m"] == pytest.approx(4200.0)
     assert body["active_days"] == 2
     assert body["candidate_count"] == 1
-    assert body["longest"]["activity_id"] == "act_mon"
-    assert body["longest"]["distance_m"] == pytest.approx(3000.0)
+    # Time on feet wins even though the other session is farther.
+    assert body["longest"]["activity_id"] == "act_wed"
+    assert body["longest"]["moving_s"] == 2100
+    assert body["longest"]["distance_m"] == pytest.approx(1200.0)
+
+
+def test_summary_all_window_covers_old_candidates(client, api_db, auth_headers):
+    _seed(
+        api_db,
+        "act_old_candidate",
+        started=datetime(2025, 1, 15, 10, 0, tzinfo=UTC),
+        status="candidate",
+    )
+
+    response = client.get(
+        f"{PREFIX}/summary",
+        params={"period": "all", "tz": "UTC"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["from_date"] == "2025-01-15"
+    assert body["sessions"] == 0
+    assert body["moving_s"] == 0
+    assert body["candidate_count"] == 1
 
 
 def test_summary_places_late_utc_session_on_the_next_local_day(
@@ -484,6 +538,11 @@ def test_samples_decimate_and_respect_the_point_cap(client, api_db, auth_headers
         params={"max_points": 50_000},
         headers=auth_headers,
     )
+    too_small = client.get(
+        f"{PREFIX}/sessions/act_samples/samples",
+        params={"max_points": 1},
+        headers=auth_headers,
+    )
 
     assert strided.status_code == 200
     body = strided.json()
@@ -495,6 +554,36 @@ def test_samples_decimate_and_respect_the_point_cap(client, api_db, auth_headers
     # Above the hard cap is clamped, never a 422 and never more than the cap.
     assert oversized.status_code == 200
     assert len(oversized.json()["samples"]) == len(points)
+    # The spec's lower bound is 2 points.
+    assert too_small.status_code == 422
+
+
+def test_samples_route_404s_for_missing_and_foreign_sessions(
+    client, api_db, auth_headers
+):
+    UserRepo(api_db).create("u2", user_id="u2")
+    SessionRepo(api_db).create(
+        "u2",
+        kind="walk",
+        source="tap",
+        started_at=_iso(datetime(2024, 1, 1, tzinfo=UTC)),
+        ended_at=_iso(datetime(2024, 1, 1, 0, 5, tzinfo=UTC)),
+        tz_offset_min=0,
+        session_id="act_foreign",
+    )
+
+    assert (
+        client.get(
+            f"{PREFIX}/sessions/act_missing/samples", headers=auth_headers
+        ).status_code
+        == 404
+    )
+    assert (
+        client.get(
+            f"{PREFIX}/sessions/act_foreign/samples", headers=auth_headers
+        ).status_code
+        == 404
+    )
 
 
 def test_export_gpx_is_privacy_safe(client, api_db, auth_headers):
@@ -612,3 +701,116 @@ def test_import_rejects_unsupported_extensions_and_oversized_files(
 
     assert unsupported.status_code == 400
     assert oversized.status_code == 413
+
+
+def test_delete_removes_raw_bytes_only_when_nobody_shares_them(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    first = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+    digest = first.json()["raw_sha256"]
+    raw_path = raw_dir / f"{digest}.gpx"
+    assert raw_path.exists()
+
+    # A second owner imports identical bytes: same content-addressed file.
+    other = _second_headers(api_db)
+    second = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=other,
+    )
+    assert second.json()["id"] != first.json()["id"]
+    assert raw_path.exists()
+
+    assert (
+        client.delete(
+            f"{PREFIX}/sessions/{first.json()['id']}", headers=auth_headers
+        ).status_code
+        == 204
+    )
+    assert raw_path.exists()
+    # A replay stays a 204 and still does not remove the shared file.
+    assert (
+        client.delete(
+            f"{PREFIX}/sessions/{first.json()['id']}", headers=auth_headers
+        ).status_code
+        == 204
+    )
+    assert raw_path.exists()
+
+    assert (
+        client.delete(
+            f"{PREFIX}/sessions/{second.json()['id']}", headers=other
+        ).status_code
+        == 204
+    )
+    assert not raw_path.exists()
+
+
+def test_import_race_returns_the_row_that_already_owns_the_bytes(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    repo = SessionRepo(api_db)
+    repo.create(
+        "auth-user",
+        kind="walk",
+        source="import",
+        started_at="2024-01-01T00:00:00+00:00",
+        ended_at="2024-01-01T00:02:00+00:00",
+        tz_offset_min=0,
+        session_id="act_pending_owner",
+    )
+    with repo.write_transaction():
+        repo.conn.execute(
+            "UPDATE movement_sessions SET raw_sha256 = ?, raw_format = 'gpx' "
+            "WHERE id = ?",
+            (digest, "act_pending_owner"),
+        )
+
+    response = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["id"] == "act_pending_owner"
+    assert _count_sessions(api_db) == 1
+
+
+def test_import_dedupe_removes_the_losing_import_raw_file(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    first = client.post(
+        f"{PREFIX}/import",
+        files={
+            "file": ("clean.gpx", CLEAN_GPX.read_bytes(), "application/gpx+xml")
+        },
+        headers=auth_headers,
+    )
+    first_path = raw_dir / f"{first.json()['raw_sha256']}.gpx"
+    assert first_path.exists()
+
+    longer = _gpx_bytes(count=200)
+    second = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("longer.gpx", longer, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert second.status_code == 200
+    assert second.json()["id"] != first.json()["id"]
+    assert second.json()["status"] == "recorded"
+    assert _count_sessions(api_db) == 1
+    # The superseded import's bytes are gone; the winner's are on disk.
+    assert not first_path.exists()
+    assert (raw_dir / f"{second.json()['raw_sha256']}.gpx").exists()

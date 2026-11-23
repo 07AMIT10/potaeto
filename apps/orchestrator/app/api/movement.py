@@ -182,16 +182,31 @@ def _recorded_between(
 
 
 def _session_by_raw_sha(
-    db: sqlite3.Connection, user_id: str, digest: str
+    db: sqlite3.Connection,
+    user_id: str,
+    digest: str,
+    *,
+    include_pending: bool = False,
 ) -> Session | None:
-    """The session already imported from these exact bytes, if any."""
+    """The session already imported from these exact bytes, if any.
+
+    The fast path skips ``pending`` rows because a crash can leave a half-derived
+    row behind; the import race handler opts in so it can return whatever row
+    already owns the unique ``(user_id, raw_sha256)`` key.
+    """
+    clause = "" if include_pending else " AND status != 'pending'"
     row = fetch_one(
         db,
         "SELECT * FROM movement_sessions WHERE user_id = ? AND raw_sha256 = ? "
-        "LIMIT 1",
+        f"{clause} LIMIT 1",
         (user_id, digest),
     )
     return None if row is None else Session.from_row(row)
+
+
+def _raw_path(sha256: str, raw_format: str | None) -> Path:
+    """The content-addressed path of an imported file."""
+    return movement_settings().raw_dir / f"{sha256}.{raw_format or 'gpx'}"
 
 
 def _remove_raw(
@@ -243,11 +258,11 @@ def _summary_bounds(
         return start, next_month - timedelta(days=1)
     if period == "year":
         return today.replace(month=1, day=1), today.replace(month=12, day=31)
-    # "all": from the first recorded session, through today.
+    # "all": from the first recorded or candidate session, through today.
     row = fetch_one(
         db,
         "SELECT MIN(started_at) FROM movement_sessions "
-        "WHERE user_id = ? AND status = 'recorded'",
+        "WHERE user_id = ? AND status IN ('recorded', 'candidate')",
         (user_id,),
     )
     earliest = None if row is None else row[0]
@@ -1079,7 +1094,7 @@ def delete_session(
     """Hard-delete a session and its children; repeats stay successful."""
     repo = SessionRepo(db)
     try:
-        repo.get(ctx.user_id, session_id)
+        session = repo.get(ctx.user_id, session_id)
     except LookupError as exc:
         # A foreign id is indistinguishable from a missing one. The audit row
         # written by the successful delete is what makes a replay a 204.
@@ -1088,6 +1103,14 @@ def delete_session(
         raise _not_found() from exc
 
     repo.hard_delete(ctx.user_id, session_id)
+    if session.raw_sha256:
+        # Raw import bytes are content-addressed: unlink only when no other
+        # session (possibly another owner's) still references them.
+        _remove_raw(
+            db,
+            _raw_path(session.raw_sha256, session.raw_format),
+            session.raw_sha256,
+        )
     audit_safely(
         db,
         ctx.user_id,
@@ -1150,8 +1173,8 @@ def get_summary(
 
     ``from``/``to`` (inclusive) override ``period``. Only ``recorded`` rows
     count; candidate rows are reported as ``candidate_count`` and pending or
-    dismissed rows never appear at all. ``longest`` is the farthest session in
-    the window (ties broken by moving time).
+    dismissed rows never appear at all. ``longest`` is the session with the most
+    time on feet (greatest ``moving_s``); its distance is reported beside it.
     """
     zone = _resolve_zone(tz)
     start, end = _summary_bounds(db, ctx.user_id, period, from_date, to_date, zone)
@@ -1164,7 +1187,7 @@ def get_summary(
         if session.moving_s >= ACTIVE_DAY_MOVING_S
     }
     longest = (
-        max(sessions, key=lambda session: (session.distance_m, session.moving_s))
+        max(sessions, key=lambda session: (session.moving_s, session.distance_m))
         if sessions
         else None
     )
@@ -1360,11 +1383,16 @@ def get_samples(
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
     stride: int = Query(default=1, ge=1),
-    max_points: int = Query(default=DEFAULT_SAMPLE_POINTS, ge=1),
+    max_points: int = Query(default=DEFAULT_SAMPLE_POINTS, ge=2),
 ) -> SamplesResponse:
     """A decimated chart series; never more than the 10 000-point cap."""
-    cap = max(1, min(MAX_SAMPLE_POINTS, max_points))
-    points = SessionRepo(db).list_points(
+    repo = SessionRepo(db)
+    try:
+        repo.get(ctx.user_id, session_id)
+    except LookupError as exc:
+        raise _not_found() from exc
+    cap = max(2, min(MAX_SAMPLE_POINTS, max_points))
+    points = repo.list_points(
         ctx.user_id, session_id, stride=stride, limit=cap
     )
     return SamplesResponse(
@@ -1563,12 +1591,25 @@ async def import_track(
         tz_offset_min=0,
         device_id=ctx.device_id,
     )
-    with repo.write_transaction():
-        repo.conn.execute(
-            "UPDATE movement_sessions SET raw_sha256 = ?, raw_format = ? "
-            "WHERE id = ? AND user_id = ?",
-            (digest, raw_format, session.id, ctx.user_id),
+    try:
+        with repo.write_transaction():
+            repo.conn.execute(
+                "UPDATE movement_sessions SET raw_sha256 = ?, raw_format = ? "
+                "WHERE id = ? AND user_id = ?",
+                (digest, raw_format, session.id, ctx.user_id),
+            )
+    except sqlite3.IntegrityError:
+        # A concurrent import won the unique (user_id, raw_sha256) key between
+        # the fast-path read and this write. Drop the half-created row and
+        # answer with the row that actually owns the bytes.
+        repo.hard_delete(ctx.user_id, session.id)
+        winner = _session_by_raw_sha(
+            db, ctx.user_id, digest, include_pending=True
         )
+        _remove_raw(db, raw_path, digest)
+        if winner is not None:
+            return SessionResponse.from_session(winner)
+        raise
     repo.add_points(ctx.user_id, session.id, points)
     session = repo.get(ctx.user_id, session.id)
 
@@ -1603,9 +1644,17 @@ async def import_track(
         _remove_raw(db, raw_path, digest)
         return SessionResponse.from_session(beating)
 
+    orphaned_raw: list[tuple[Path, str]] = []
     with repo.write_transaction():
         for other in duplicates:
             repo.hard_delete(ctx.user_id, other.id)
+            if other.raw_sha256:
+                orphaned_raw.append(
+                    (
+                        _raw_path(other.raw_sha256, other.raw_format),
+                        other.raw_sha256,
+                    )
+                )
         repo.replace_laps(ctx.user_id, session.id, derived.laps)
         _persist_generated_events(repo, ctx.user_id, session.id, generated)
         place = _resolve_place(PlaceRepo(db), ctx.user_id, points)
@@ -1615,6 +1664,11 @@ async def import_track(
             session = repo.set_derived(ctx.user_id, session.id, derived)
         except ValueError as exc:  # pragma: no cover - pipeline output validated
             raise _bad_request(exc) from exc
+
+    # A losing import's raw bytes are removed only after the commit, and only
+    # when no surviving row (possibly another owner's) still shares them.
+    for orphan_path, orphan_sha in orphaned_raw:
+        _remove_raw(db, orphan_path, orphan_sha)
 
     return SessionResponse.from_session(session)
 
