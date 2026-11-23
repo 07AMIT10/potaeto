@@ -47,6 +47,11 @@ EMPTY_RESPONSE_TEXT = "I couldn't generate a response. Please retry or switch mo
 #: memory search cannot blow the budget on a single turn.
 TOOL_RESULT_CHAR_CAP = 8_000
 TRUNCATED_MARKER = "… truncated"
+#: Display-only chat cards a successful tool result may carry (movement routes).
+#: Only these five fields are copied: a card is a reference, never map data.
+CARD_TYPE_MOVEMENT_ROUTE = "movement_route"
+CARD_FIELDS = ("type", "activityId", "title", "subtitle", "href")
+MAX_CARDS_PER_TURN = 3
 
 
 AgentEventType = Literal[
@@ -245,6 +250,48 @@ def _normalize_result(result: Any) -> Any:
     if result is None or isinstance(result, (str, int, float, bool, list, dict)):
         return result
     return repr(result)
+
+
+def _route_cards(result: Any) -> list[dict[str, str]]:
+    """Return the display-only movement cards inside a tool result.
+
+    Failed results never contribute a card, and only the five display fields
+    survive: coordinates, samples, and any other key stay out of the persisted
+    message. Unknown card types are ignored so only the movement contract is
+    stored.
+    """
+    if not isinstance(result, dict) or result.get("ok") is not True:
+        return []
+    raw = result.get("cards")
+    if not isinstance(raw, list):
+        return []
+    cards: list[dict[str, str]] = []
+    for item in raw:
+        if not isinstance(item, dict) or item.get("type") != CARD_TYPE_MOVEMENT_ROUTE:
+            continue
+        cards.append({field: str(item.get(field) or "") for field in CARD_FIELDS})
+    return cards
+
+
+def _collect_cards(
+    cards: list[dict[str, str]], result: Any
+) -> list[dict[str, str]]:
+    """Merge one tool result's cards into the turn's list, capped and deduped.
+
+    A turn can call ``movement_get`` and ``movement_route`` for the same
+    activity, so the activity id dedupes before the three-card cap applies.
+    """
+    seen = {card["activityId"] for card in cards if card.get("activityId")}
+    for card in _route_cards(result):
+        if len(cards) >= MAX_CARDS_PER_TURN:
+            break
+        key = card.get("activityId") or ""
+        if key and key in seen:
+            continue
+        cards.append(card)
+        if key:
+            seen.add(key)
+    return cards
 
 
 def _utc_iso() -> str:
@@ -623,6 +670,9 @@ class AgentLoop:
         # 3. Bounded tool-call loop.
         tool_schemas = self._tool_schemas() if self.tools_enabled else None
         final_text = ""
+        # Display-only cards (movement routes) surfaced by tools this turn; they
+        # persist on the assistant row so a reload shows the same card.
+        turn_cards: list[dict[str, str]] = []
         # A tool-using turn makes several provider calls; sum their usage.
         usage_totals: dict[str, Any] = {
             "prompt_tokens": 0,
@@ -723,6 +773,7 @@ class AgentLoop:
                         approval_interrupted = True
                         break
                     yield AgentEvent.tool_result(call["id"], call["name"], result)
+                    turn_cards = _collect_cards(turn_cards, result)
                     chat_messages.append(
                         ChatMessage(
                             role="tool",
@@ -758,7 +809,12 @@ class AgentLoop:
 
         # 5. Persist the assistant message and mark a summary as due.
         message = self._append_with_change(
-            conversation_id, user_id, "assistant", final_text, channel
+            conversation_id,
+            user_id,
+            "assistant",
+            final_text,
+            channel,
+            meta={"cards": turn_cards} if turn_cards else None,
         )
         self._trigger_summary(conversation_id, message.id)
 
@@ -1160,6 +1216,7 @@ class AgentLoop:
         channel: str,
         *,
         message_id: str | None = None,
+        meta: dict[str, Any] | None = None,
     ) -> Message:
         """Append a message and its ``sync_changes`` row in one transaction.
 
@@ -1168,6 +1225,8 @@ class AgentLoop:
         never appear in ``GET /v1/sync`` and could not reach another device.
         The payload is the message row, matching what ``SyncRepo._push_message``
         records, so ``pull()`` applies both paths identically.
+
+        ``meta`` carries display-only card references for an assistant reply.
         """
         with self.sync.write_transaction():
             message = self.messages.append(
@@ -1176,6 +1235,7 @@ class AgentLoop:
                 role,
                 content,
                 channel,
+                meta=meta,
                 message_id=message_id,
             )
             self.sync.record_change("message", message.id, "insert", asdict(message))
