@@ -39,7 +39,7 @@ from app.db.repositories.movement import (
     SessionRepo,
 )
 from app.movement.importers import detect_format, parse_gpx, parse_tcx, store_raw
-from app.movement.pipeline import compute
+from app.movement.pipeline import compute, smooth_series
 from app.movement.settings import MAX_ACCURACY_M, movement_settings
 from app.movement.types import Event, Place, Point, Session
 
@@ -793,6 +793,28 @@ def _persist_generated_events(
         seen.add(key)
 
 
+def _smoothed_speeds(points: list[Point]) -> list[float | None]:
+    """The pipeline's 21 s smoothed speed for each sample, positionally.
+
+    Samples without a speed stay ``None``. The smoother needs timestamp order,
+    so the present values are sorted for the pass and written back to their
+    original positions; the returned list always matches ``points`` in length.
+    """
+    indexed = [
+        (index, point.t_ms, point.speed_mps)
+        for index, point in enumerate(points)
+        if point.speed_mps is not None
+    ]
+    if not indexed:
+        return [None] * len(points)
+    ordered = sorted(indexed, key=lambda item: item[1])
+    smoothed = smooth_series([(t_ms, value) for _, t_ms, value in ordered])
+    result: list[float | None] = [None] * len(points)
+    for (index, _t_ms, _value), (_smoothed_t, value) in zip(ordered, smoothed):
+        result[index] = value
+    return result
+
+
 def _accepted_fixes(points: list[Point]) -> list[Point]:
     """The first few fixes the pipeline would accept (accuracy gate only here)."""
     accepted: list[Point] = []
@@ -1061,6 +1083,7 @@ def complete_session(
     )
 
     surviving_id: str | None = None
+    orphaned_raw: list[tuple[Path, str]] = []
     # Dedupe and promotion commit together, so a crash can never delete the
     # loser and leave the winner pending.
     with repo.write_transaction():
@@ -1071,6 +1094,13 @@ def complete_session(
             )
         for other in duplicates:
             repo.hard_delete(ctx.user_id, other.id)
+            if other.raw_sha256:
+                orphaned_raw.append(
+                    (
+                        _raw_path(other.raw_sha256, other.raw_format),
+                        other.raw_sha256,
+                    )
+                )
         if duplicates:
             surviving_id = session.id
 
@@ -1086,6 +1116,11 @@ def complete_session(
             session = repo.set_derived(ctx.user_id, session_id, derived)
         except ValueError as exc:  # pragma: no cover - pipeline output validated
             raise _bad_request(exc) from exc
+
+    # A losing duplicate's raw bytes are removed only after the commit, and
+    # only when no surviving row (possibly another owner's) still shares them.
+    for orphan_path, orphan_sha in orphaned_raw:
+        _remove_raw(db, orphan_path, orphan_sha)
 
     return CompleteResponse(
         status=derived.status or session.status,
@@ -1511,6 +1546,7 @@ def get_samples(
     points = repo.list_points(
         ctx.user_id, session_id, stride=stride, limit=cap
     )
+    speeds = _smoothed_speeds(points)
     return SamplesResponse(
         samples=[
             SampleResponse(
@@ -1518,9 +1554,9 @@ def get_samples(
                 lat=point.lat,
                 lon=point.lon,
                 ele_m=point.ele_m,
-                speed_mps=point.speed_mps,
+                speed_mps=speeds[index],
             )
-            for point in points
+            for index, point in enumerate(points)
         ],
         stride=stride,
     )
