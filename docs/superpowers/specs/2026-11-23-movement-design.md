@@ -152,7 +152,7 @@ When sustained walking is detected it starts 1 Hz location, records, and at the
 end uploads. Defaults (tunable after the on-device spike):
 
 - step rate ≥ 55 spm over a 5-minute window starts a provisional recording;
-- it ends after 5 minutes below 20 spm and < 0.3 m/s;
+- it ends after 2 minutes below 20 spm and < 0.3 m/s;
 - run vs walk is classified from speed and cadence, not chosen by the user.
 
 **Outcome rule (total order, evaluated once at completion):**
