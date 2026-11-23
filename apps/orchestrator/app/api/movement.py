@@ -13,6 +13,7 @@ only.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import sqlite3
 from dataclasses import replace
@@ -43,6 +44,8 @@ from app.movement.settings import MAX_ACCURACY_M, movement_settings
 from app.movement.types import Event, Place, Point, Session
 
 router = APIRouter(prefix="/v1/movement", tags=["movement"])
+
+logger = logging.getLogger(__name__)
 
 #: One upload chunk may not exceed this many raw samples (design limit).
 MAX_CHUNK_POINTS = 1000
@@ -216,6 +219,8 @@ def _remove_raw(
 
     Raw files are content-addressed, so two owners importing identical bytes
     point at one file; deletion only happens when no row still references it.
+    Removal is best-effort: a permission error must never fail the surrounding
+    delete, which has already committed.
     """
     if path is None:
         return
@@ -231,6 +236,49 @@ def _remove_raw(
         path.unlink()
     except FileNotFoundError:
         pass
+    except OSError:
+        logger.warning("movement: could not remove raw import file %s", path)
+
+
+def _claim_raw_sha(
+    db: sqlite3.Connection,
+    repo: SessionRepo,
+    user_id: str,
+    session_id: str,
+    digest: str,
+    raw_format: str,
+) -> Session | None:
+    """Attach ``digest`` to a new import row, resolving a unique-key race.
+
+    Returns the session to answer with when another row already owns the bytes,
+    or ``None`` when this row claimed them. A pending owner can only be a
+    crashed import (the fast path never returns one), so it is removed and the
+    claim retried once; a finished owner is returned as the dedupe result.
+    """
+    for attempt in range(2):
+        try:
+            with repo.write_transaction():
+                repo.conn.execute(
+                    "UPDATE movement_sessions SET raw_sha256 = ?, raw_format = ? "
+                    "WHERE id = ? AND user_id = ?",
+                    (digest, raw_format, session_id, user_id),
+                )
+            return None
+        except sqlite3.IntegrityError:
+            owner = _session_by_raw_sha(
+                db, user_id, digest, include_pending=True
+            )
+            if owner is not None and owner.status == "pending" and attempt == 0:
+                repo.hard_delete(user_id, owner.id)
+                continue
+            repo.hard_delete(user_id, session_id)
+            completed = _session_by_raw_sha(db, user_id, digest)
+            if completed is not None:
+                return completed
+            if owner is not None and owner.status != "pending":
+                return owner
+            raise
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 def _summary_bounds(
@@ -1103,14 +1151,8 @@ def delete_session(
         raise _not_found() from exc
 
     repo.hard_delete(ctx.user_id, session_id)
-    if session.raw_sha256:
-        # Raw import bytes are content-addressed: unlink only when no other
-        # session (possibly another owner's) still references them.
-        _remove_raw(
-            db,
-            _raw_path(session.raw_sha256, session.raw_format),
-            session.raw_sha256,
-        )
+    # Audit first: the row written here is what makes a replay a 204, so it
+    # must exist even if raw-file cleanup fails afterwards.
     audit_safely(
         db,
         ctx.user_id,
@@ -1118,6 +1160,15 @@ def delete_session(
         session_id,
         {"device_id": ctx.device_id},
     )
+    if session.raw_sha256:
+        # Raw import bytes are content-addressed: unlink only when no other
+        # session (possibly another owner's) still references them. This is
+        # best-effort, outside the write lock, after the delete committed.
+        _remove_raw(
+            db,
+            _raw_path(session.raw_sha256, session.raw_format),
+            session.raw_sha256,
+        )
     return Response(status_code=http_status.HTTP_204_NO_CONTENT)
 
 
@@ -1565,6 +1616,11 @@ async def import_track(
     existing = _session_by_raw_sha(db, ctx.user_id, digest)
     if existing is not None:
         return SessionResponse.from_session(existing)
+    stale = _session_by_raw_sha(db, ctx.user_id, digest, include_pending=True)
+    if stale is not None and stale.status == "pending":
+        # A crash left a half-created import holding the unique key: drop it
+        # (points included) and import these bytes cleanly.
+        SessionRepo(db).hard_delete(ctx.user_id, stale.id)
 
     settings = movement_settings()
     raw_path: Path | None = None
@@ -1592,24 +1648,15 @@ async def import_track(
         device_id=ctx.device_id,
     )
     try:
-        with repo.write_transaction():
-            repo.conn.execute(
-                "UPDATE movement_sessions SET raw_sha256 = ?, raw_format = ? "
-                "WHERE id = ? AND user_id = ?",
-                (digest, raw_format, session.id, ctx.user_id),
-            )
-    except sqlite3.IntegrityError:
-        # A concurrent import won the unique (user_id, raw_sha256) key between
-        # the fast-path read and this write. Drop the half-created row and
-        # answer with the row that actually owns the bytes.
-        repo.hard_delete(ctx.user_id, session.id)
-        winner = _session_by_raw_sha(
-            db, ctx.user_id, digest, include_pending=True
+        claimed_by = _claim_raw_sha(
+            db, repo, ctx.user_id, session.id, digest, raw_format
         )
+    except sqlite3.IntegrityError:
         _remove_raw(db, raw_path, digest)
-        if winner is not None:
-            return SessionResponse.from_session(winner)
         raise
+    if claimed_by is not None:
+        _remove_raw(db, raw_path, digest)
+        return SessionResponse.from_session(claimed_by)
     repo.add_points(ctx.user_id, session.id, points)
     session = repo.get(ctx.user_id, session.id)
 
