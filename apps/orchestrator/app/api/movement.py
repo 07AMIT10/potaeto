@@ -12,27 +12,34 @@ only.
 
 from __future__ import annotations
 
+import hashlib
+import os
 import sqlite3
 from dataclasses import replace
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, tzinfo
+from datetime import time as dt_time
+from pathlib import Path
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+import gpxpy
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi import status as http_status
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from app.api.rate_limit import enforce_rate_limit
 from app.audit import audit_safely
 from app.auth.dependencies import AuthContext, get_db, require_device
-from app.db.repositories.base import dump_json, fetch_one
+from app.db.repositories.base import dump_json, fetch_all, fetch_one
 from app.db.repositories.movement import (
     MAX_LIST_LIMIT,
     PlaceRepo,
     SessionRepo,
 )
+from app.movement.importers import detect_format, parse_gpx, parse_tcx, store_raw
 from app.movement.pipeline import compute
-from app.movement.settings import MAX_ACCURACY_M
+from app.movement.settings import MAX_ACCURACY_M, movement_settings
 from app.movement.types import Event, Place, Point, Session
 
 router = APIRouter(prefix="/v1/movement", tags=["movement"])
@@ -51,6 +58,17 @@ SOURCE_PRECEDENCE = {"tap": 3, "manual": 3, "import": 2, "auto": 1}
 PLACE_FIX_COUNT = 3
 #: Audit kind for a hard session delete.
 DELETE_AUDIT_KIND = "movement.session.delete"
+#: Largest accepted import body; larger files are rejected with 413.
+MAX_IMPORT_BYTES = 5 * 1024 * 1024
+#: Chart samples default to this many points and can never exceed the cap.
+DEFAULT_SAMPLE_POINTS = 3_000
+MAX_SAMPLE_POINTS = 10_000
+#: A local day only counts as active at this much moving time.
+ACTIVE_DAY_MOVING_S = 300
+#: `/trend` never builds more than two years of buckets.
+MAX_TREND_WEEKS = 104
+
+SummaryPeriod = Literal["week", "month", "year", "all"]
 
 SessionKind = Literal["walk", "run", "other"]
 SessionSource = Literal["auto", "tap", "manual", "import"]
@@ -87,6 +105,155 @@ def _bad_request(exc: ValueError) -> HTTPException:
     return HTTPException(
         status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)
     )
+
+
+def _place_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=http_status.HTTP_404_NOT_FOUND,
+        detail="movement place not found",
+    )
+
+
+def _server_zone() -> tzinfo:
+    """The host's local zone, preferring ``TZ`` then ``/etc/localtime``.
+
+    ``datetime.now().astimezone().tzinfo`` collapses to a fixed offset, which
+    would group historical sessions on the wrong local day across a DST change.
+    Reading the real zone keeps date grouping stable for any date.
+    """
+    candidate = os.getenv("TZ", "").strip().lstrip(":")
+    if candidate:
+        try:
+            return ZoneInfo(candidate)
+        except (ZoneInfoNotFoundError, ValueError):
+            pass
+    try:
+        with open("/etc/localtime", "rb") as handle:
+            return ZoneInfo.from_file(handle)
+    except (OSError, ValueError):
+        return datetime.now().astimezone().tzinfo or UTC
+
+
+def _resolve_zone(tz_name: str | None) -> tzinfo:
+    """Resolve the grouping zone: query ``tz`` -> ``POTAETO_MOVEMENT_TZ`` -> host."""
+    candidate = (tz_name or "").strip() or movement_settings().timezone.strip()
+    if not candidate:
+        return _server_zone()
+    try:
+        return ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_400_BAD_REQUEST,
+            detail=f"unknown timezone: {candidate}",
+        ) from exc
+
+
+def _local_date(value: datetime, zone: tzinfo) -> date:
+    """The UTC instant's calendar date in the grouping zone."""
+    return _utc(value).astimezone(zone).date()
+
+
+def _local_midnight_utc(day: date, zone: tzinfo) -> datetime:
+    """The UTC instant at which ``day`` starts in the grouping zone."""
+    return datetime.combine(day, dt_time.min, tzinfo=zone).astimezone(UTC)
+
+
+def _recorded_between(
+    db: sqlite3.Connection,
+    user_id: str,
+    status: str,
+    start: date,
+    end: date,
+    zone: tzinfo,
+) -> list[Session]:
+    """Load sessions of one status whose local start date is within ``start..end``."""
+    start_utc = _local_midnight_utc(start, zone)
+    end_utc = _local_midnight_utc(end + timedelta(days=1), zone)
+    rows = fetch_all(
+        db,
+        """
+        SELECT * FROM movement_sessions
+        WHERE user_id = ? AND status = ? AND started_at >= ? AND started_at < ?
+        ORDER BY started_at, id
+        """,
+        (user_id, status, _iso(start_utc), _iso(end_utc)),
+    )
+    return [Session.from_row(row) for row in rows]
+
+
+def _session_by_raw_sha(
+    db: sqlite3.Connection, user_id: str, digest: str
+) -> Session | None:
+    """The session already imported from these exact bytes, if any."""
+    row = fetch_one(
+        db,
+        "SELECT * FROM movement_sessions WHERE user_id = ? AND raw_sha256 = ? "
+        "LIMIT 1",
+        (user_id, digest),
+    )
+    return None if row is None else Session.from_row(row)
+
+
+def _remove_raw(
+    db: sqlite3.Connection, path: Path | None, digest: str | None = None
+) -> None:
+    """Remove a discarded import's raw bytes unless another session shares them.
+
+    Raw files are content-addressed, so two owners importing identical bytes
+    point at one file; deletion only happens when no row still references it.
+    """
+    if path is None:
+        return
+    if digest is not None:
+        still_used = fetch_one(
+            db,
+            "SELECT 1 FROM movement_sessions WHERE raw_sha256 = ? LIMIT 1",
+            (digest,),
+        )
+        if still_used is not None:
+            return
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _summary_bounds(
+    db: sqlite3.Connection,
+    user_id: str,
+    period: SummaryPeriod,
+    from_date: date | None,
+    to_date: date | None,
+    zone: tzinfo,
+) -> tuple[date, date]:
+    """Resolve an explicit range, else the period's range in ``zone``."""
+    today = datetime.now(UTC).astimezone(zone).date()
+    if from_date is not None or to_date is not None:
+        start = from_date or to_date or today
+        end = to_date or from_date or today
+        if start > end:
+            raise _bad_request(ValueError("from must not be after to"))
+        return start, end
+    if period == "week":
+        start = today - timedelta(days=today.weekday())
+        return start, start + timedelta(days=6)
+    if period == "month":
+        start = today.replace(day=1)
+        next_month = (start + timedelta(days=32)).replace(day=1)
+        return start, next_month - timedelta(days=1)
+    if period == "year":
+        return today.replace(month=1, day=1), today.replace(month=12, day=31)
+    # "all": from the first recorded session, through today.
+    row = fetch_one(
+        db,
+        "SELECT MIN(started_at) FROM movement_sessions "
+        "WHERE user_id = ? AND status = 'recorded'",
+        (user_id,),
+    )
+    earliest = None if row is None else row[0]
+    if earliest is None:
+        return today, today
+    return min(_local_date(_parse(earliest), zone), today), today
 
 
 class PointIn(BaseModel):
@@ -328,6 +495,104 @@ class CompleteResponse(BaseModel):
     status: str
     session: SessionResponse | None
     surviving_id: str | None = None
+
+
+class LongestSummary(BaseModel):
+    """The longest session in a summary window."""
+
+    activity_id: str
+    started_at: str
+    moving_s: int
+    distance_m: float
+
+
+class SummaryResponse(BaseModel):
+    """Totals for one local date range; non-recorded rows never count."""
+
+    from_date: str
+    to_date: str
+    sessions: int
+    active_days: int
+    moving_s: int
+    distance_m: float
+    longest: LongestSummary | None
+    candidate_count: int
+
+
+class TrendWeek(BaseModel):
+    """One Monday-anchored bucket in the weekly trend."""
+
+    start_date: str
+    sessions: int
+    moving_s: int
+    distance_m: float
+    active_days: int
+
+
+class TrendResponse(BaseModel):
+    """Weekly buckets, oldest first."""
+
+    weeks: list[TrendWeek]
+
+
+class RecordEntry(BaseModel):
+    """One personal best with the activity that holds it."""
+
+    name: str
+    value: float
+    unit: str
+    activity_id: str
+    started_at: str
+
+
+class RecordsResponse(BaseModel):
+    """The personal-best set (missing categories are omitted)."""
+
+    records: list[RecordEntry]
+
+
+class SampleResponse(BaseModel):
+    """One decimated chart sample."""
+
+    t_ms: int
+    lat: float
+    lon: float
+    ele_m: float | None
+    speed_mps: float | None
+
+
+class SamplesResponse(BaseModel):
+    """A decimated sample series plus the effective stride."""
+
+    samples: list[SampleResponse]
+    stride: int
+
+
+class PlaceCreate(BaseModel):
+    """A place the owner names once and sessions are labelled against."""
+
+    name: str = Field(min_length=1, max_length=300)
+    lat: float = Field(ge=-90.0, le=90.0)
+    lon: float = Field(ge=-180.0, le=180.0)
+    radius_m: int = Field(default=150, ge=1, le=100_000)
+    kind: Literal["place", "home", "park", "trail", "other"] = "place"
+
+
+class PlacePatch(BaseModel):
+    """Editable place fields; omitting one leaves it unchanged."""
+
+    name: str | None = Field(default=None, min_length=1, max_length=300)
+    lat: float | None = Field(default=None, ge=-90.0, le=90.0)
+    lon: float | None = Field(default=None, ge=-180.0, le=180.0)
+    radius_m: int | None = Field(default=None, ge=1, le=100_000)
+    kind: Literal["place", "home", "park", "trail", "other"] | None = None
+
+
+class PlaceListResponse(BaseModel):
+    """The user's places plus the number returned."""
+
+    places: list[PlaceResponse]
+    count: int
 
 
 def _acked_seq(db: sqlite3.Connection, session_id: str) -> int:
@@ -872,4 +1137,487 @@ def recompute_session(
     return SessionResponse.from_session(session)
 
 
+@router.get("/summary", response_model=SummaryResponse)
+def get_summary(
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+    period: SummaryPeriod = Query(default="week"),
+    from_date: date | None = Query(default=None, alias="from"),
+    to_date: date | None = Query(default=None, alias="to"),
+    tz: str | None = Query(default=None),
+) -> SummaryResponse:
+    """Totals over recorded sessions, grouped by the owner's local dates.
+
+    ``from``/``to`` (inclusive) override ``period``. Only ``recorded`` rows
+    count; candidate rows are reported as ``candidate_count`` and pending or
+    dismissed rows never appear at all. ``longest`` is the farthest session in
+    the window (ties broken by moving time).
+    """
+    zone = _resolve_zone(tz)
+    start, end = _summary_bounds(db, ctx.user_id, period, from_date, to_date, zone)
+    sessions = _recorded_between(db, ctx.user_id, "recorded", start, end, zone)
+    candidates = _recorded_between(db, ctx.user_id, "candidate", start, end, zone)
+
+    active_days = {
+        _local_date(_parse(session.started_at), zone)
+        for session in sessions
+        if session.moving_s >= ACTIVE_DAY_MOVING_S
+    }
+    longest = (
+        max(sessions, key=lambda session: (session.distance_m, session.moving_s))
+        if sessions
+        else None
+    )
+
+    return SummaryResponse(
+        from_date=start.isoformat(),
+        to_date=end.isoformat(),
+        sessions=len(sessions),
+        active_days=len(active_days),
+        moving_s=sum(session.moving_s for session in sessions),
+        distance_m=sum(session.distance_m for session in sessions),
+        longest=None
+        if longest is None
+        else LongestSummary(
+            activity_id=longest.id,
+            started_at=longest.started_at,
+            moving_s=longest.moving_s,
+            distance_m=longest.distance_m,
+        ),
+        candidate_count=len(candidates),
+    )
+
+
+@router.get("/trend", response_model=TrendResponse)
+def get_trend(
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+    weeks: int = Query(default=12, ge=1, le=MAX_TREND_WEEKS),
+    tz: str | None = Query(default=None),
+) -> TrendResponse:
+    """Monday-anchored weekly buckets, oldest first, with empty weeks included."""
+    zone = _resolve_zone(tz)
+    today = datetime.now(UTC).astimezone(zone).date()
+    current_monday = today - timedelta(days=today.weekday())
+    starts = [
+        current_monday - timedelta(days=7 * (weeks - 1 - index))
+        for index in range(weeks)
+    ]
+    sessions = _recorded_between(
+        db, ctx.user_id, "recorded", starts[0], starts[-1] + timedelta(days=6), zone
+    )
+
+    buckets = {
+        start: {
+            "sessions": 0,
+            "moving_s": 0,
+            "distance_m": 0.0,
+            "active_days": set(),
+        }
+        for start in starts
+    }
+    for session in sessions:
+        local = _local_date(_parse(session.started_at), zone)
+        start = local - timedelta(days=local.weekday())
+        bucket = buckets.get(start)
+        if bucket is None:
+            continue
+        bucket["sessions"] += 1
+        bucket["moving_s"] += session.moving_s
+        bucket["distance_m"] += session.distance_m
+        if session.moving_s >= ACTIVE_DAY_MOVING_S:
+            bucket["active_days"].add(local)
+
+    return TrendResponse(
+        weeks=[
+            TrendWeek(
+                start_date=start.isoformat(),
+                sessions=buckets[start]["sessions"],
+                moving_s=buckets[start]["moving_s"],
+                distance_m=buckets[start]["distance_m"],
+                active_days=len(buckets[start]["active_days"]),
+            )
+            for start in starts
+        ]
+    )
+
+
+@router.get("/records", response_model=RecordsResponse)
+def get_records(
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+    tz: str | None = Query(default=None),
+) -> RecordsResponse:
+    """Personal bests: longest duration, longest distance, fastest run pace."""
+    # ``tz`` is accepted for parity with the other analytics routes and to
+    # reject an unknown zone; record values are timezone-independent.
+    _resolve_zone(tz)
+    rows = fetch_all(
+        db,
+        "SELECT * FROM movement_sessions WHERE user_id = ? AND status = 'recorded' "
+        "ORDER BY started_at, id",
+        (ctx.user_id,),
+    )
+    sessions = [Session.from_row(row) for row in rows]
+    records: list[RecordEntry] = []
+
+    if sessions:
+        longest_time = max(sessions, key=lambda session: session.duration_s)
+        records.append(
+            RecordEntry(
+                name="longest_duration",
+                value=float(longest_time.duration_s),
+                unit="s",
+                activity_id=longest_time.id,
+                started_at=longest_time.started_at,
+            )
+        )
+        longest_distance = max(sessions, key=lambda session: session.distance_m)
+        records.append(
+            RecordEntry(
+                name="longest_distance",
+                value=float(longest_distance.distance_m),
+                unit="m",
+                activity_id=longest_distance.id,
+                started_at=longest_distance.started_at,
+            )
+        )
+        runs = [
+            session
+            for session in sessions
+            if session.kind == "run"
+            and session.distance_m >= 1_000.0
+            and session.avg_pace_s_km is not None
+        ]
+        if runs:
+            fastest = min(runs, key=lambda session: session.avg_pace_s_km or 0.0)
+            records.append(
+                RecordEntry(
+                    name="fastest_run_pace",
+                    value=float(fastest.avg_pace_s_km or 0.0),
+                    unit="s/km",
+                    activity_id=fastest.id,
+                    started_at=fastest.started_at,
+                )
+            )
+    return RecordsResponse(records=records)
+
+
+@router.get("/sessions/{session_id}/route.geojson")
+def get_route_geojson(
+    session_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> JSONResponse:
+    """The full recorded LineString plus start/end Points (no trimming)."""
+    repo = SessionRepo(db)
+    try:
+        repo.get(ctx.user_id, session_id)
+    except LookupError as exc:
+        raise _not_found() from exc
+
+    points = repo.list_points(ctx.user_id, session_id)
+    coordinates = [
+        [point.lon, point.lat]
+        if point.ele_m is None
+        else [point.lon, point.lat, point.ele_m]
+        for point in points
+    ]
+    features: list[dict[str, Any]] = [
+        {
+            "type": "Feature",
+            "geometry": {"type": "LineString", "coordinates": coordinates},
+            "properties": {
+                "activity_id": session_id,
+                "point_count": len(coordinates),
+            },
+        }
+    ]
+    if points:
+        for role, point in (("start", points[0]), ("end", points[-1])):
+            position = (
+                [point.lon, point.lat]
+                if point.ele_m is None
+                else [point.lon, point.lat, point.ele_m]
+            )
+            features.append(
+                {
+                    "type": "Feature",
+                    "geometry": {"type": "Point", "coordinates": position},
+                    "properties": {"role": role, "activity_id": session_id},
+                }
+            )
+
+    return JSONResponse(
+        content={"type": "FeatureCollection", "features": features},
+        media_type="application/geo+json",
+    )
+
+
+@router.get("/sessions/{session_id}/samples", response_model=SamplesResponse)
+def get_samples(
+    session_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+    stride: int = Query(default=1, ge=1),
+    max_points: int = Query(default=DEFAULT_SAMPLE_POINTS, ge=1),
+) -> SamplesResponse:
+    """A decimated chart series; never more than the 10 000-point cap."""
+    cap = max(1, min(MAX_SAMPLE_POINTS, max_points))
+    points = SessionRepo(db).list_points(
+        ctx.user_id, session_id, stride=stride, limit=cap
+    )
+    return SamplesResponse(
+        samples=[
+            SampleResponse(
+                t_ms=point.t_ms,
+                lat=point.lat,
+                lon=point.lon,
+                ele_m=point.ele_m,
+                speed_mps=point.speed_mps,
+            )
+            for point in points
+        ],
+        stride=stride,
+    )
+
+
+@router.get("/sessions/{session_id}/export.gpx")
+def export_gpx(
+    session_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> Response:
+    """Privacy-safe GPX: creator only, no device, author, or extended metadata."""
+    repo = SessionRepo(db)
+    try:
+        session = repo.get(ctx.user_id, session_id)
+    except LookupError as exc:
+        raise _not_found() from exc
+
+    points = repo.list_points(ctx.user_id, session_id)
+    document = gpxpy.gpx.GPX()
+    document.creator = "Potaeto"
+    document.time = _parse(session.started_at)
+    track = gpxpy.gpx.GPXTrack()
+    document.tracks.append(track)
+    segment = gpxpy.gpx.GPXTrackSegment()
+    track.segments.append(segment)
+    for point in points:
+        segment.points.append(
+            gpxpy.gpx.GPXTrackPoint(
+                latitude=point.lat,
+                longitude=point.lon,
+                elevation=point.ele_m,
+                time=datetime.fromtimestamp(point.t_ms / 1000, tz=UTC),
+            )
+        )
+
+    return Response(
+        content=document.to_xml(),
+        media_type="application/gpx+xml",
+        headers={
+            "Content-Disposition": f'attachment; filename="{session.id}.gpx"'
+        },
+    )
+
+
+@router.get("/places", response_model=PlaceListResponse)
+def list_places(
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> PlaceListResponse:
+    """List the user's named places by name."""
+    places = PlaceRepo(db).list(ctx.user_id)
+    return PlaceListResponse(
+        places=[PlaceResponse.from_place(place) for place in places],
+        count=len(places),
+    )
+
+
+@router.post(
+    "/places",
+    response_model=PlaceResponse,
+    status_code=http_status.HTTP_201_CREATED,
+)
+def create_place(
+    payload: PlaceCreate,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> PlaceResponse:
+    """Name a place once; sessions are then labelled by containment."""
+    try:
+        place = PlaceRepo(db).create(
+            ctx.user_id,
+            name=payload.name,
+            lat=payload.lat,
+            lon=payload.lon,
+            radius_m=payload.radius_m,
+            kind=payload.kind,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    return PlaceResponse.from_place(place)
+
+
+@router.patch("/places/{place_id}", response_model=PlaceResponse)
+def patch_place(
+    place_id: str,
+    payload: PlacePatch,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> PlaceResponse:
+    """Edit a place's name, centre, radius, or kind."""
+    try:
+        place = PlaceRepo(db).update(
+            ctx.user_id,
+            place_id,
+            name=payload.name,
+            lat=payload.lat,
+            lon=payload.lon,
+            radius_m=payload.radius_m,
+            kind=payload.kind,
+        )
+    except LookupError as exc:
+        raise _place_not_found() from exc
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    return PlaceResponse.from_place(place)
+
+
+@router.delete("/places/{place_id}", status_code=http_status.HTTP_204_NO_CONTENT)
+def delete_place(
+    place_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> Response:
+    """Hard-delete a place; linked sessions keep history with a NULL place.
+
+    A repeat delete stays a 204, while an id that belongs to another user is a
+    404 so one owner can never confirm or clear another owner's place.
+    """
+    row = fetch_one(
+        db, "SELECT user_id FROM movement_places WHERE id = ?", (place_id,)
+    )
+    if row is not None and row["user_id"] != ctx.user_id:
+        raise _place_not_found()
+    PlaceRepo(db).delete(ctx.user_id, place_id)
+    return Response(status_code=http_status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/import", response_model=SessionResponse)
+async def import_track(
+    file: Annotated[UploadFile, File(...)],
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> SessionResponse:
+    """Import a GPX/TCX file, run the pipeline, and dedupe it.
+
+    Identical bytes are answered from ``raw_sha256`` before parsing. A
+    different file that describes an already-recorded walk is resolved by the
+    same overlap rule as completion; the surviving session is returned either
+    way.
+    """
+    filename = file.filename or ""
+    try:
+        raw_format = detect_format(filename, file.content_type)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+
+    data = await file.read(MAX_IMPORT_BYTES + 1)
+    if len(data) > MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=http_status.HTTP_413_CONTENT_TOO_LARGE,
+            detail="movement import exceeds 5 MB",
+        )
+    if not data:
+        raise _bad_request(ValueError("movement import is empty"))
+
+    digest = hashlib.sha256(data).hexdigest()
+    existing = _session_by_raw_sha(db, ctx.user_id, digest)
+    if existing is not None:
+        return SessionResponse.from_session(existing)
+
+    settings = movement_settings()
+    raw_path: Path | None = None
+    try:
+        _, raw_path = store_raw(settings, data, raw_format)
+        points = parse_gpx(data) if raw_format == "gpx" else parse_tcx(data)
+    except ValueError as exc:
+        _remove_raw(db, raw_path, digest)
+        raise _bad_request(exc) from exc
+
+    started = datetime.fromtimestamp(min(p.t_ms for p in points) / 1000, tz=UTC)
+    ended = datetime.fromtimestamp(max(p.t_ms for p in points) / 1000, tz=UTC)
+    if (ended - started).total_seconds() > MAX_SESSION_SECONDS:
+        _remove_raw(db, raw_path, digest)
+        raise _bad_request(ValueError("session duration must not exceed 24 hours"))
+
+    repo = SessionRepo(db)
+    session = repo.create(
+        ctx.user_id,
+        kind="walk",
+        source="import",
+        started_at=_iso(started),
+        ended_at=_iso(ended),
+        tz_offset_min=0,
+        device_id=ctx.device_id,
+    )
+    with repo.write_transaction():
+        repo.conn.execute(
+            "UPDATE movement_sessions SET raw_sha256 = ?, raw_format = ? "
+            "WHERE id = ? AND user_id = ?",
+            (digest, raw_format, session.id, ctx.user_id),
+        )
+    repo.add_points(ctx.user_id, session.id, points)
+    session = repo.get(ctx.user_id, session.id)
+
+    generated: list[Event] = []
+    try:
+        derived = compute(
+            points, [], source="import", generated_events=generated
+        )
+    except ValueError as exc:
+        repo.hard_delete(ctx.user_id, session.id)
+        _remove_raw(db, raw_path, digest)
+        raise _bad_request(exc) from exc
+
+    if derived.status == "discard":
+        repo.hard_delete(ctx.user_id, session.id)
+        _remove_raw(db, raw_path, digest)
+        raise _bad_request(ValueError("imported track is too short to record"))
+
+    duplicates = _duplicate_candidates(repo, ctx.user_id, session, started, ended)
+    incoming_span = ended - started
+    beating = next(
+        (
+            other
+            for other in duplicates
+            if not _incoming_wins(session, incoming_span, other)
+        ),
+        None,
+    )
+
+    if beating is not None:
+        repo.hard_delete(ctx.user_id, session.id)
+        _remove_raw(db, raw_path, digest)
+        return SessionResponse.from_session(beating)
+
+    with repo.write_transaction():
+        for other in duplicates:
+            repo.hard_delete(ctx.user_id, other.id)
+        repo.replace_laps(ctx.user_id, session.id, derived.laps)
+        _persist_generated_events(repo, ctx.user_id, session.id, generated)
+        place = _resolve_place(PlaceRepo(db), ctx.user_id, points)
+        if place is not None:
+            repo.update(ctx.user_id, session.id, place_id=place.id)
+        try:
+            session = repo.set_derived(ctx.user_id, session.id, derived)
+        except ValueError as exc:  # pragma: no cover - pipeline output validated
+            raise _bad_request(exc) from exc
+
+    return SessionResponse.from_session(session)
+
+
 __all__ = ["router"]
+
