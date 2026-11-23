@@ -80,9 +80,10 @@ export default function HomePage() {
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 pt-8 max-w-xl mx-auto">
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 pt-8 max-w-xl mx-auto">
             {[
               { icon: '💬', label: 'Chat', href: '/chat' },
+              { icon: '🚶', label: 'Movement', href: '/movement' },
               { icon: '🧠', label: 'Memory', href: '/memory' },
               { icon: '🔌', label: 'Hardware', href: '/hardware' },
               { icon: '⏰', label: 'Schedules', href: null },
