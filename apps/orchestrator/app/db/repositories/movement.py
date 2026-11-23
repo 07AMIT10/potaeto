@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 from datetime import UTC, date, datetime
 from typing import Any
 
@@ -204,42 +205,56 @@ class SessionRepo(BaseRepo):
         ended = _timestamp(ended_at, "ended_at")
         confidence_value = _confidence(confidence)
 
-        if session_id is not None:
-            existing = self._one(
-                "SELECT user_id FROM movement_sessions WHERE id = ?", (session_id,)
-            )
-            if existing is not None:
-                if existing["user_id"] != user_id:
-                    raise LookupError(f"session {session_id!r} not found")
-                return self.get(user_id, session_id)
-
         identifier = session_id or new_id("act")
         now = _now()
         with self.write_transaction():
-            self.conn.execute(
-                """
-                INSERT INTO movement_sessions (
-                    id, user_id, kind, source, status, started_at, ended_at,
-                    tz_offset_min, duration_s, moving_s, distance_m, ascent_m,
-                    descent_m, point_count, confidence, pipeline_ver, device_id,
-                    created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, '1', ?, ?, ?)
-                """,
-                (
-                    identifier,
-                    user_id,
-                    kind_value,
-                    source_value,
-                    status_value,
-                    started,
-                    ended,
-                    int(tz_offset_min),
-                    confidence_value,
-                    device_id,
-                    now,
-                    now,
-                ),
-            )
+            # Probe inside the write transaction so two concurrent same-id
+            # creates serialize instead of both trying to insert.
+            if session_id is not None:
+                existing = self._one(
+                    "SELECT user_id FROM movement_sessions WHERE id = ?",
+                    (session_id,),
+                )
+                if existing is not None:
+                    if existing["user_id"] != user_id:
+                        raise LookupError(f"session {session_id!r} not found")
+                    return self.get(user_id, session_id)
+            try:
+                self.conn.execute(
+                    """
+                    INSERT INTO movement_sessions (
+                        id, user_id, kind, source, status, started_at, ended_at,
+                        tz_offset_min, duration_s, moving_s, distance_m, ascent_m,
+                        descent_m, point_count, confidence, pipeline_ver, device_id,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, 0, ?, '1', ?, ?, ?)
+                    """,
+                    (
+                        identifier,
+                        user_id,
+                        kind_value,
+                        source_value,
+                        status_value,
+                        started,
+                        ended,
+                        int(tz_offset_min),
+                        confidence_value,
+                        device_id,
+                        now,
+                        now,
+                    ),
+                )
+            except sqlite3.IntegrityError:
+                # Another connection won the same-id race; return its row.
+                if session_id is None:
+                    raise
+                existing = self._one(
+                    "SELECT user_id FROM movement_sessions WHERE id = ?",
+                    (session_id,),
+                )
+                if existing is None or existing["user_id"] != user_id:
+                    raise
+                return self.get(user_id, session_id)
         return self.get(user_id, identifier)
 
     def get(self, user_id: str, session_id: str) -> Session:
@@ -343,8 +358,8 @@ class SessionRepo(BaseRepo):
         """Patch the supplied session fields and bump ``updated_at``.
 
         ``None`` means "leave unchanged". Clearing is explicit: ``note=""`` and
-        ``route_label=""`` store an empty string, and ``place_id=""`` (or
-        ``None``) removes the place. Omitting ``place_id`` keeps it.
+        ``route_label=""`` store an empty string, and ``place_id=""`` removes the
+        place. Omitting ``place_id`` (or passing ``None``) keeps it.
 
         Raises:
             LookupError: if the session or the target place is missing/foreign.
@@ -362,8 +377,11 @@ class SessionRepo(BaseRepo):
         if status is not None:
             values["status"] = _choice(status, SESSION_STATUSES, "status")
         if not isinstance(place_id, _Unset):
-            if place_id is None or place_id == "":
+            if place_id == "":
                 values["place_id"] = None
+            elif place_id is None:
+                # ``None`` means "leave unchanged"; only "" clears the place.
+                pass
             elif not isinstance(place_id, str):
                 raise ValueError("place_id must be text")
             else:
@@ -389,8 +407,13 @@ class SessionRepo(BaseRepo):
     def set_derived(self, user_id: str, session_id: str, derived: Derived) -> Session:
         """Write the pipeline's derived numbers without touching user fields.
 
+        ``kind`` and ``status`` are also pipeline outputs (classification and
+        outcome), so they are written only when the caller supplies them;
+        ``None`` leaves the stored value untouched.
+
         Raises:
             LookupError: if the session is missing or owned by another user.
+            ValueError: if a supplied kind/status is not a known value.
         """
         self.get(user_id, session_id)
         values = {
@@ -409,6 +432,10 @@ class SessionRepo(BaseRepo):
             "confidence": _confidence(derived.confidence),
             "pipeline_ver": str(derived.pipeline_ver),
         }
+        if derived.kind is not None:
+            values["kind"] = _choice(derived.kind, SESSION_KINDS, "kind")
+        if derived.status is not None:
+            values["status"] = _choice(derived.status, SESSION_STATUSES, "status")
         assignments = [f"{column} = ?" for column in values]
         params = list(values.values())
         assignments.append("updated_at = ?")
