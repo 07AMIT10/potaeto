@@ -2,6 +2,7 @@
 
 import dynamic from 'next/dynamic';
 import { useMemo, useState, type CSSProperties } from 'react';
+import { resolveCoreBaseUrl } from '@/lib/core/config';
 import type { MovementRoute, MovementSample } from '@/lib/movement/types';
 
 /**
@@ -13,24 +14,54 @@ export const DEFAULT_MAP_STYLE_URL =
   process.env.NEXT_PUBLIC_MOVEMENT_MAP_STYLE?.trim() || '/map/style.json';
 
 /**
- * Content-Security-Policy for the detail page. MapLibre spawns a same-origin
- * worker and may draw blob images; everything else stays same-origin so the
- * page cannot contact a third-party tile, font, or analytics host.
+ * Origin of the configured core, when it is not the document origin.
+ *
+ * On the web the core is same-origin and the resolver returns `''`, so there is
+ * nothing to add. On Tauri/Android the app is served from `tauri.localhost`
+ * while the core lives at the configured origin, so `connect-src 'self'` alone
+ * would block every `/v1/*` call. Only the origin is used: no path, credentials,
+ * or wildcard, and never a hardcoded host.
  */
-export const MOVEMENT_CSP = [
-  "default-src 'self'",
-  `script-src 'self' 'unsafe-inline'${
-    process.env.NODE_ENV === 'production' ? '' : " 'unsafe-eval'"
-  }`,
-  "style-src 'self' 'unsafe-inline'",
-  "img-src 'self' data: blob:",
-  "font-src 'self'",
-  "connect-src 'self'",
-  "worker-src 'self' blob:",
-  "child-src 'self' blob:",
-  "object-src 'none'",
-  "base-uri 'self'",
-].join('; ');
+export function coreOrigin(coreBaseUrl?: string): string | null {
+  const base = (coreBaseUrl ?? resolveCoreBaseUrl()).trim();
+  if (!base) return null;
+  const documentHref =
+    typeof window === 'undefined' ? undefined : window.location.href;
+  try {
+    const origin = new URL(base, documentHref).origin;
+    if (!origin || origin === 'null' || !/^https?:\/\//.test(origin)) return null;
+    return origin;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Content-Security-Policy for the detail page. MapLibre spawns a same-origin
+ * worker and may draw blob images; everything else stays same-origin (plus the
+ * configured core origin) so the page cannot contact a third-party tile, font,
+ * or analytics host.
+ */
+export function movementCsp(coreBaseUrl?: string): string {
+  const origin = coreOrigin(coreBaseUrl);
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'unsafe-inline'${
+      process.env.NODE_ENV === 'production' ? '' : " 'unsafe-eval'"
+    }`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob:",
+    "font-src 'self'",
+    `connect-src 'self'${origin ? ` ${origin}` : ''}`,
+    "worker-src 'self' blob:",
+    "child-src 'self' blob:",
+    "object-src 'none'",
+    "base-uri 'self'",
+  ].join('; ');
+}
+
+/** Same-origin default; prefer `movementCsp(serverUrl)` once the core resolves. */
+export const MOVEMENT_CSP = movementCsp();
 
 // MapLibre v6 is ESM-only and needs WebGL2, so it is only ever imported in a
 // client-only chunk. This module itself is safe to prerender.

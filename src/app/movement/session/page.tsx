@@ -1,10 +1,10 @@
 'use client';
 
-import { Suspense } from 'react';
+import { Suspense, useMemo } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
-import { MOVEMENT_CSP } from '@/components/movement/MovementMap';
+import { movementCsp } from '@/components/movement/MovementMap';
 import { SessionDetail } from '@/components/movement/SessionDetail';
 
 function SessionFallback() {
@@ -23,7 +23,11 @@ function SessionFallback() {
 function SessionPageContent() {
   const searchParams = useSearchParams();
   const sessionId = searchParams?.get('id') ?? '';
-  const { booted, online, agent } = useCore();
+  const { booted, online, agent, serverUrl } = useCore();
+  // The core origin (Tauri/Android) must be reachable from this document, which
+  // is served from the Tauri origin, not the core's. Derived from the resolved
+  // client base URL, never hardcoded; same-origin deployments add nothing.
+  const csp = useMemo(() => movementCsp(serverUrl), [serverUrl]);
 
   if (!booted) return <SessionFallback />;
 
@@ -55,7 +59,7 @@ function SessionPageContent() {
 
   return (
     <main className="min-h-screen flex flex-col max-w-5xl mx-auto w-full px-3 sm:px-6 py-4 sm:py-6 pt-safe pb-safe">
-      <meta httpEquiv="Content-Security-Policy" content={MOVEMENT_CSP} />
+      <meta httpEquiv="Content-Security-Policy" content={csp} />
       <nav className="flex items-center justify-between gap-3 pb-4 sm:pb-6 border-b border-[var(--card-border)] mb-4 sm:mb-6">
         <div className="flex min-w-0 items-center gap-2">
           <Link
