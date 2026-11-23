@@ -243,6 +243,59 @@ def test_set_derived_updates_only_derived_fields(repo):
         repo.set_derived("u2", session.id, derived)
 
 
+def test_set_derived_can_change_kind_and_status(repo):
+    session = make_session(repo)
+    assert session.kind == "walk"
+    assert session.status == "pending"
+
+    classified = repo.set_derived(
+        "u1",
+        session.id,
+        Derived(kind="run", status="recorded", distance_m=3_000.0),
+    )
+    assert classified.kind == "run"
+    assert classified.status == "recorded"
+    assert classified.distance_m == pytest.approx(3_000.0)
+
+    # None means "leave the stored value alone".
+    unchanged = repo.set_derived("u1", session.id, Derived(distance_m=3_100.0))
+    assert unchanged.kind == "run"
+    assert unchanged.status == "recorded"
+    assert unchanged.distance_m == pytest.approx(3_100.0)
+
+    with pytest.raises(ValueError):
+        repo.set_derived("u1", session.id, Derived(kind="swim"))
+    with pytest.raises(ValueError):
+        repo.set_derived("u1", session.id, Derived(status="confirmed"))
+
+
+def test_create_same_id_twice_in_succession_returns_the_same_row(repo, db):
+    first = repo.create(
+        "u1",
+        session_id="act_race",
+        kind="walk",
+        source="tap",
+        started_at=STARTED,
+        ended_at=ENDED,
+        tz_offset_min=0,
+    )
+    second = repo.create(
+        "u1",
+        session_id="act_race",
+        kind="walk",
+        source="tap",
+        started_at=STARTED,
+        ended_at=ENDED,
+        tz_offset_min=0,
+    )
+
+    assert second == first
+    stored = db.execute(
+        "SELECT COUNT(*) FROM movement_sessions WHERE id = ?", ("act_race",)
+    ).fetchone()[0]
+    assert stored == 1
+
+
 def test_update_clears_place_and_route_label_only_when_asked(repo):
     session = make_session(repo)
     place = PlaceRepo(repo.conn).create("u1", name="Park", lat=10.0, lon=20.0)
@@ -255,6 +308,10 @@ def test_update_clears_place_and_route_label_only_when_asked(repo):
     assert kept.place_id == place.id
     assert kept.route_label == "morning loop"
     assert kept.note == "felt good"
+
+    still_attached = repo.update("u1", session.id, place_id=None)
+    assert still_attached.place_id == place.id
+    assert still_attached.route_label == "morning loop"
 
     cleared = repo.update("u1", session.id, place_id="", route_label="")
     assert cleared.place_id is None

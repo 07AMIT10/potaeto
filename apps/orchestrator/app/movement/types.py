@@ -110,7 +110,12 @@ class Split:
 
 @dataclass(frozen=True)
 class Derived:
-    """The recomputable numbers the metrics pipeline writes onto a session."""
+    """The recomputable numbers the metrics pipeline writes onto a session.
+
+    ``kind`` and ``status`` are also pipeline outputs; ``None`` means "leave the
+    stored value alone" (for example, recompute never overturns a manual
+    dismissal).
+    """
 
     duration_s: int = 0
     moving_s: int = 0
@@ -126,6 +131,8 @@ class Derived:
     point_count: int = 0
     confidence: float | None = None
     pipeline_ver: str = "1"
+    kind: str | None = None
+    status: str | None = None
 
 
 @dataclass(frozen=True)
