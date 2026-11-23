@@ -17,6 +17,8 @@ data class StoredSession(
   val ackedSeq: Long,
   val heartbeat: Long,
   val source: String,
+  /** Persisted step total for an automatic session; 0 for tap rows. */
+  val steps: Int,
 )
 
 /** A raw GNSS fix. `lat`/`lon` are degrees; the server converts to e7 ints. */
@@ -72,7 +74,7 @@ class MovementStore private constructor(context: Context) :
     const val SOURCE_AUTO = "auto"
 
     private const val DB_NAME = "movement.db"
-    private const val VERSION = 2
+    private const val VERSION = 3
 
     @Volatile
     private var instance: MovementStore? = null
@@ -107,7 +109,8 @@ class MovementStore private constructor(context: Context) :
           last_seq           INTEGER NOT NULL DEFAULT -1,
           acked_seq          INTEGER NOT NULL DEFAULT -1,
           heartbeat          INTEGER NOT NULL,
-          source             TEXT NOT NULL DEFAULT 'tap'
+          source             TEXT NOT NULL DEFAULT 'tap',
+          steps              INTEGER NOT NULL DEFAULT 0
       )
       """.trimIndent()
     )
@@ -148,6 +151,11 @@ class MovementStore private constructor(context: Context) :
     if (oldVersion < 2) {
       db.execSQL("ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'tap'")
     }
+    // v3: automatic sessions persist their step total so a process restart can
+    // resume without losing or double-counting the earlier steps.
+    if (oldVersion < 3) {
+      db.execSQL("ALTER TABLE sessions ADD COLUMN steps INTEGER NOT NULL DEFAULT 0")
+    }
   }
 
   /**
@@ -173,6 +181,7 @@ class MovementStore private constructor(context: Context) :
         put("acked_seq", -1L)
         put("heartbeat", now)
         put("source", source)
+        put("steps", 0)
       }
       writableDatabase.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_IGNORE)
     }
@@ -386,6 +395,21 @@ class MovementStore private constructor(context: Context) :
     }
   }
 
+  /**
+   * Persists the detector's step total for an automatic session.
+   *
+   * Called on every 30 s heartbeat and again at the end, so a process death
+   * resumes at the right count instead of restarting from zero.
+   */
+  fun updateSteps(id: String, steps: Int) {
+    synchronized(lock) {
+      writableDatabase.execSQL(
+        "UPDATE sessions SET steps = ? WHERE id = ?",
+        arrayOf<Any>(steps.coerceAtLeast(0), id),
+      )
+    }
+  }
+
   /** Drops every local row for an acknowledged session. */
   fun deleteSession(id: String) {
     synchronized(lock) {
@@ -422,5 +446,6 @@ class MovementStore private constructor(context: Context) :
       ackedSeq = cursor.getLong(cursor.getColumnIndexOrThrow("acked_seq")),
       heartbeat = cursor.getLong(cursor.getColumnIndexOrThrow("heartbeat")),
       source = cursor.getString(cursor.getColumnIndexOrThrow("source")),
+      steps = cursor.getInt(cursor.getColumnIndexOrThrow("steps")),
     )
 }

@@ -62,6 +62,10 @@ persisted point and uploaded; the server classifies the short/uncertain result
 as a candidate. A force-stop cannot be recovered by any of this; the next launch
 finalises the open row.
 
+The detector's step total is persisted on every 30 s heartbeat
+(`sessions.steps`, schema v3), so a resumed automatic walk continues from the
+persisted count and does not lose or double-count the pre-restart steps.
+
 ### Degradation when location is missing
 
 The watcher never silently fails:
@@ -188,13 +192,14 @@ The detector is covered by the build plus these checks on the phone:
 
 | Check | Expected |
 |---|---|
-| Arm from the setup toggle | notification “Watching for a walk”, `foreground types=8` (`health`) in logcat |
-| Ride in a car / handle the phone | candidate windows logged, no confirmed walk, detector released within 90 s |
-| Walk 10 minutes, screen off | confirm logged, `foreground types=12` (`health\|location`), fixes flushed, `source=auto` |
-| Stop walking 2 minutes | `walk ended reason=stationary`, row finalised, upload attempt, notification returns to watching |
+| Arm from the setup toggle | notification “Watching for a walk”, `foreground types=256` (`health`) in logcat |
+| Ride in a car / handle the phone | candidate windows logged, no confirmed walk, detector released within 90 s even when no further step events arrive (the timeout runnable, not a step callback, releases it) |
+| Walk 10 minutes, screen off | confirm logged, `foreground types=264` (`health\|location`), fixes flushed, `source=auto` |
+| Stop walking 2 minutes | `walk ended reason=stationary` using the persisted step total; row finalised, upload attempt, notification returns to watching |
+| Indoor classification / GPS error | GPS stops, detector speed is cleared to unknown, and a subsequent 120 s no-step stretch ends as `stationary` instead of waiting for the 10-minute moving cap |
 | Walk indoors without GPS | classify `indoor`, GPS stops, steps kept, route marked unavailable |
 | Reboot while armed | service back within 2 minutes, notification present, no duplicate session |
-| Reboot mid-walk with background location | same session resumed, `gps_gap` event, one session |
+| Reboot mid-walk with background location | same session resumed, `gps_gap` event, one session, `resumed walking steps=<persisted>` and the final `auto_end` step count includes both halves |
 | Reboot mid-walk without background location | row finalised, uploaded, no resume |
 | Turn the toggle off | notification gone; a tap session already recording continues, then stops |
 | Swipe the app away and relaunch | UI renders (window recreated if needed), service still alive |
