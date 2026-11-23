@@ -1,0 +1,370 @@
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { CoreError } from '@/lib/core/client';
+import type {
+  MovementPlace,
+  MovementRoute,
+  MovementSample,
+  MovementSessionDetail,
+  MovementSessionPatch,
+  MovementSplit,
+} from '@/lib/movement/types';
+import { MovementApi } from '@/lib/movement/api';
+import { useCore } from '@/components/providers/CoreProvider';
+import { MovementMap } from './MovementMap';
+import { SessionChart } from './SessionChart';
+import { SessionDetail } from './SessionDetail';
+
+vi.mock('@/lib/movement/api', () => ({ MovementApi: vi.fn() }));
+vi.mock('@/components/providers/CoreProvider', () => ({ useCore: vi.fn() }));
+
+// MapLibre GL v6 is ESM-only and needs WebGL2; jsdom can do neither. The map
+// wrapper is a separate client-only chunk, but a style URL still loads it, so
+// the module itself is mocked. No MapLibre internals are asserted.
+vi.mock('maplibre-gl', () => ({
+  default: {
+    Map: vi.fn(),
+    AttributionControl: vi.fn(),
+    addProtocol: vi.fn(),
+  },
+  Map: vi.fn(),
+  AttributionControl: vi.fn(),
+  addProtocol: vi.fn(),
+}));
+vi.mock('pmtiles', () => ({ Protocol: vi.fn(() => ({ tile: vi.fn() })) }));
+
+// uPlot draws to canvas; keep the constructor and expose the opts so the test
+// can drive the cursor hook the same way a pointer move would.
+const { uplotInstances } = vi.hoisted(() => ({
+  uplotInstances: [] as Array<{ opts: Record<string, any>; data: unknown }>,
+}));
+vi.mock('uplot', () => ({
+  default: class MockUPlot {
+    opts: Record<string, any>;
+    data: unknown;
+    constructor(opts: Record<string, any>, data: unknown) {
+      this.opts = opts;
+      this.data = data;
+      uplotInstances.push(this);
+    }
+    setSize() {}
+    setCursor() {}
+    destroy() {}
+  },
+}));
+
+const lap = (overrides: Partial<MovementSplit> = {}): MovementSplit => ({
+  idx: 0,
+  startMs: 0,
+  endMs: 660_000,
+  distanceM: 1000,
+  durationS: 660,
+  avgHr: null,
+  ascentM: 2,
+  ...overrides,
+});
+
+const detail = (
+  overrides: Partial<MovementSessionDetail> = {},
+): MovementSessionDetail => ({
+  id: 'act_1',
+  userId: 'u1',
+  kind: 'run',
+  source: 'tap',
+  status: 'recorded',
+  startedAt: '2026-11-23T09:00:00+00:00',
+  endedAt: '2026-11-23T09:22:00+00:00',
+  tzOffsetMin: 0,
+  durationS: 1320,
+  movingS: 1260,
+  distanceM: 5000,
+  ascentM: 5,
+  descentM: 4,
+  avgSpeedMps: 3.97,
+  avgPaceSecKm: 330,
+  steps: 5200,
+  cadenceSpm: 165,
+  avgHr: null,
+  maxHr: null,
+  pointCount: 1320,
+  confidence: 0.98,
+  placeId: null,
+  routeLabel: '',
+  note: '',
+  pipelineVer: '1',
+  rawSha256: null,
+  rawFormat: null,
+  deviceId: null,
+  createdAt: '2026-11-23T09:22:30+00:00',
+  updatedAt: '2026-11-23T09:22:30+00:00',
+  laps: [lap(), lap({ idx: 1, distanceM: 1010, durationS: 700, ascentM: 3 })],
+  events: [],
+  place: null,
+  ...overrides,
+});
+
+const route = (): MovementRoute => ({
+  type: 'FeatureCollection',
+  features: [
+    {
+      type: 'Feature',
+      geometry: {
+        type: 'LineString',
+        coordinates: [
+          [0, 0],
+          [0.01, 0.008],
+          [0.02, 0.016],
+        ],
+      },
+      properties: { activityId: 'act_1' },
+    },
+    {
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [0, 0] },
+      properties: { activityId: 'act_1', role: 'start' },
+    },
+    {
+      type: 'Feature',
+      geometry: { type: 'Point', coordinates: [0.02, 0.016] },
+      properties: { activityId: 'act_1', role: 'end' },
+    },
+  ],
+});
+
+const samples = (): MovementSample[] => [
+  { tMs: 1_792_756_800_000, lat: 0, lon: 0, eleM: 10, speedMps: 3.9 },
+  { tMs: 1_792_756_860_000, lat: 0.008, lon: 0.01, eleM: 13, speedMps: 4.1 },
+  { tMs: 1_792_756_920_000, lat: 0.016, lon: 0.02, eleM: 18, speedMps: 4.3 },
+];
+
+const place = (overrides: Partial<MovementPlace> = {}): MovementPlace => ({
+  id: 'plc_1',
+  name: 'Riverside Park',
+  lat: 0,
+  lon: 0,
+  radiusM: 150,
+  kind: 'park',
+  ...overrides,
+});
+
+const api = {
+  getSession: vi.fn(),
+  routeGeoJson: vi.fn(),
+  samples: vi.fn(),
+  places: vi.fn(),
+  createPlace: vi.fn(),
+  updateSession: vi.fn(),
+  deleteSession: vi.fn(),
+};
+
+beforeEach(() => {
+  uplotInstances.length = 0;
+  Object.values(api).forEach((mock) => mock.mockReset());
+
+  api.getSession.mockResolvedValue(detail());
+  api.routeGeoJson.mockResolvedValue(route());
+  api.samples.mockResolvedValue({ samples: samples(), stride: 1 });
+  api.places.mockResolvedValue([place()]);
+  api.createPlace.mockResolvedValue(place({ id: 'plc_new', name: 'Lake' }));
+  api.updateSession.mockImplementation(
+    async (_id: string, patch: MovementSessionPatch) => {
+      const next = detail();
+      if (patch.note !== undefined) next.note = patch.note;
+      if (patch.routeLabel !== undefined) next.routeLabel = patch.routeLabel;
+      if (patch.status !== undefined) next.status = patch.status;
+      if (patch.placeId !== undefined) next.placeId = patch.placeId || null;
+      return next;
+    },
+  );
+  api.deleteSession.mockResolvedValue(undefined);
+
+  vi.mocked(MovementApi).mockImplementation(function () {
+    return api as unknown as MovementApi;
+  });
+  vi.mocked(useCore).mockReturnValue({
+    client: {},
+  } as unknown as ReturnType<typeof useCore>);
+});
+
+afterEach(() => {
+  cleanup();
+  vi.clearAllMocks();
+});
+
+describe('SessionDetail', () => {
+  it('renders distance, moving/elapsed time, ascent, prominent run pace, and splits', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    const stats = await screen.findByTestId('session-stats');
+    expect(within(stats).getByText('5.0 km')).toBeInTheDocument();
+    expect(within(stats).getByText('21:00')).toBeInTheDocument();
+    expect(within(stats).getByText('22:00')).toBeInTheDocument();
+    expect(within(stats).getByText('5 m')).toBeInTheDocument();
+    expect(within(stats).getByTestId('primary-pace')).toHaveTextContent('5:30 /km');
+
+    const splits = screen.getByTestId('splits');
+    expect(within(splits).getByText('11:00 /km')).toBeInTheDocument();
+    expect(within(splits).getByText('11:33 /km')).toBeInTheDocument();
+    expect(within(splits).getAllByText('1.0 km')).toHaveLength(2);
+  });
+
+  it('keeps walk pace secondary rather than the hero stat', async () => {
+    api.getSession.mockResolvedValue(
+      detail({ kind: 'walk', distanceM: 2010, avgPaceSecKm: 627 }),
+    );
+
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    const stats = await screen.findByTestId('session-stats');
+    expect(within(stats).getByText('2.0 km')).toBeInTheDocument();
+    expect(within(stats).getByTestId('secondary-pace')).toHaveTextContent('10:27 /km');
+    expect(screen.queryByTestId('primary-pace')).not.toBeInTheDocument();
+  });
+
+  it('shows a Session not found panel for a stale or deleted id', async () => {
+    api.getSession.mockRejectedValue(new CoreError('Session not found', 404));
+
+    render(<SessionDetail sessionId="act_missing" mapStyleUrl="" />);
+
+    expect(
+      await screen.findByRole('heading', { name: /session not found/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /browse movement/i })).toHaveAttribute(
+      'href',
+      '/movement',
+    );
+  });
+
+  it('renders the plain-grid fallback and a Basemap unavailable note without a style', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    expect(await screen.findByTestId('route-fallback')).toBeInTheDocument();
+    expect(screen.getByText(/basemap unavailable/i)).toBeInTheDocument();
+    const line = screen.getByTestId('route-line');
+    expect(line.getAttribute('points')).toBeTruthy();
+  });
+
+  it('degrades to the fallback when the style cannot produce a WebGL2 map', async () => {
+    // No mapStyleUrl prop: the default `/map/style.json` loads the client-only
+    // map chunk. jsdom has no WebGL2, so the wrapper must show the note.
+    render(<SessionDetail sessionId="act_1" />);
+
+    expect(await screen.findByTestId('route-fallback')).toBeInTheDocument();
+    expect(await screen.findByText(/basemap unavailable/i)).toBeInTheDocument();
+  });
+
+  it('saves a note with PATCH and keeps the session on screen', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    const note = await screen.findByLabelText(/^note$/i);
+    fireEvent.change(note, { target: { value: 'Felt strong on the last kilometre.' } });
+    fireEvent.click(screen.getByRole('button', { name: /save note/i }));
+
+    await waitFor(() => {
+      expect(api.updateSession).toHaveBeenCalledWith('act_1', {
+        note: 'Felt strong on the last kilometre.',
+      });
+    });
+    expect(await screen.findByText(/note saved/i)).toBeInTheDocument();
+  });
+
+  it('saves a route label with PATCH', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    const label = await screen.findByLabelText(/route label/i);
+    fireEvent.change(label, { target: { value: 'Morning loop' } });
+    fireEvent.click(screen.getByRole('button', { name: /save label/i }));
+
+    await waitFor(() => {
+      expect(api.updateSession).toHaveBeenCalledWith('act_1', {
+        routeLabel: 'Morning loop',
+      });
+    });
+  });
+
+  it('dismisses with status=dismissed and confirms before deleting', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    fireEvent.click(await screen.findByRole('button', { name: /dismiss this walk/i }));
+    await waitFor(() => {
+      expect(api.updateSession).toHaveBeenCalledWith('act_1', { status: 'dismissed' });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /delete this walk/i }));
+    expect(api.deleteSession).not.toHaveBeenCalled();
+    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /delete permanently/i }));
+    await waitFor(() => {
+      expect(api.deleteSession).toHaveBeenCalledWith('act_1');
+    });
+    expect(await screen.findByText(/walk deleted/i)).toBeInTheDocument();
+  });
+
+  it('lists existing places and creates a new one from the session start', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    expect(await screen.findByText('Riverside Park')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/new place name/i), {
+      target: { value: 'Lake' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: /create place from start/i }));
+
+    await waitFor(() => {
+      expect(api.createPlace).toHaveBeenCalledWith({ name: 'Lake', lat: 0, lon: 0 });
+    });
+    await waitFor(() => {
+      expect(api.updateSession).toHaveBeenCalledWith('act_1', { placeId: 'plc_new' });
+    });
+  });
+
+  it('moves the map cursor when the chart cursor changes', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    await screen.findByTestId('session-chart');
+    expect(screen.queryByTestId('map-cursor')).not.toBeInTheDocument();
+
+    const plot = uplotInstances.at(-1);
+    expect(plot).toBeTruthy();
+    act(() => {
+      plot!.opts.hooks.setCursor[0]({ cursor: { idx: 1 } });
+    });
+
+    expect(screen.getByTestId('map-cursor')).toBeInTheDocument();
+    expect(screen.getByTestId('chart-cursor')).toHaveTextContent('1:00');
+  });
+});
+
+describe('SessionChart', () => {
+  it('reports the decimated sample index through its cursor callback', () => {
+    const onCursor = vi.fn();
+    render(
+      <SessionChart samples={samples()} cursorIndex={null} onCursor={onCursor} />,
+    );
+
+    const plot = uplotInstances.at(-1);
+    expect(plot).toBeTruthy();
+    act(() => {
+      plot!.opts.hooks.setCursor[0]({ cursor: { idx: 2 } });
+    });
+
+    expect(onCursor).toHaveBeenCalledWith(2);
+  });
+});
+
+describe('MovementMap', () => {
+  it('never leaves a blank card when the route is missing', () => {
+    render(
+      <MovementMap
+        route={null}
+        styleUrl=""
+        samples={[]}
+        cursorIndex={null}
+      />,
+    );
+
+    expect(screen.getByTestId('route-fallback')).toBeInTheDocument();
+    expect(screen.getByText(/route unavailable/i)).toBeInTheDocument();
+  });
+});

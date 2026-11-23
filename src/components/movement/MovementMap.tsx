@@ -1,0 +1,262 @@
+'use client';
+
+import dynamic from 'next/dynamic';
+import { useMemo, useState, type CSSProperties } from 'react';
+import type { MovementRoute, MovementSample } from '@/lib/movement/types';
+
+/**
+ * The style is self-hosted: a local JSON with local glyphs/sprites and a
+ * PMTiles source. No `NEXT_PUBLIC_*` value may leak a bounding box or a
+ * third-party tile host, so this only ever names a same-origin path.
+ */
+export const DEFAULT_MAP_STYLE_URL =
+  process.env.NEXT_PUBLIC_MOVEMENT_MAP_STYLE?.trim() || '/map/style.json';
+
+/**
+ * Content-Security-Policy for the detail page. MapLibre spawns a same-origin
+ * worker and may draw blob images; everything else stays same-origin so the
+ * page cannot contact a third-party tile, font, or analytics host.
+ */
+export const MOVEMENT_CSP = [
+  "default-src 'self'",
+  `script-src 'self' 'unsafe-inline'${
+    process.env.NODE_ENV === 'production' ? '' : " 'unsafe-eval'"
+  }`,
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "font-src 'self'",
+  "connect-src 'self'",
+  "worker-src 'self' blob:",
+  "child-src 'self' blob:",
+  "object-src 'none'",
+  "base-uri 'self'",
+].join('; ');
+
+// MapLibre v6 is ESM-only and needs WebGL2, so it is only ever imported in a
+// client-only chunk. This module itself is safe to prerender.
+const MapCanvas = dynamic(() => import('./MovementMapCanvas'), {
+  ssr: false,
+  loading: () => null,
+});
+
+const FALLBACK_PADDING = 8;
+
+interface ProjectedRoute {
+  points: string;
+  start: [number, number] | null;
+  end: [number, number] | null;
+  cursor: [number, number] | null;
+}
+
+function emptyProjection(): ProjectedRoute {
+  return { points: '', start: null, end: null, cursor: null };
+}
+
+/**
+ * Project lon/lat into a 100x100 viewBox without any map library. Longitude is
+ * scaled by cos(latitude) so the fallback keeps a believable aspect ratio.
+ */
+function projectRoute(
+  route: MovementRoute | null,
+  cursorSample: MovementSample | undefined,
+): ProjectedRoute {
+  const line = route?.features.find(
+    (feature) => feature.geometry.type === 'LineString',
+  );
+  const coordinates =
+    line && line.geometry.type === 'LineString' ? line.geometry.coordinates : [];
+  if (coordinates.length === 0) return emptyProjection();
+
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  for (const [lon, lat] of coordinates) {
+    minLon = Math.min(minLon, lon);
+    maxLon = Math.max(maxLon, lon);
+    minLat = Math.min(minLat, lat);
+    maxLat = Math.max(maxLat, lat);
+  }
+
+  const lonSpan = maxLon - minLon;
+  const latSpan = maxLat - minLat;
+  const lonScale = Math.max(Math.cos((((minLat + maxLat) / 2) * Math.PI) / 180), 0.01);
+  const drawWidth = 100 - FALLBACK_PADDING * 2;
+  const drawHeight = 100 - FALLBACK_PADDING * 2;
+  const scaleX = lonSpan > 0 ? drawWidth / (lonSpan * lonScale) : Infinity;
+  const scaleY = latSpan > 0 ? drawHeight / latSpan : Infinity;
+  const scale = Number.isFinite(Math.min(scaleX, scaleY))
+    ? Math.min(scaleX, scaleY)
+    : drawHeight;
+  const offsetX =
+    FALLBACK_PADDING + (drawWidth - lonSpan * lonScale * scale) / 2;
+  const offsetY = FALLBACK_PADDING + (drawHeight - latSpan * scale) / 2;
+
+  const project = (lon: number, lat: number): [number, number] => [
+    offsetX + (lon - minLon) * lonScale * scale,
+    offsetY + (maxLat - lat) * scale,
+  ];
+
+  const points = coordinates
+    .map(([lon, lat]) => {
+      const [x, y] = project(lon, lat);
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
+    })
+    .join(' ');
+  const [firstLon, firstLat] = coordinates[0];
+  const last = coordinates[coordinates.length - 1];
+
+  return {
+    points,
+    start: project(firstLon, firstLat),
+    end: project(last[0], last[1]),
+    cursor: cursorSample ? project(cursorSample.lon, cursorSample.lat) : null,
+  };
+}
+
+const GRID_STYLE: CSSProperties = {
+  backgroundImage:
+    'linear-gradient(to right, var(--card-border) 1px, transparent 1px), linear-gradient(to bottom, var(--card-border) 1px, transparent 1px)',
+  backgroundSize: '24px 24px',
+};
+
+export interface MovementMapProps {
+  route: MovementRoute | null;
+  styleUrl: string;
+  samples: MovementSample[];
+  cursorIndex: number | null;
+}
+
+/**
+ * The route card: a self-hosted basemap when one can render, otherwise a plain
+ * grid with the route outline and an explicit "Basemap unavailable" note. It
+ * is never a blank card.
+ */
+export function MovementMap({
+  route,
+  styleUrl,
+  samples,
+  cursorIndex,
+}: MovementMapProps) {
+  // Remember which style failed, so a new style URL starts fresh without an
+  // effect that resets state.
+  const [failedStyle, setFailedStyle] = useState<string | null>(null);
+  const failed = failedStyle === styleUrl;
+
+  const hasStyle = Boolean(styleUrl);
+  const showFallback = !hasStyle || failed;
+  const cursorSample =
+    cursorIndex !== null && cursorIndex >= 0 ? samples[cursorIndex] : undefined;
+  const projected = useMemo(
+    () => projectRoute(route, cursorSample),
+    [route, cursorSample],
+  );
+
+  const routeMissing =
+    !route ||
+    !route.features.some((feature) => feature.geometry.type === 'LineString');
+  const note = routeMissing
+    ? 'Route unavailable for this session.'
+    : showFallback
+      ? 'Basemap unavailable — showing the route on a plain grid.'
+      : null;
+
+  return (
+    <section className="card min-w-0 overflow-hidden" aria-label="Route map">
+      <div
+        className="relative h-52 w-full bg-[var(--card)] sm:h-72"
+        style={GRID_STYLE}
+      >
+        {showFallback && (
+          <div
+            data-testid="route-fallback"
+            data-basemap="fallback"
+            className="absolute inset-0 bg-[var(--card)]"
+            style={GRID_STYLE}
+          >
+            {projected.points ? (
+              <svg
+                viewBox="0 0 100 100"
+                preserveAspectRatio="xMidYMid meet"
+                className="absolute inset-0 h-full w-full"
+                role="img"
+                aria-label="Route overview"
+              >
+                <polyline
+                  data-testid="route-line"
+                  points={projected.points}
+                  fill="none"
+                  stroke="#ed751a"
+                  strokeWidth={1.8}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  vectorEffect="non-scaling-stroke"
+                />
+                {projected.start && (
+                  <circle
+                    cx={projected.start[0]}
+                    cy={projected.start[1]}
+                    r={2.2}
+                    fill="#2f8f83"
+                    stroke="#ffffff"
+                    strokeWidth={0.8}
+                  />
+                )}
+                {projected.end && (
+                  <circle
+                    cx={projected.end[0]}
+                    cy={projected.end[1]}
+                    r={2.2}
+                    fill="#b91c1c"
+                    stroke="#ffffff"
+                    strokeWidth={0.8}
+                  />
+                )}
+                {projected.cursor && (
+                  <circle
+                    data-testid="map-cursor"
+                    cx={projected.cursor[0]}
+                    cy={projected.cursor[1]}
+                    r={1.8}
+                    fill="#1f2937"
+                    stroke="#ffffff"
+                    strokeWidth={0.8}
+                  />
+                )}
+              </svg>
+            ) : (
+              <p className="absolute inset-0 flex items-center justify-center px-4 text-center text-xs text-[var(--muted)]">
+                No route points were recorded for this walk.
+              </p>
+            )}
+          </div>
+        )}
+
+        {!showFallback && (
+          <>
+            <MapCanvas
+              route={route}
+              styleUrl={styleUrl}
+              samples={samples}
+              cursorIndex={cursorIndex}
+              onUnavailable={() => setFailedStyle(styleUrl)}
+            />
+            <a
+              href="https://www.openstreetmap.org/copyright"
+              target="_blank"
+              rel="noreferrer"
+              className="absolute bottom-1 right-1 rounded bg-[var(--card)]/90 px-1.5 py-0.5 text-[10px] text-[var(--muted)] hover:text-[var(--foreground)]"
+            >
+              © OpenStreetMap
+            </a>
+          </>
+        )}
+      </div>
+      {note && (
+        <p className="border-t border-[var(--card-border)] px-3 py-2 text-[11px] text-[var(--muted)]">
+          {note}
+        </p>
+      )}
+    </section>
+  );
+}
