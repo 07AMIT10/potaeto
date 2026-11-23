@@ -558,6 +558,52 @@ def test_samples_decimate_and_respect_the_point_cap(client, api_db, auth_headers
     assert too_small.status_code == 422
 
 
+def test_samples_series_is_smoothed_and_keeps_timing(
+    client, api_db, auth_headers
+):
+    """The route applies the pipeline's 21 s smoother without changing timing."""
+    _seed(
+        api_db,
+        "act_spike",
+        started=datetime(2024, 1, 1, tzinfo=UTC),
+        duration_s=59,
+        moving_s=59,
+        distance_m=60.0,
+    )
+    points = [
+        Point(
+            t_ms=FIXTURE_BASE_MS + index * 1000,
+            lat=index * 1e-5,
+            lon=0.0,
+            ele_m=10.0,
+            accuracy_m=4.0,
+            speed_mps=30.0 if index == 10 else 1.0,
+        )
+        for index in range(60)
+    ]
+    SessionRepo(api_db).add_points("auth-user", "act_spike", points)
+
+    response = client.get(
+        f"{PREFIX}/sessions/act_spike/samples", headers=auth_headers
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    samples = body["samples"]
+    assert body["stride"] == 1
+    # Smoothing never drops, adds, or retimes a sample.
+    assert len(samples) == len(points)
+    assert [sample["t_ms"] for sample in samples] == [
+        point.t_ms for point in points
+    ]
+    # A 30 m/s spike is attenuated by the 21 s triangular window.
+    spike = samples[10]["speed_mps"]
+    assert spike is not None
+    assert 1.0 < spike < 5.0
+    # Far outside the window the baseline is untouched.
+    assert samples[30]["speed_mps"] == pytest.approx(1.0)
+
+
 def test_samples_route_404s_for_missing_and_foreign_sessions(
     client, api_db, auth_headers
 ):
@@ -977,3 +1023,110 @@ def test_import_dedupe_removes_the_losing_import_raw_file(
     # The superseded import's bytes are gone; the winner's are on disk.
     assert not first_path.exists()
     assert (raw_dir / f"{second.json()['raw_sha256']}.gpx").exists()
+
+
+def _complete_tap_over_fixture(
+    client, api_db, auth_headers, session_id: str
+) -> dict:
+    """Open, fill, and complete a tap session covering the clean fixture."""
+    started = datetime(2024, 1, 1, tzinfo=UTC)
+    created = client.post(
+        f"{PREFIX}/sessions",
+        json={
+            "id": session_id,
+            "started_at": _iso(started),
+            "kind": "walk",
+            "source": "tap",
+            "tz_offset_min": 0,
+        },
+        headers=auth_headers,
+    )
+    assert created.status_code == 201
+    points = _seed_points(api_db, session_id, count=120)
+    response = client.post(
+        f"{PREFIX}/sessions/{session_id}/complete",
+        json={
+            "ended_at": _iso(started + timedelta(seconds=119)),
+            "point_count": len(points),
+        },
+        headers=auth_headers,
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_complete_dedupe_removes_the_losing_import_raw_file(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    imported = client.post(
+        f"{PREFIX}/import",
+        files={
+            "file": ("clean.gpx", CLEAN_GPX.read_bytes(), "application/gpx+xml")
+        },
+        headers=auth_headers,
+    )
+    assert imported.status_code == 200
+    import_id = imported.json()["id"]
+    raw_path = raw_dir / f"{imported.json()['raw_sha256']}.gpx"
+    assert raw_path.exists()
+
+    # The tap session outranks the import and supersedes it on completion.
+    body = _complete_tap_over_fixture(
+        client, api_db, auth_headers, "act_tapoverimport"
+    )
+
+    assert body["status"] == "recorded"
+    assert body["surviving_id"] == "act_tapoverimport"
+    assert (
+        client.get(f"{PREFIX}/sessions/{import_id}", headers=auth_headers).status_code
+        == 404
+    )
+    # The dead import row no longer owns its bytes, so the file is unlinked.
+    assert not raw_path.exists()
+
+
+def test_complete_dedupe_keeps_raw_bytes_a_sharing_session_owns(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    imported = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+    digest = imported.json()["raw_sha256"]
+    raw_path = raw_dir / f"{digest}.gpx"
+    assert raw_path.exists()
+
+    # Another owner importing identical bytes shares the content-addressed file.
+    other = _second_headers(api_db)
+    second = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=other,
+    )
+    assert second.json()["id"] != imported.json()["id"]
+    assert raw_path.exists()
+
+    _complete_tap_over_fixture(
+        client, api_db, auth_headers, "act_tapsharedimport"
+    )
+
+    assert (
+        client.get(
+            f"{PREFIX}/sessions/{imported.json()['id']}", headers=auth_headers
+        ).status_code
+        == 404
+    )
+    # The surviving owner still references the digest, so the file stays.
+    assert raw_path.exists()
+
+    assert (
+        client.delete(
+            f"{PREFIX}/sessions/{second.json()['id']}", headers=other
+        ).status_code
+        == 204
+    )
+    assert not raw_path.exists()

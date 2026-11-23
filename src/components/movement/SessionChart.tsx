@@ -24,9 +24,10 @@ export interface SessionChartProps {
 /**
  * Smoothed speed and elevation for one session, x in elapsed seconds.
  *
- * The core's 21 s smoothed speed is the only speed series the archive exposes;
- * raw per-second pace is never plotted. The cursor is 1:1 with the decimated
- * samples so the map marker can use the same index.
+ * The `/samples` route applies the pipeline's fixed 21 s centred smoother to
+ * the stored speeds before serializing, so this chart plots that smoothed
+ * series; raw per-second pace is never plotted. The cursor is 1:1 with the
+ * decimated samples so the map marker can use the same index.
  */
 export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
