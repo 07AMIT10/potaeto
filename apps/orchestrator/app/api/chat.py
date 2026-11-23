@@ -77,6 +77,9 @@ def _resolve_loop(request: Request) -> AgentLoop:
             max_tokens=state.settings.max_output_tokens,
             settings=state.settings,
             task_engine=getattr(state, "task_engine", None),
+            # Movement is silent unless asked: only interactive chat turns
+            # advertise its read-only tools.
+            include_movement=True,
         )
     except LookupError as exc:
         raise HTTPException(status_code=503, detail="no provider configured") from exc

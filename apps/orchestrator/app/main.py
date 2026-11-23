@@ -301,6 +301,8 @@ def _start_telegram_bot(app: FastAPI) -> asyncio.Task | None:
             max_tokens=state.settings.max_output_tokens,
             settings=state.settings,
             task_engine=getattr(state, "task_engine", None),
+            # Telegram is an interactive chat surface, like the app chat turn.
+            include_movement=True,
         ),
         set(state.settings.telegram.allowed_chat_ids),
     )

@@ -38,6 +38,7 @@ def build_tool_registry(
     memory_scope: str = "global",
     allowed: set[str] | None = None,
     task_engine: Any = None,
+    include_movement: bool = False,
 ) -> ToolRegistry:
     """Build the standard agent tool set for a connection and memory scope.
 
@@ -50,6 +51,11 @@ def build_tool_registry(
     ``allowed`` restricts the result to a read-only profile's allowlist. When a
     ``task_engine`` is supplied, the background-task tools are registered too;
     without one they are omitted rather than advertised and failing.
+
+    ``include_movement`` is opt-in and defaults to false: movement is a silent
+    archive, so only an interactive chat turn may advertise its tools. The task
+    engine, the job runner, and background profiles keep the default, which is
+    what keeps movement out of proactive work.
     """
     tools: dict[str, Any] = {
         **MemoryTools(db, default_scope=memory_scope).as_tool_map(),
@@ -62,6 +68,10 @@ def build_tool_registry(
         **VisionTools().as_tool_map(),
         "run_command": run_command,
     }
+    if include_movement:
+        from app.tools.movement import MovementTools
+
+        tools.update(MovementTools(db).as_tool_map())
     if library_settings().enabled:
         from app.tools.library import LibraryTools
 
@@ -109,8 +119,13 @@ def build_agent_loop(
     max_tokens: int | None = None,
     settings: Settings | None = None,
     task_engine: Any = None,
+    include_movement: bool = False,
 ) -> AgentLoop:
-    """Construct a loop for the selected model, honoring its catalog entry."""
+    """Construct a loop for the selected model, honoring its catalog entry.
+
+    ``include_movement`` is passed only by interactive chat turns; background
+    agents keep the default so movement tools never reach scheduled work.
+    """
     if not choices:
         raise LookupError("no provider configured")
     resolved = settings or Settings()
@@ -131,4 +146,5 @@ def build_agent_loop(
         memory_scope=resolved.memory_scope,
         supports_tools=None if info is None else info.supports_tools,
         task_engine=task_engine,
+        include_movement=include_movement,
     )
