@@ -224,7 +224,11 @@ class AutoDetect(context: Context, private val listener: Listener) {
 
   fun phase(): Phase = phase
 
-  /** Steps accumulated since the current candidate started (counter-based). */
+  /**
+   * Step total for this automatic session: the persisted total when the walk
+   * was resumed, plus the counter deltas seen since. It is not "steps since the
+   * candidate started".
+   */
   fun currentSteps(): Int = sessionSteps
 
   /** Registers the armed listeners. Safe to call when already armed. */

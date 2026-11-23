@@ -203,6 +203,7 @@ class WalkRecorderService : Service() {
   private var routeStatus = "none"
   private var gpsStartedElapsed = 0L
   private var classifyRunnable: Runnable? = null
+  private var resumedSteps = 0
   private val routeStats = RouteStats()
 
   private val flushRunnable = object : Runnable {
@@ -222,8 +223,10 @@ class WalkRecorderService : Service() {
           if (paused) MovementStore.STATE_PAUSED else MovementStore.STATE_OPEN,
         )
         if (autoSession) {
-          // A process death resumes at this count instead of zero.
-          store.updateSteps(id, detector?.currentSteps() ?: 0)
+          // A process death resumes at this count instead of zero. Only write
+          // when the detector exists: a resumed row whose sensor vanished must
+          // keep its persisted total, not be wiped to zero.
+          detector?.let { store.updateSteps(id, it.currentSteps()) }
         }
       }
       if (id != null) handler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
@@ -418,7 +421,7 @@ class WalkRecorderService : Service() {
     armedWatcher = false
     BootAndClockReceiver.cancelWatchdog(this)
     MovementNotifications.clearLocationPrompt(this)
-    val autoSteps = detector?.currentSteps() ?: 0
+    val autoSteps = currentAutoSteps()
     detector?.stop()
     detector = null
 
@@ -504,6 +507,7 @@ class WalkRecorderService : Service() {
     gapOpen = false
     autoSession = true
     routeStatus = "pending"
+    resumedSteps = 0
     routeStats.reset()
     stopTailHandled = false
 
@@ -562,6 +566,14 @@ class WalkRecorderService : Service() {
     detector?.updateSpeed(null)
   }
 
+  /**
+   * Step total for the automatic session.
+   *
+   * Uses the live detector when it exists; otherwise falls back to the count
+   * persisted before the restart, so a vanished sensor never reports 0.
+   */
+  private fun currentAutoSteps(): Int = detector?.currentSteps() ?: resumedSteps
+
   private fun scheduleClassification() {
     classifyRunnable?.let { handler.removeCallbacks(it) }
     val runnable = Runnable { classifyRoute() }
@@ -596,7 +608,7 @@ class WalkRecorderService : Service() {
         "displacement=${"%.0f".format(routeStats.displacementMeters)}",
     )
     if (verdict == "vehicle") {
-      endAutoSession("vehicle", detector?.currentSteps() ?: 0, null)
+      endAutoSession("vehicle", currentAutoSteps(), null)
       return
     }
     if (verdict == "indoor") {
@@ -679,6 +691,7 @@ class WalkRecorderService : Service() {
     nextSeq = store.nextSeq(id)
     buffer = mutableListOf()
     autoSession = stored.source == MovementStore.SOURCE_AUTO
+    resumedSteps = if (autoSession) stored.steps else 0
     if (!autoSession) routeStatus = "none"
     stopTailHandled = false
 
@@ -902,7 +915,7 @@ class WalkRecorderService : Service() {
     classifyRunnable?.let { handler.removeCallbacks(it) }
     classifyRunnable = null
     if (autoSession) {
-      val steps = detector?.currentSteps() ?: 0
+      val steps = currentAutoSteps()
       store.addEvent(
         id,
         "auto_end",
