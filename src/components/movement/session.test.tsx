@@ -319,6 +319,53 @@ describe('SessionDetail', () => {
     });
   });
 
+  it('refreshes the header when the place changes', async () => {
+    const lake = place({ id: 'plc_2', name: 'Lake' });
+    api.getSession.mockResolvedValue(detail({ placeId: 'plc_1', place: place() }));
+    api.places.mockResolvedValue([place(), lake]);
+
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Riverside Park' }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/^place$/i), {
+      target: { value: 'plc_2' },
+    });
+
+    await waitFor(() => {
+      expect(api.updateSession).toHaveBeenCalledWith('act_1', { placeId: 'plc_2' });
+    });
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Lake' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('heading', { level: 1, name: 'Riverside Park' }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows No place in the header after clearing the place', async () => {
+    api.getSession.mockResolvedValue(detail({ placeId: 'plc_1', place: place() }));
+
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Riverside Park' }),
+    ).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText(/^place$/i), {
+      target: { value: '' },
+    });
+
+    await waitFor(() => {
+      expect(api.updateSession).toHaveBeenCalledWith('act_1', { placeId: '' });
+    });
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'No place' }),
+    ).toBeInTheDocument();
+  });
+
   it('moves the map cursor when the chart cursor changes', async () => {
     render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
 
@@ -329,6 +376,10 @@ describe('SessionDetail', () => {
     expect(plot).toBeTruthy();
     act(() => {
       plot!.opts.hooks.setCursor[0]({ cursor: { idx: 1 } });
+    });
+    // The detail tree coalesces chart cursor updates into an animation frame.
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     });
 
     expect(screen.getByTestId('map-cursor')).toBeInTheDocument();

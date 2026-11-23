@@ -159,6 +159,23 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
   const [cursorIndex, setCursorIndex] = useState<number | null>(null);
 
   const requestRef = useRef(0);
+  const cursorFrameRef = useRef(0);
+
+  // Pointer moves arrive far faster than React needs to re-render the whole
+  // detail tree, so coalesce chart cursor updates to one per animation frame.
+  const handleCursor = useCallback((index: number | null) => {
+    if (cursorFrameRef.current) cancelAnimationFrame(cursorFrameRef.current);
+    cursorFrameRef.current = requestAnimationFrame(() => {
+      cursorFrameRef.current = 0;
+      setCursorIndex(index);
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (cursorFrameRef.current) cancelAnimationFrame(cursorFrameRef.current);
+    };
+  }, []);
 
   const load = useCallback(async () => {
     if (!sessionId) {
@@ -239,7 +256,13 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
               ...updated,
               laps: previous.laps,
               events: previous.events,
-              place: previous.place,
+              // Keep the resolved place only when it still belongs to the
+              // session; otherwise let the places lookup resolve the new id
+              // (or show "No place" after clearing).
+              place:
+                previous.place && previous.placeId === updated.placeId
+                  ? previous.place
+                  : null,
             }
           : previous,
       );
@@ -399,7 +422,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
 
   const date = localDate(session.startedAt, session.tzOffsetMin);
   const isRun = session.kind === 'run';
-  const title = place?.name || session.routeLabel || 'No place label';
+  const title = place?.name || session.routeLabel || 'No place';
 
   return (
     <div className="space-y-4 sm:space-y-5">
@@ -520,7 +543,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
       <SessionChart
         samples={samples}
         cursorIndex={cursorIndex}
-        onCursor={setCursorIndex}
+        onCursor={handleCursor}
       />
 
       <SplitsTable laps={session.laps} kind={session.kind} />
