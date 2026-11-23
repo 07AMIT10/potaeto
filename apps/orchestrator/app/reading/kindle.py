@@ -409,15 +409,77 @@ def patch_azw3f(
     return patched
 
 
+def _annotation_records(
+    text: str,
+) -> list[tuple[str | None, dict[str, Any]]]:
+    """Parse one or more JSONP records from a Kindle annotation file.
+
+    The native reader appends a record every time the book is opened, so a
+    real ``annotation_*`` file can contain several ``<prefix>=<json>`` lines.
+    Older/synthetic files may contain a single bare JSON object. Invalid lines
+    are skipped; callers decide whether an empty result is an error.
+    """
+    stripped = text.lstrip("\ufeff").strip()
+    if not stripped:
+        return []
+    if stripped.startswith("{"):
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict):
+            return [(None, parsed)]
+    records: list[tuple[str | None, dict[str, Any]]] = []
+    for raw_line in stripped.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        prefix, separator, body = line.partition("=")
+        if not separator:
+            prefix = None
+            body = line
+        try:
+            parsed = json.loads(body.strip())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            records.append((prefix, parsed))
+    if records:
+        return records
+    # A pretty-printed JSON body after ``prefix=`` spans lines; parse it whole.
+    prefix, separator, body = stripped.partition("=")
+    if separator:
+        try:
+            parsed = json.loads(body)
+        except json.JSONDecodeError:
+            return []
+        if isinstance(parsed, dict):
+            return [(prefix, parsed)]
+    return []
+
+
+def _newest_annotation(
+    records: list[tuple[str | None, dict[str, Any]]],
+) -> tuple[str | None, dict[str, Any]] | None:
+    """Return the newest record, falling back to the last line on ties."""
+    if not records:
+        return None
+    newest = records[-1]
+    newest_stamp = str(newest[1].get("modificationDate") or "")
+    for record in records:
+        stamp = str(record[1].get("modificationDate") or "")
+        if stamp > newest_stamp:
+            newest = record
+            newest_stamp = stamp
+    return newest
+
+
 def read_annotation_bytes(data: bytes) -> dict[str, Any]:
     text = data.decode("utf-8-sig")
-    _, separator, payload = text.partition("=")
-    if not separator:
-        payload = text
-    parsed = json.loads(payload)
-    if not isinstance(parsed, dict):
-        raise ValueError("annotation payload is not an object")  # noqa: TRY004
-    return parsed
+    newest = _newest_annotation(_annotation_records(text))
+    if newest is None:
+        raise ValueError("annotation is not valid JSONP")
+    return newest[1]
 
 
 def read_annotation(path: str | Path) -> dict[str, Any]:
@@ -433,11 +495,10 @@ def parse_annotation(value: str | dict[str, Any] | None) -> dict[str, Any] | Non
     text = value.strip()
     if not text:
         return None
-    _, separator, payload = text.partition("=")
-    parsed = json.loads(payload if separator else text)
-    if not isinstance(parsed, dict):
-        raise ValueError("annotation payload is not an object")  # noqa: TRY004
-    return parsed
+    newest = _newest_annotation(_annotation_records(text))
+    if newest is None:
+        raise ValueError("annotation is not valid JSONP")
+    return newest[1]
 
 
 def patch_annotation(
@@ -450,12 +511,11 @@ def patch_annotation(
     if isinstance(src_text_or_dict, dict):
         payload = copy.deepcopy(src_text_or_dict)
     else:
-        prefix_text, separator, body = src_text_or_dict.partition("=")
-        if separator:
-            prefix = prefix_text
-            payload = json.loads(body)
-        else:
-            payload = json.loads(src_text_or_dict)
+        newest = _newest_annotation(_annotation_records(src_text_or_dict))
+        if newest is None:
+            raise ValueError("annotation is not valid JSONP")
+        prefix, newest_payload = newest
+        payload = copy.deepcopy(newest_payload)
     if not isinstance(payload, dict):
         raise ValueError("annotation payload is not an object")  # noqa: TRY004
     stamp = timestamp or _utc_iso(int(time.time() * 1000))
