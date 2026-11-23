@@ -113,4 +113,58 @@ describe('SyncEngine', () => {
       content: 'hi',
     });
   });
+
+  it('copies route card meta from a pulled message', async () => {
+    const card = {
+      type: 'movement_route',
+      activityId: 'act_1',
+      title: 'Morning loop',
+      subtitle: '2026-11-22 · 4.20 km · 52 min',
+      href: '/movement/session?id=act_1',
+    };
+    const db = new LocalDb('test');
+    const client = {
+      push: vi.fn(),
+      sync: vi.fn().mockResolvedValue({
+        changes: [
+          {
+            seq: 6,
+            entityType: 'message',
+            entityId: 'm-meta',
+            operation: 'insert',
+            payload: {
+              role: 'assistant',
+              content: 'You walked 4.2 km on Sunday.',
+              conversation_id: 'c1',
+              created_at: '2026-11-22T10:00:00Z',
+              meta: { cards: [card] },
+            },
+            serverCreatedAt: '2026-11-22T10:00:00Z',
+          },
+          {
+            seq: 7,
+            entityType: 'message',
+            entityId: 'm-meta-json',
+            operation: 'insert',
+            payload: {
+              role: 'assistant',
+              content: 'Server-shaped row.',
+              conversation_id: 'c1',
+              created_at: '2026-11-22T11:00:00Z',
+              // The core emits the dataclass field name from `asdict`.
+              meta_json: { cards: [card] },
+            },
+            serverCreatedAt: '2026-11-22T11:00:00Z',
+          },
+        ],
+        nextSeq: 7,
+        hasMore: false,
+      }),
+    };
+    const sync = new SyncEngine(db, client as any);
+    await sync.pull();
+
+    expect((await db.messages.get('m-meta'))?.meta).toEqual({ cards: [card] });
+    expect((await db.messages.get('m-meta-json'))?.meta).toEqual({ cards: [card] });
+  });
 });

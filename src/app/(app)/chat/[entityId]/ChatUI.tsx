@@ -209,33 +209,59 @@ function SoundToggle() {
 
 const MAX_ROUTE_CARDS = 3;
 
+/** Only these tools may attach route cards to a chat message. */
+const MOVEMENT_CARD_TOOLS = new Set(['movement_get', 'movement_route']);
+
 /**
- * Read route-card references out of a movement tool result. Only a successful
- * result yields cards, and only in-app hrefs are accepted so a card can never
- * escape the Tauri shell.
+ * Validate one card reference. Cards carry display strings only, and the href
+ * must be an in-app absolute path: reject external schemes and
+ * protocol-relative (`//host`) links so a card can never escape the Tauri shell.
  */
-function readMovementCards(result: unknown): MovementCard[] {
-  if (!result || typeof result !== 'object') return [];
-  const payload = result as Record<string, unknown>;
-  if (payload.ok !== true || !Array.isArray(payload.cards)) return [];
+function readMovementCard(raw: unknown): MovementCard | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const card = raw as Record<string, unknown>;
+  if (card.type !== 'movement_route') return null;
+  if (typeof card.activityId !== 'string' || !card.activityId) return null;
+  if (typeof card.title !== 'string' || typeof card.subtitle !== 'string') return null;
+  if (typeof card.href !== 'string') return null;
+  if (!card.href.startsWith('/') || card.href.startsWith('//')) return null;
+  return {
+    type: 'movement_route',
+    activityId: card.activityId,
+    title: card.title,
+    subtitle: card.subtitle,
+    href: card.href,
+  };
+}
+
+function readMovementCardsFromArray(rawCards: unknown): MovementCard[] {
+  if (!Array.isArray(rawCards)) return [];
   const cards: MovementCard[] = [];
-  for (const raw of payload.cards) {
-    if (!raw || typeof raw !== 'object') continue;
-    const card = raw as Record<string, unknown>;
-    if (card.type !== 'movement_route') continue;
-    if (typeof card.activityId !== 'string' || !card.activityId) continue;
-    if (typeof card.title !== 'string' || typeof card.subtitle !== 'string') continue;
-    if (typeof card.href !== 'string' || !card.href.startsWith('/')) continue;
-    cards.push({
-      type: 'movement_route',
-      activityId: card.activityId,
-      title: card.title,
-      subtitle: card.subtitle,
-      href: card.href,
-    });
+  for (const raw of rawCards) {
+    const card = readMovementCard(raw);
+    if (!card) continue;
+    cards.push(card);
     if (cards.length === MAX_ROUTE_CARDS) break;
   }
   return cards;
+}
+
+/**
+ * Read route-card references out of a movement tool result. Only a successful
+ * result from a movement tool yields cards.
+ */
+function readMovementCards(toolName: unknown, result: unknown): MovementCard[] {
+  if (typeof toolName !== 'string' || !MOVEMENT_CARD_TOOLS.has(toolName)) return [];
+  if (!result || typeof result !== 'object') return [];
+  const payload = result as Record<string, unknown>;
+  if (payload.ok !== true) return [];
+  return readMovementCardsFromArray(payload.cards);
+}
+
+/** Re-validate cards that came back from IndexedDB after a reload or sync. */
+function readPersistedCards(meta: unknown): MovementCard[] {
+  if (!meta || typeof meta !== 'object') return [];
+  return readMovementCardsFromArray((meta as Record<string, unknown>).cards);
 }
 
 export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: ChatUIProps) {
@@ -350,6 +376,11 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   // banner lets the user retry the turn after reconnecting instead of leaving
   // a silent gap (a full offline agent turn is out of scope for Release 1).
   const [awaitingReply, setAwaitingReply] = useState<{ text: string; clientMessageId: string } | null>(null);
+  // Index of the assistant row owned by the current turn. A send or a failed
+  // turn must never fall back to the previous assistant row's voice cards.
+  const [cardsTurnStart, setCardsTurnStart] = useState(0);
+  const messagesRef = useRef<ChatMessage[]>([]);
+  messagesRef.current = messages;
   const [activeApproval, setActiveApproval] = useState<{
     id: string;
     tool_name: string;
@@ -508,10 +539,14 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
           .sortBy('createdAt');
         if (cancelled) return;
         setMessages(
-          rows.map((m) => ({
-            role: m.role === 'assistant' ? 'model' : 'user',
-            parts: m.content,
-          }))
+          rows.map((m) => {
+            const cards = readPersistedCards(m.meta);
+            return {
+              role: m.role === 'assistant' ? 'model' : 'user',
+              parts: m.content,
+              ...(cards.length > 0 ? { cards } : {}),
+            };
+          })
         );
       } finally {
         if (!cancelled) setInitialLoading(false);
@@ -528,6 +563,18 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   const streamTurn = useCallback(
     async (text: string, { clientMessageId, addUser }: { clientMessageId?: string; addUser: boolean }) => {
       if (!conversationId) return;
+
+      // Pin the assistant row this turn owns. The voice view shows cards from
+      // the newest row; while a new turn starts (or after it fails) the
+      // previous row's cards must stay hidden.
+      const pending = messagesRef.current;
+      let turnStart = pending.length + (addUser ? 1 : 0);
+      if (!addUser && pending[pending.length - 1]?.role === 'model') {
+        // Callers replace a trailing assistant row (approval resume, retry,
+        // regenerate) in a queued update, so the new row lands one earlier.
+        turnStart -= 1;
+      }
+      setCardsTurnStart(turnStart);
 
       const messageId = clientMessageId ?? ulid();
       const now = new Date().toISOString();
@@ -565,6 +612,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
 
       let full = '';
       let assistantId: string | null = null;
+      const turnCards: MovementCard[] = [];
       setMessages((m) => [...m, { role: 'model', parts: '' }]);
       setStreaming(true);
 
@@ -597,8 +645,15 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
             // Movement tools return small card references. Attach them to the
             // assistant message that is streaming right now so the card is
             // tappable before the turn finishes.
-            const cards = readMovementCards(event.data.result);
+            const cards = readMovementCards(event.data.name, event.data.result);
             if (cards.length > 0) {
+              // Mirror the same capped, deduped set in the local cache row.
+              for (const card of cards) {
+                if (turnCards.length === MAX_ROUTE_CARDS) break;
+                if (!turnCards.some((c) => c.type === card.type && c.activityId === card.activityId)) {
+                  turnCards.push(card);
+                }
+              }
               setMessages((m) => {
                 const next = [...m];
                 const last = next[next.length - 1];
@@ -667,6 +722,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
             role: 'assistant',
             content: full,
             createdAt: new Date().toISOString(),
+            ...(turnCards.length > 0 ? { meta: { cards: turnCards } } : {}),
           });
         }
         setAwaitingReply(null);
@@ -931,10 +987,15 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
   // mode (the voice view has no transcript).
   const latestAssistantCards = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'model') return messages[i].cards ?? [];
+      if (messages[i].role === 'model') {
+        // A row older than the current turn is history: showing its cards
+        // while a send starts or after a failure reads as a stale flash.
+        if (i < cardsTurnStart) return [];
+        return messages[i].cards ?? [];
+      }
     }
     return [];
-  }, [messages]);
+  }, [messages, cardsTurnStart]);
 
   // Latest user text for voice mode exchange preview
   const lastUserMessage = useMemo(() => {

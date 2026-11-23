@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { LocalDb } from '@/lib/core/db';
+import { LocalDb, type CachedMessage } from '@/lib/core/db';
 import { ChatUI } from '../(app)/chat/[entityId]/ChatUI';
 
 const mocks = vi.hoisted(() => {
@@ -617,5 +617,133 @@ describe('ChatUI movement route cards', () => {
 
     const link = screen.getByRole('link', { name: /movement/i });
     expect(link).toHaveAttribute('href', '/movement');
+  });
+
+  it('only attaches cards for movement tool names', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      yield {
+        type: 'tool_call',
+        data: { id: 'call_1', name: 'shell_exec', arguments: { command: 'pwd' } },
+      };
+      yield {
+        type: 'tool_result',
+        data: {
+          id: 'call_1',
+          name: 'shell_exec',
+          result: { ok: true, cards: [MOVEMENT_CARD] },
+        },
+      };
+      yield { type: 'token', data: { text: 'Command finished.' } };
+      yield { type: 'done', data: { message_id: 'asst-shell' } };
+    });
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+    await sendTurn();
+
+    await waitFor(() => expect(screen.getByText('Command finished.')).toBeInTheDocument());
+    expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('chat-message-cards')).not.toBeInTheDocument();
+  });
+
+  it('rejects protocol-relative card hrefs', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    mocks.chatStream.mockImplementationOnce(
+      movementToolEvents({
+        ok: true,
+        cards: [{ ...MOVEMENT_CARD, href: '//evil.example/movement' }],
+      }),
+    );
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+    await sendTurn();
+
+    await waitFor(() =>
+      expect(screen.getByText('You walked 4.2 km on Sunday.')).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('chat-message-cards')).not.toBeInTheDocument();
+  });
+
+  it('does not fall back to the previous turn card after a failed send', async () => {
+    localStorage.removeItem('potaeto_chat_view_mode');
+    mocks.chatStream.mockImplementationOnce(
+      movementToolEvents({ ok: true, cards: [MOVEMENT_CARD] }),
+    );
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+    await sendTurn();
+    await screen.findByRole('link', { name: /morning loop/i });
+
+    mocks.chatStream.mockImplementationOnce(async function* () {
+      throw new Error('Network error (offline)');
+    });
+
+    const input = screen.getByPlaceholderText(/message potaeto/i);
+    fireEvent.change(input, { target: { value: 'How about now?' } });
+    fireEvent.click(screen.getByRole('button', { name: /^send$/i }));
+
+    await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(2));
+    // The new turn starts by hiding the previous assistant row's cards.
+    await waitFor(() =>
+      expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument(),
+    );
+
+    // The failed turn leaves no assistant row, so the old card must not return.
+    await screen.findByRole('status');
+    expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('voice-route-cards')).not.toBeInTheDocument();
+  });
+});
+
+describe('ChatUI card durability', () => {
+  async function seedAssistantMessage(content: string, meta?: unknown) {
+    await testDb.messages.put({
+      id: 'm-cached-assistant',
+      conversationId: 'conv-test-1',
+      role: 'assistant',
+      content,
+      createdAt: '2026-11-22T09:00:00.000Z',
+      ...(meta === undefined ? {} : { meta: meta as CachedMessage['meta'] }),
+    });
+  }
+
+  it('renders a cached route card after a reload', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    await seedAssistantMessage('You walked 4.2 km on Sunday.', {
+      cards: [MOVEMENT_CARD],
+    });
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    const link = await screen.findByRole('link', { name: /morning loop/i });
+    expect(link).toHaveAttribute('href', '/movement/session?id=act_1');
+    expect(link).not.toHaveAttribute('target');
+    expect(screen.getByText('You walked 4.2 km on Sunday.')).toBeInTheDocument();
+    expect(screen.getByTestId('chat-message-cards')).toContainElement(link);
+  });
+
+  it('loads cached messages that predate meta', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    await seedAssistantMessage('Old reply without cards.');
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    expect(await screen.findByText('Old reply without cards.')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('chat-message-cards')).not.toBeInTheDocument();
+  });
+
+  it('rejects protocol-relative links stored in cached meta', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    await seedAssistantMessage('Cached reply with a bad link.', {
+      cards: [{ ...MOVEMENT_CARD, href: '//evil.example/movement' }],
+    });
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    expect(await screen.findByText('Cached reply with a bad link.')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('chat-message-cards')).not.toBeInTheDocument();
   });
 });
