@@ -5,6 +5,10 @@
     <string name="movement_notification_title">Recording your walk</string>
     <string name="movement_notification_paused">Paused · tap to resume</string>
     <string name="movement_notification_saving">Saving your walk to your own server…</string>
+    <string name="movement_notification_watching_title">Watching for a walk</string>
+    <string name="movement_notification_watching">Step sensor is on. Open Potaeto to stop watching.</string>
+    <string name="movement_notification_location_title">Allow location for automatic walks</string>
+    <string name="movement_notification_location_body">Potaeto noticed a walk but background location is off, so no route can start. Tap to allow “all the time”, or keep using tap-to-start.</string>
     <string name="movement_action_pause">Pause</string>
     <string name="movement_action_resume">Resume</string>
     <string name="movement_action_stop">Stop</string>

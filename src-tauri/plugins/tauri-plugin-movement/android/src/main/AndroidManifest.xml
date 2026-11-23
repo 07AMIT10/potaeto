@@ -24,17 +24,39 @@
     <uses-feature
         android:name="android.hardware.location.gps"
         android:required="false" />
+    <!-- A phone without a step sensor still installs and keeps tap-to-start. -->
+    <uses-feature
+        android:name="android.hardware.sensor.stepcounter"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.sensor.stepdetector"
+        android:required="false" />
 
     <application>
-        <!-- Tap-to-start recorder. Tap sessions start as health|location while
-             the app is visible; the armed phase (Task 14) will start with the
-             health type alone. stopWithTask=false keeps a walk alive when the
-             app is swiped away. -->
+        <!-- Tap-to-start recorder and armed step watcher. Tap sessions start
+             as health|location while the app is visible; the armed phase uses
+             the health type alone and upgrades on confirmation.
+             stopWithTask=false keeps a walk alive when the app is swiped away. -->
         <service
             android:name="com.potaeto.movement.WalkRecorderService"
             android:exported="false"
             android:stopWithTask="false"
             android:foregroundServiceType="health|location" />
+
+        <!-- Re-arms the watcher after reboot, an update, or a clock change.
+             BOOT_COMPLETED / TIME_SET are FGS-start exemptions; directBootAware
+             is false, so the first unlock after a reboot is required. -->
+        <receiver
+            android:name="com.potaeto.movement.BootAndClockReceiver"
+            android:exported="true"
+            android:directBootAware="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
     </application>
 
 </manifest>

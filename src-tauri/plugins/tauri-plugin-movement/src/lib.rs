@@ -27,6 +27,7 @@ use tauri::{
 mod commands;
 mod error;
 mod models;
+pub mod state;
 
 #[cfg(not(target_os = "android"))]
 mod desktop;
@@ -35,6 +36,7 @@ mod mobile;
 
 pub use error::{Error, Result};
 pub use models::{MovementPermissions, MovementState};
+pub use state::{is_armed, set_armed};
 
 #[cfg(not(target_os = "android"))]
 pub use desktop::Movement;
@@ -48,6 +50,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::configure,
             commands::arm,
             commands::disarm,
+            commands::sync_armed,
             commands::start,
             commands::stop,
             commands::pause,

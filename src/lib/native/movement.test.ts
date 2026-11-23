@@ -85,6 +85,7 @@ describe('movement command names', () => {
       configure: 'plugin:movement|configure',
       arm: 'plugin:movement|arm',
       disarm: 'plugin:movement|disarm',
+      syncArmed: 'plugin:movement|sync_armed',
       start: 'plugin:movement|start',
       stop: 'plugin:movement|stop',
       pause: 'plugin:movement|pause',
@@ -213,7 +214,12 @@ describe('bridge commands', () => {
     await bridge.getState();
     expect(core.invoke).toHaveBeenLastCalledWith(MOVEMENT_COMMANDS.getState, undefined);
 
-    expect(core.invoke).toHaveBeenCalledTimes(5);
+    await bridge.syncArmed(true);
+    expect(core.invoke).toHaveBeenLastCalledWith(MOVEMENT_COMMANDS.syncArmed, {
+      armed: true,
+    });
+
+    expect(core.invoke).toHaveBeenCalledTimes(6);
   });
 
   it('normalizes a partial state reply instead of trusting it', async () => {

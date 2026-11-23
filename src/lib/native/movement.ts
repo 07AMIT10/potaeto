@@ -26,6 +26,7 @@ export const MOVEMENT_COMMANDS = {
   configure: `plugin:${PLUGIN}|configure`,
   arm: `plugin:${PLUGIN}|arm`,
   disarm: `plugin:${PLUGIN}|disarm`,
+  syncArmed: `plugin:${PLUGIN}|sync_armed`,
   start: `plugin:${PLUGIN}|start`,
   stop: `plugin:${PLUGIN}|stop`,
   pause: `plugin:${PLUGIN}|pause`,
@@ -92,6 +93,11 @@ export interface MovementBridge {
   configure: (baseUrl: string, token: string) => Promise<MovementState>;
   arm: () => Promise<MovementState>;
   disarm: () => Promise<MovementState>;
+  /**
+   * Mirrors the armed flag into the Tauri process so it can hold or release
+   * `prevent_exit()`. Cheap and idempotent.
+   */
+  syncArmed: (armed: boolean) => Promise<void>;
   start: () => Promise<MovementState>;
   stop: () => Promise<MovementState>;
   pause: () => Promise<MovementState>;
@@ -273,6 +279,9 @@ export async function loadMovementBridge(): Promise<MovementBridge> {
     },
     disarm: async () =>
       normalizeMovementState(await invoke(MOVEMENT_COMMANDS.disarm)),
+    syncArmed: async (armed) => {
+      await invoke(MOVEMENT_COMMANDS.syncArmed, { armed });
+    },
     start: async () => {
       await ensureConfigured();
       return normalizeMovementState(await invoke(MOVEMENT_COMMANDS.start));

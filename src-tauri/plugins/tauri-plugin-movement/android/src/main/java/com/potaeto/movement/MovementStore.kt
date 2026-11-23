@@ -16,6 +16,7 @@ data class StoredSession(
   val lastSeq: Long,
   val ackedSeq: Long,
   val heartbeat: Long,
+  val source: String,
 )
 
 /** A raw GNSS fix. `lat`/`lon` are degrees; the server converts to e7 ints. */
@@ -66,8 +67,12 @@ class MovementStore private constructor(context: Context) :
     /** Locally finalised, waiting for the uploader. */
     const val STATE_COMPLETE = "complete"
 
+    /** Server session sources; `auto` changes dedupe precedence server-side. */
+    const val SOURCE_TAP = "tap"
+    const val SOURCE_AUTO = "auto"
+
     private const val DB_NAME = "movement.db"
-    private const val VERSION = 1
+    private const val VERSION = 2
 
     @Volatile
     private var instance: MovementStore? = null
@@ -101,7 +106,8 @@ class MovementStore private constructor(context: Context) :
           state              TEXT NOT NULL,
           last_seq           INTEGER NOT NULL DEFAULT -1,
           acked_seq          INTEGER NOT NULL DEFAULT -1,
-          heartbeat          INTEGER NOT NULL
+          heartbeat          INTEGER NOT NULL,
+          source             TEXT NOT NULL DEFAULT 'tap'
       )
       """.trimIndent()
     )
@@ -137,7 +143,11 @@ class MovementStore private constructor(context: Context) :
   }
 
   override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-    // v1: nothing to migrate yet. Future versions add columns/tables here.
+    // v2: automatic sessions must tell the server they are `auto`, because
+    // dedupe precedence is tap > import > auto. Older rows were all taps.
+    if (oldVersion < 2) {
+      db.execSQL("ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'tap'")
+    }
   }
 
   /**
@@ -150,6 +160,7 @@ class MovementStore private constructor(context: Context) :
     id: String,
     startedWall: Long,
     startedElapsedNs: Long,
+    source: String = SOURCE_TAP,
     now: Long = System.currentTimeMillis(),
   ) {
     synchronized(lock) {
@@ -161,6 +172,7 @@ class MovementStore private constructor(context: Context) :
         put("last_seq", -1L)
         put("acked_seq", -1L)
         put("heartbeat", now)
+        put("source", source)
       }
       writableDatabase.insertWithOnConflict("sessions", null, values, SQLiteDatabase.CONFLICT_IGNORE)
     }
@@ -289,6 +301,17 @@ class MovementStore private constructor(context: Context) :
     }
   }
 
+  /** Wall clock of the newest timeline event, or `null` when there is none. */
+  fun lastEventWall(id: String): Long? {
+    synchronized(lock) {
+      return readableDatabase
+        .rawQuery("SELECT MAX(t_wall) FROM events WHERE session_id = ?", arrayOf(id))
+        .use { cursor ->
+          if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
+        }
+    }
+  }
+
   /** Appends a timeline event and returns its sequence. */
   fun addEvent(
     id: String,
@@ -398,5 +421,6 @@ class MovementStore private constructor(context: Context) :
       lastSeq = cursor.getLong(cursor.getColumnIndexOrThrow("last_seq")),
       ackedSeq = cursor.getLong(cursor.getColumnIndexOrThrow("acked_seq")),
       heartbeat = cursor.getLong(cursor.getColumnIndexOrThrow("heartbeat")),
+      source = cursor.getString(cursor.getColumnIndexOrThrow("source")),
     )
 }
