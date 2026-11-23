@@ -72,6 +72,10 @@ class BootAndClockReceiver : BroadcastReceiver() {
           return
         }
         Log.i(TAG, "$MARKER watchdog fired")
+        // Re-arm the chain before attempting the FGS start. A refused start
+        // (background-start restriction, sleeping bucket) stops ensureArmed,
+        // but the next 15-minute check must still exist.
+        scheduleWatchdog(context)
         ensureArmed(context)
       }
       Intent.ACTION_BOOT_COMPLETED,

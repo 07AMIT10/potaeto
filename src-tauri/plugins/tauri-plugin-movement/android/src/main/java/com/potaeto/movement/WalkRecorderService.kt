@@ -216,10 +216,15 @@ class WalkRecorderService : Service() {
     override fun run() {
       val id = sessionId
       if (id != null) {
-        MovementStore.get(this@WalkRecorderService).markState(
+        val store = MovementStore.get(this@WalkRecorderService)
+        store.markState(
           id,
           if (paused) MovementStore.STATE_PAUSED else MovementStore.STATE_OPEN,
         )
+        if (autoSession) {
+          // A process death resumes at this count instead of zero.
+          store.updateSteps(id, detector?.currentSteps() ?: 0)
+        }
       }
       if (id != null) handler.postDelayed(this, HEARTBEAT_INTERVAL_MS)
     }
@@ -548,6 +553,15 @@ class WalkRecorderService : Service() {
     scheduleClassification()
   }
 
+  /** Stops fixes and clears the detector's last speed. */
+  private fun stopLocation() {
+    runCatching { locationSource?.stop() }
+    locationSource = null
+    // A stale 1.2 m/s would make the 120 s "stationary" rule wait for the
+    // 10-minute moving cap after GPS stopped; no fixes means unknown, not fast.
+    detector?.updateSpeed(null)
+  }
+
   private fun scheduleClassification() {
     classifyRunnable?.let { handler.removeCallbacks(it) }
     val runnable = Runnable { classifyRoute() }
@@ -587,8 +601,7 @@ class WalkRecorderService : Service() {
     }
     if (verdict == "indoor") {
       // Keep steps, stop the radio. A route that does not exist is not stored.
-      runCatching { locationSource?.stop() }
-      locationSource = null
+      stopLocation()
       promoteToForeground(saving = false, watching = false, includeLocation = false)
       updateNotification(watching = false)
     }
@@ -606,8 +619,7 @@ class WalkRecorderService : Service() {
     classifyRunnable = null
     handler.removeCallbacks(flushRunnable)
     handler.removeCallbacks(heartbeatRunnable)
-    runCatching { locationSource?.stop() }
-    locationSource = null
+    stopLocation()
 
     val durationSec = ((System.currentTimeMillis() - startedWall) / 1000L).coerceAtLeast(0L)
     val payload = JSONObject()
@@ -620,6 +632,7 @@ class WalkRecorderService : Service() {
       payload.put("cadence", round1(it.cadence)).put("cv", round2(it.cv))
     }
     MovementStore.get(this).addEvent(id, "auto_end", payload.toString())
+    MovementStore.get(this).updateSteps(id, steps)
     MovementStore.get(this).markState(id, MovementStore.STATE_COMPLETE)
 
     sessionId = null
@@ -675,7 +688,7 @@ class WalkRecorderService : Service() {
     if (autoSession) {
       val auto = detector ?: AutoDetect(this, detectorListener).also { detector = it }
       if (auto.isSupported()) {
-        auto.resumeWalking()
+        auto.resumeWalking(stored.steps)
       } else {
         detector = null
       }
@@ -750,7 +763,12 @@ class WalkRecorderService : Service() {
     return try {
       source.start()
       locationSource = source
-      if (autoSession) scheduleClassification()
+      gpsStartedElapsed = SystemClock.elapsedRealtime()
+      if (autoSession) {
+        // A resumed auto walk starts a fresh provisional route window.
+        routeStatus = "provisional"
+        scheduleClassification()
+      }
       true
     } catch (denied: SecurityException) {
       Log.w(TAG, "$MARKER location permission missing")
@@ -810,6 +828,9 @@ class WalkRecorderService : Service() {
 
   private fun onLocationError(reason: String) {
     Log.w(TAG, "$MARKER location error=$reason")
+    // No fresh speed means the detector must fall back to the stationary rule;
+    // keeping the last value would delay the end by the moving cap.
+    detector?.updateSpeed(null)
     val id = sessionId ?: return
     if (gapOpen) return
     gapOpen = true
@@ -868,8 +889,7 @@ class WalkRecorderService : Service() {
         return
       }
       Log.i(TAG, "$MARKER finalizing orphan from stop action session=$orphan")
-      runCatching { locationSource?.stop() }
-      locationSource = null
+      stopLocation()
       activeSessionId = null
       updateNotification(saving = true, sessionIdForPoints = orphan)
       emitState()
@@ -882,23 +902,24 @@ class WalkRecorderService : Service() {
     classifyRunnable?.let { handler.removeCallbacks(it) }
     classifyRunnable = null
     if (autoSession) {
+      val steps = detector?.currentSteps() ?: 0
       store.addEvent(
         id,
         "auto_end",
         JSONObject()
           .put("reason", "owner_stop")
-          .put("steps", detector?.currentSteps() ?: 0)
+          .put("steps", steps)
           .put("route", routeStatus)
           .toString(),
       )
+      store.updateSteps(id, steps)
     } else {
       store.addEvent(id, "stop")
     }
     store.markState(id, MovementStore.STATE_COMPLETE)
     handler.removeCallbacks(flushRunnable)
     handler.removeCallbacks(heartbeatRunnable)
-    runCatching { locationSource?.stop() }
-    locationSource = null
+    stopLocation()
     sessionId = null
     activeSessionId = null
     autoSession = false
@@ -947,7 +968,7 @@ class WalkRecorderService : Service() {
     val id = sessionId
     if (id != null) {
       runCatching { flush() }
-      runCatching { locationSource?.stop() }
+      stopLocation()
       Log.w(TAG, "$MARKER service destroyed mid-session=$id")
     }
     sessionId = null

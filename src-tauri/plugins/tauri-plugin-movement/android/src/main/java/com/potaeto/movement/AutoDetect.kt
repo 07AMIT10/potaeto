@@ -110,11 +110,26 @@ class AutoDetect(context: Context, private val listener: Listener) {
   private var candidateStartMs = 0L
   private var lastStepMs = 0L
   private var lastCounterValue = -1f
-  private var counterSteps = 0
   private var sessionSteps = 0
   private var lastSpeedMps: Double? = null
   private var lastWindow: Window? = null
   private var detectorRegistered = false
+
+  /**
+   * Releases the step detector when a candidate produces no more events.
+   *
+   * The detector listener is the only caller of [evaluateCandidate], so a
+   * candidate that stops dead (the common false-positive case) would otherwise
+   * stay in CANDIDATE forever and keep the detector and its wakelock-free but
+   * battery-relevant registration alive. This runnable is posted on entry and
+   * cancelled by confirm, disarm, end, or its own firing.
+   */
+  private val candidateTimeout = Runnable {
+    if (phase == Phase.CANDIDATE) {
+      Log.i(TAG, "$MARKER candidate timeout (no detector events)")
+      leaveCandidate("timeout")
+    }
+  }
 
   private val counterListener = object : SensorEventListener {
     override fun onSensorChanged(event: SensorEvent) {
@@ -128,13 +143,11 @@ class AutoDetect(context: Context, private val listener: Listener) {
       if (value < lastCounterValue) {
         Log.i(TAG, "$MARKER step counter reset (${lastCounterValue.toInt()} -> ${value.toInt()})")
         lastCounterValue = value
-        counterSteps += value.toInt().coerceAtLeast(0)
         return
       }
       val delta = (value - lastCounterValue).toInt()
       lastCounterValue = value
       if (delta <= 0) return
-      counterSteps += delta
       sessionSteps += delta
       if (phase == Phase.ARMED && delta >= COUNTER_TRIGGER_STEPS) {
         enterCandidate("step_counter")
@@ -265,15 +278,16 @@ class AutoDetect(context: Context, private val listener: Listener) {
    * Resumes an already-confirmed automatic walk after the process died.
    *
    * The detector timestamps are gone, so the walk restarts with a 120 s grace
-   * before the end rule can fire; the session row and the step counter anchor
-   * are what actually survive.
+   * before the end rule can fire. [initialSteps] is the step total persisted in
+   * the session row before the process died, so the resumed session does not
+   * lose (or double-count) the first part of the walk.
    */
-  fun resumeWalking() {
+  fun resumeWalking(initialSteps: Int) {
     if (phase == Phase.DISARMED) start()
     if (phase == Phase.DISARMED) return
     stopDetector()
     detectorSteps.clear()
-    sessionSteps = 0
+    sessionSteps = initialSteps.coerceAtLeast(0)
     lastStepMs = SystemClock.elapsedRealtime()
     phase = Phase.WALKING
     if (!detectorRegistered && stepDetector != null) {
@@ -281,7 +295,7 @@ class AutoDetect(context: Context, private val listener: Listener) {
     }
     handler.removeCallbacks(tick)
     handler.postDelayed(tick, TICK_MS)
-    Log.i(TAG, "$MARKER resumed walking detector=$detectorRegistered")
+    Log.i(TAG, "$MARKER resumed walking steps=$sessionSteps detector=$detectorRegistered")
   }
 
   private fun enterCandidate(reason: String) {
@@ -294,6 +308,10 @@ class AutoDetect(context: Context, private val listener: Listener) {
     if (!detectorRegistered && stepDetector != null) {
       detectorRegistered = sensors?.registerListener(detectorListener, stepDetector, 0) == true
     }
+    // A candidate that produces no further detector events must still release
+    // the detector; the step callback alone can never time it out.
+    handler.removeCallbacks(candidateTimeout)
+    handler.postDelayed(candidateTimeout, CANDIDATE_TIMEOUT_MS)
     Log.i(
       TAG,
       "$MARKER candidate reason=$reason detector=${stepDetector != null} registered=$detectorRegistered",
@@ -325,6 +343,7 @@ class AutoDetect(context: Context, private val listener: Listener) {
       phase = Phase.WALKING
       lastStepMs = nowMs
       lastWindow = confirm
+      handler.removeCallbacks(candidateTimeout)
       handler.removeCallbacks(tick)
       handler.postDelayed(tick, TICK_MS)
       Log.i(TAG, "$MARKER confirmed walking")
@@ -333,12 +352,19 @@ class AutoDetect(context: Context, private val listener: Listener) {
     }
     if (nowMs - candidateStartMs >= CANDIDATE_TIMEOUT_MS) {
       Log.i(TAG, "$MARKER candidate timeout candidate_ok=$candidateOk")
-      stopDetector()
-      detectorSteps.clear()
-      phase = Phase.ARMED
-      sessionSteps = 0
-      armSignificantMotion()
+      leaveCandidate("timeout")
     }
+  }
+
+  /** Releases the detector and returns to the armed trigger. */
+  private fun leaveCandidate(reason: String) {
+    stopDetector()
+    detectorSteps.clear()
+    phase = Phase.ARMED
+    sessionSteps = 0
+    lastWindow = null
+    armSignificantMotion()
+    Log.i(TAG, "$MARKER candidate released reason=$reason")
   }
 
   private fun finishSelf(reason: String) {
@@ -402,7 +428,6 @@ class AutoDetect(context: Context, private val listener: Listener) {
     candidateStartMs = 0L
     lastStepMs = 0L
     lastCounterValue = -1f
-    counterSteps = 0
     sessionSteps = 0
     lastWindow = null
   }
@@ -417,6 +442,7 @@ class AutoDetect(context: Context, private val listener: Listener) {
 
   private fun stopDetector() {
     handler.removeCallbacks(tick)
+    handler.removeCallbacks(candidateTimeout)
     if (!detectorRegistered) return
     stepDetector?.let { runCatching { sensors?.unregisterListener(detectorListener, it) } }
     detectorRegistered = false
