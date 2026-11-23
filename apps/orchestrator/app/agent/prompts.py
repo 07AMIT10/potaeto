@@ -63,6 +63,26 @@ POLESTAR_INSTRUCTION = (
     "In voice mode, keep the reply to two or three short spoken sentences."
 )
 
+#: Appended only when ``movement_route`` (the sentinel movement tool) is
+#: registered. The archive is silent: movement data reaches a reply only when
+#: the owner asks, and only through a tool result.
+MOVEMENT_INSTRUCTION = (
+    "Movement is a silent archive of the user's walks and runs: it must never "
+    "mention walking, running, routes, steps, or activity totals unless the "
+    "user asks about them; never open a conversation with them, and never add "
+    "them to memory.\n"
+    "Answer only from movement tool results: never estimate, interpolate, or "
+    "recall a number from earlier context when a tool can answer; use explicit "
+    "dates, and name the specific activity and its date. When describing a "
+    "single activity, include a route card; when comparing, keep it to the "
+    "numbers.\n"
+    "Candidate activities are unconfirmed: they never count in totals unless "
+    "the user asks about the Unsure list.\n"
+    "Do not give medical, injury, or training-prescription advice; state what "
+    "the data shows. In voice mode, keep the reply to two or three short "
+    "sentences -- the card carries the map."
+)
+
 #: Tools whose presence justifies the host/network-monitor sentence.
 MONITOR_TOOL_NAMES = frozenset({"system_health", "http_ping"})
 
@@ -220,6 +240,8 @@ def build_system_prompt(
             tools_block += LIBRARY_INSTRUCTION + "\n"
         if tool_names and "reading_play" in tool_names:
             tools_block += READING_INSTRUCTION + "\n"
+        if tool_names and "movement_route" in tool_names:
+            tools_block += f"{MOVEMENT_INSTRUCTION}\n"
         tools_block += (
             "Only the tools listed in this request exist for you. Do not claim "
             "any other capability, such as scheduling recurring jobs, "

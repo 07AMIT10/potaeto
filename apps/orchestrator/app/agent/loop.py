@@ -343,6 +343,7 @@ class AgentLoop:
         memory_scope: str = "global",
         approval_repo: ApprovalRepo | None = None,
         task_engine: Any = None,
+        include_movement: bool = False,
     ) -> None:
         self.db = db
         self.provider = provider
@@ -354,6 +355,7 @@ class AgentLoop:
         # ``memory_search`` call must see the same project nodes as context.
         self.memory_scope = memory_scope
         self.task_engine = task_engine
+        self.include_movement = include_movement
         if isinstance(tools, ToolRegistry):
             self.registry = tools
             if self.registry.approval_repo is None:
@@ -368,6 +370,7 @@ class AgentLoop:
                     db,
                     memory_scope=self.memory_scope,
                     task_engine=self.task_engine,
+                    include_movement=self.include_movement,
                 )
                 # Keep an injected approval repo authoritative (tests and hosts
                 # may supply their own); otherwise the factory's repo stands.
