@@ -30,7 +30,9 @@ export function duration(seconds: number | null | undefined): string {
 export function distance(metres: number | null | undefined): string {
   const value = finite(metres);
   if (value === null || value < 0) return DASH;
-  if (value < 1000) return `${Math.round(value)} m`;
+  // Round first: 999.6 m is 1000 m and must render as a kilometre, not "1000 m".
+  const rounded = Math.round(value);
+  if (rounded < 1000) return `${rounded} m`;
   return `${(value / 1000).toFixed(1)} km`;
 }
 
