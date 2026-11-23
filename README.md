@@ -48,6 +48,8 @@ Potaeto is a privacy-first, self-hosted sentient personal agent designed for con
    Isolated voice processing subsystem running in a dedicated systemd slice (`MemoryMax=1G`). Fast neural text-to-speech with Piper TTS, deterministic SHA-256 audio disk caching, and Whisper.cpp speech-to-text transcription.
 8. **Proactive Autonomous Workflows**:
    Cron-scheduled multi-step workflows executing tool calls, LLM steps, condition branching, notifications, and memory persistence with concurrency-safe database leasing.
+9. **Movement Archive**:
+   Private tap-to-start and automatic walk capture on Android, GPX/TCX import, a SQLite metrics pipeline with recompute, read-only agent tools behind a silent-archive rule, and a `/movement` UI with a self-hosted map (no external tile or font hosts).
 
 ---
 
