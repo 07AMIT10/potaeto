@@ -225,6 +225,42 @@ The detector is covered by the build plus these checks on the phone:
 No on-device numbers have been claimed. Update this table only with output from
 `scripts/movement-spike.sh` and the matching logcat/dumpsys evidence.
 
+## Verification status
+
+Already verified on the host (not on a phone):
+
+- The full backend suite, the targeted Vitest suite, `npx tsc --noEmit`, the
+  Next.js static export, and `scripts/check-pii.sh`.
+- The API ↔ tool E2E: importing the GPX fixtures through
+  `POST /v1/movement/import`, then comparing `GET /v1/movement/summary` with
+  `MovementTools.movement_summary` for the same user produced exact equality of
+  totals.
+
+Still pending (none of these has been observed or measured; do not mark them
+as passed):
+
+1. **On-device spike (idle / walk / reboot).** No phone was attached in the
+   build environment (`adb devices` empty). Install
+   `src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk`
+   (`adb install -r …`), complete the permissions and Samsung checklist, then
+   run the three scenarios:
+
+   ```bash
+   bash scripts/movement-spike.sh idle
+   bash scripts/movement-spike.sh walk
+   bash scripts/movement-spike.sh reboot
+   ```
+
+2. **One live agent chat turn with a provider configured.** Ask “how far did I
+   walk this week?” and confirm the reply matches the exact summary totals and
+   includes a route card that opens the session detail. The fixture E2E did not
+   call a model provider, so this remains unverified.
+
+3. **One devtools network pass over `/movement`.** With devtools network
+   logging open, confirm the only host contacted is the owner's core: no
+   external tile, font, sprite, or analytics requests. The built-output grep is
+   clean, but no browser session has been observed.
+
 ## Known limitations
 
 - A user force-stop cancels alarms and broadcasts; the next launch finalises the
