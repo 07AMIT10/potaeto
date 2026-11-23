@@ -1,6 +1,6 @@
 # Potaeto – Project Context
 
-**Last updated:** 2026-04-05 — chat **expression system** (rig + templates), **public “try them”** preview chat on entity share pages, **avatar template** (`attributes.avatar_template`), and related APIs/UI.
+**Last updated:** 2026-11-23 — **Movement** archive: automatic and tap capture on Android, GPX/TCX import, SQLite metrics pipeline, read-only agent tools, `/movement` UI, and a self-hosted map. On-device capture spike remains pending (no phone attached).
 
 **Design docs:** **RESEARCH_AND_DESIGN.md** — skills pipeline, streaming, proactive messaging, admin, UI roadmap. **docs/superpowers/specs/2026-04-05-expression-system-design.md** — expression architecture (parser, fusion, templates). Keep context.md in sync when making structural or feature changes so other agents can navigate.
 
@@ -108,8 +108,61 @@ src/
 - **skills**: id (`songwriter`, `painter`, ...), name, description, icon, category, pipeline_config (JSONB).
 - **entity_skills**: (entity_id, skill_id) PK, config (JSONB), enabled.
 - **skill_outputs**: id, user_id, entity_id, skill_id, content_type, storage_path/public_url or text_content, metadata, created_at.
+- **movement_sessions** (`0018_movement.sql`): id (`act_…`), user_id, kind (`walk`/`run`/`other`), source (`auto`/`tap`/`manual`/`import`), status (`pending`/`recorded`/`candidate`/`dismissed`), started_at/ended_at (UTC ISO), tz_offset_min, derived duration/moving/distance/ascent/descent/speed/pace/steps/cadence, point_count, confidence, place_id, route_label, note, pipeline_ver, raw_sha256/raw_format (imports), device_id.
+- **movement_samples**: (session_id, seq) PK, t_ms, elapsed_ns, lat_e7/lon_e7, ele_m, accuracy_m, speed_mps, hr, cadence_spm. Raw record; never rewritten.
+- **movement_events**: (session_id, seq) PK, t_ms, kind (`start`/`pause`/`resume`/`stop`/`gps_gap`/`auto_start`/`auto_end`), payload_json.
+- **movement_laps**: (session_id, idx) PK, derived splits; rebuilt on recompute.
+- **movement_places**: id (`plc_…`), user_id, name, lat_e7/lon_e7, radius_m (default 150), kind (`place`/`home`/`park`/`trail`/`other`).
+
+Movement rows cascade: samples, events, and laps are deleted with the session; `place_id` is `ON DELETE SET NULL`. Imported originals live at `<db parent>/movement/raw/<sha256>.<ext>` (mode 0600, git-ignored, backed up by `scripts/backup.sh`), outside the git tree.
 
 Storage buckets: `avatars`, `content` (public URLs for shareable content).
+
+## Movement
+
+Private walks/runs: the phone captures a track, the core derives metrics and keeps the raw record, and the owner can review it at `/movement` or ask the agent about it. Design: `docs/superpowers/specs/2026-11-23-movement-design.md`; capture/map ops: `docs/MOVEMENT_CAPTURE.md`, `docs/MOVEMENT_MAP.md`.
+
+### Backend
+
+- **Migration:** `apps/orchestrator/app/db/migrations/0018_movement.sql` (additive; five tables listed under Data Model). IDs use `act_` / `plc_`; `mv` was already taken by media variants.
+- **Pipeline:** `app/movement/pipeline.py` — pinned constants in `app/movement/settings.py` (`PIPELINE_VERSION = "1"`): 21 s centred smoothing, 12 m/s implied-speed gate, 30 s gap break, 30 m accuracy cutoff, 0.5/1.0 m/s moving hysteresis, 10 m elevation hysteresis, 1 km splits, walk/run classification, auto discard/candidate rules, explicit-intent (`tap`/`manual`/`import`) recording rules. Recompute from raw reproduces the same derived values.
+- **Storage:** `app/db/repositories/movement.py` (`SessionRepo`, `PlaceRepo`). `lat_e7`/`lon_e7` integers; SI units everywhere; points insert idempotently by `(session_id, seq)`; hard delete removes samples/events/laps and the content-addressed raw file.
+- **Routes:** `app/api/movement.py`, prefix `/v1/movement`, device-bearer auth:
+  - capture: `POST /sessions`, `POST /sessions/{id}/points`, `POST /sessions/{id}/events`, `POST /sessions/{id}/complete`
+  - CRUD: `GET /sessions`, `GET|PATCH|DELETE /sessions/{id}`, `POST /sessions/{id}/recompute`
+  - analytics: `GET /summary` (`period=week|month|year|all`, optional `from`/`to`/`tz`), `GET /trend`, `GET /records`
+  - data export: `GET /sessions/{id}/route.geojson`, `GET /sessions/{id}/samples`, `GET /sessions/{id}/export.gpx`
+  - places: `GET|POST /places`, `PATCH|DELETE /places/{id}`
+  - import: `POST /import` (multipart GPX/TCX, ≤ 5 MB; content-addressed `raw_sha256` dedupe and overlap precedence `tap > import > auto`)
+- **Status semantics:** only `recorded` rows count in totals. `candidate` is the “Unsure” list and is reported as `candidate_count`; `pending` rows are invisible; `dismissed` stays queryable and restorable but never counts. Delete is hard; dismiss is a status change.
+- **Zone precedence:** `tz` query → `POTAETO_MOVEMENT_TZ` → server zone. Active day = a local date with `moving_s >= 300`.
+
+### Agent tools and the silent archive
+
+- `app/tools/movement.py` — read-only `MovementTools`: `movement_list`, `movement_get`, `movement_summary`, `movement_compare`, `movement_trend`, `movement_records`, `movement_places`, `movement_route`. Outputs are compact (list cap 20, note cap 400 chars, splits cap 20); a route is a card reference, never coordinates; errors are returned as `{ok: false}`.
+- **Silent-archive rule:** movement data reaches a reply only when the owner asks and the agent calls a movement tool. `build_tool_registry(include_movement=False)` is the fail-closed default; only interactive chat turns pass `True`, so scheduled/proactive/background work never gets movement tools. `app/agent/prompts.py` appends `MOVEMENT_INSTRUCTION` only when the sentinel `movement_route` tool is registered. The system prompt never carries a walk, distance, or route.
+- Successful `movement_route` results carry `result.cards` (`type: "movement_route"`, five display keys); `app/agent/loop.py` persists them on the assistant message only when `ok: true`, and the chat UI renders a tappable route card.
+
+### Frontend
+
+- Pages: `src/app/movement/page.tsx` (list/filters/summary, Dismissed + restore) and `src/app/movement/session/page.tsx` (`?id=` detail: stats, splits, chart, map, note, dismiss/delete).
+- Client: `src/lib/movement/api.ts` (typed wrapper over `CoreClient`; every request uses the core base URL and the paired-device cookie/bearer), `types.ts`, `format.ts`.
+- Components: `src/components/movement/MovementShell.tsx`, `SessionDetail.tsx`, `MovementMap.tsx`/`MovementMapCanvas.tsx`, `MovementRouteCard.tsx`; chat renders cards in `src/app/(app)/chat/[entityId]/ChatUI.tsx` via the assistant message `cards` field.
+- Capture UI/native bridge: `src/lib/native/movement.ts` and the on-device panel (`CaptureSetup`), which drives tap start/stop and auto-detection arm/disarm. Android plugin/service lives in `src-tauri/gen/android/.../com/potaeto/movement/` (Task 13/14).
+
+### Capture model (Android)
+
+- **Tap:** user starts/stops a walk; explicit intent keeps a session ≥ 60 s even if it is short.
+- **Auto:** when armed, one foreground service (`WalkRecorderService`, manifest type `health|location`) listens for significant motion, then batched step counter + step detector. Candidate (30 s) → confirm (60 s) → automatic session (`source=auto`); 120 s stationary or > 3 m/s without steps ends it; 180 s classification keeps outdoor routes, keeps indoor steps without GPS, and ends vehicle false positives.
+- **Foreground service types:** `health` while armed; upgraded to `health|location` only when recording starts. Without background location it records steps and asks for the permission instead of failing silently; boot/time-change receivers re-arm; a 15-minute watchdog survives idle; tap and auto cannot double-record.
+- **On-device spike: PENDING.** Code and host builds are green, but no phone was attached (`adb devices` empty), so battery, recall, Freecess, and relaunch numbers are unmeasured. Procedure and exact commands: `docs/MOVEMENT_CAPTURE.md` and `scripts/movement-spike.sh` (`idle|walk|reboot`).
+
+### Configuration (Movement)
+
+- `POTAETO_MOVEMENT_TZ` — fallback IANA zone for summaries/trends when no `tz` query is sent (default: server zone).
+- `POTAETO_MOVEMENT_RAW_DIR` — imported-original directory (default `<db parent>/movement/raw`); must stay outside the git tree and is archived by `scripts/backup.sh`.
+- `NEXT_PUBLIC_MOVEMENT_MAP_STYLE` — same-origin MapLibre style URL (default `/map/style.json`, served by Caddy from `/opt/potaeto/maps`). Never a third-party tile/font/sprite host.
+- `POTAETO_MOVEMENT_TILE_STYLE` (optional, core-side identifier; default `movement`); `MOVEMENT_MAP_BBOX` is extract-time only and belongs solely in the git-ignored `.env.map`.
 
 ## Proactive Messaging
 
