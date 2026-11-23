@@ -551,7 +551,17 @@ def compute(
         event.kind in {"pause", "resume"} for event in event_list
     )
     if has_explicit_pause:
-        moving_s = round((duration_s * 1000.0 - _paused_ms(segments, event_list)) / 1000.0)
+        # Elapsed time minus time outside segments (gaps/reboots) minus pauses
+        # that fall inside a segment. Explicit events must not turn a GPS gap
+        # into moving time.
+        covered_ms = sum(
+            segment[-1].t_ms - segment[0].t_ms
+            for segment in segments
+            if len(segment) >= 2
+        )
+        moving_s = round(
+            (covered_ms - _paused_ms(segments, event_list)) / 1000.0
+        )
     else:
         moving_s = round(_moving_time_hysteresis(accepted_segments))
     moving_s = max(0, min(duration_s, moving_s))
