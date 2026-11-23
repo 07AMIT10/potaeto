@@ -81,6 +81,23 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
     private val random = SecureRandom()
 
     /**
+     * Automatic capture is armed.
+     *
+     * Lives on the companion so the foreground service can preserve it in
+     * `state` events even when it emits without an attached session (Task 14
+     * turns this into the real watcher flag).
+     */
+    @Volatile
+    var armed: Boolean = false
+      private set
+
+    /** Sets the armed flag; kept for the service/snapshot pair. */
+    @JvmStatic
+    fun setArmed(value: Boolean) {
+      armed = value
+    }
+
+    /**
      * Pushes a snapshot to every JS listener of the `state` event.
      *
      * Silently drops the snapshot when the webview has not loaded the plugin
@@ -101,8 +118,6 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
     }
   }
 
-  // Task 14 owns the automatic watcher; arming is in-memory in this phase.
-  private var armed = false
   private var lastError: String? = null
 
   override fun load(webView: WebView) {
@@ -170,7 +185,7 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
   fun arm(invoke: Invoke) = respond(invoke) {
     // The step watcher arrives with Task 14; arming is recorded so the JS
     // contract and state event stay stable.
-    armed = true
+    setArmed(true)
     lastError = null
     emit()
     snapshot()
@@ -178,7 +193,7 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun disarm(invoke: Invoke) = respond(invoke) {
-    armed = false
+    setArmed(false)
     emit()
     snapshot()
   }

@@ -230,6 +230,33 @@ export function CaptureSetup({
     };
   }, [bridge]);
 
+  // Background location and the Samsung battery screen are separate system
+  // activities, so the page is not remounted when the owner returns. Re-read
+  // the grants on visibility/focus so the checklist updates without a manual
+  // Verify tap. The 750 ms guard collapses the focus+visibility pair.
+  useEffect(() => {
+    if (!bridge) return;
+    let lastCheck = 0;
+    const recheck = () => {
+      if (document.visibilityState === 'hidden') return;
+      const now = Date.now();
+      if (now - lastCheck < 750) return;
+      lastCheck = now;
+      void refresh(bridge).catch(() => {
+        // Keep the last known grants if this read fails transiently.
+      });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') recheck();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('focus', recheck);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('focus', recheck);
+    };
+  }, [bridge, refresh]);
+
   const run = useCallback(
     async (key: string, action: () => Promise<void>) => {
       setBusy(key);

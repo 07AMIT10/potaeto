@@ -97,7 +97,14 @@ class WalkRecorderService : Service() {
     fun recover(context: Context): String? {
       val store = MovementStore.get(context.applicationContext)
       val open = store.latestResumable() ?: return null
-      val age = System.currentTimeMillis() - open.startedWall
+      // A long legitimate walk must not be finalised just because the service
+      // restarted: measure staleness from the last sign of life (heartbeat or
+      // newest fix), never from the session start.
+      val lastActivity = maxOf(
+        open.heartbeat,
+        store.lastPointWall(open.id) ?: open.startedWall,
+      )
+      val age = System.currentTimeMillis() - lastActivity
       if (age > MAX_RESUME_AGE_MS) {
         Log.i(TAG, "$MARKER finalizing stale session ${open.id}")
         store.addEvent(open.id, "stop", JSONObject().put("reason", "stale").toString())
@@ -107,7 +114,7 @@ class WalkRecorderService : Service() {
       }
       // A clock jump backwards must not mark a live walk stale forever.
       if (age < 0) {
-        Log.w(TAG, "$MARKER session ${open.id} has a future start; keeping it")
+        Log.w(TAG, "$MARKER session ${open.id} has a future heartbeat; keeping it")
       }
       return open.id
     }
@@ -115,17 +122,25 @@ class WalkRecorderService : Service() {
     /**
      * Finalises a session when no service instance is alive (for example the
      * OS killed it and the owner pressed Stop after reopening the app).
+     *
+     * [onDone] runs after the upload attempt so a caller that needs to stop its
+     * foreground service is not left waiting; the pending rows survive a
+     * failure either way.
      */
-    fun finalizeOrphan(context: Context, sessionId: String) {
+    fun finalizeOrphan(context: Context, sessionId: String, onDone: (() -> Unit)? = null) {
       val store = MovementStore.get(context.applicationContext)
-      val stored = store.session(sessionId) ?: return
+      val stored = store.session(sessionId)
+      if (stored == null) {
+        onDone?.invoke()
+        return
+      }
       if (stored.state == MovementStore.STATE_COMPLETE) {
-        Uploader.enqueue(context.applicationContext, sessionId)
+        Uploader.enqueue(context.applicationContext, sessionId, onDone)
         return
       }
       store.addEvent(sessionId, "stop", JSONObject().put("reason", "orphan").toString())
       store.markState(sessionId, MovementStore.STATE_COMPLETE)
-      Uploader.enqueue(context.applicationContext, sessionId)
+      Uploader.enqueue(context.applicationContext, sessionId, onDone)
     }
   }
 
@@ -191,7 +206,13 @@ class WalkRecorderService : Service() {
         attach(requested ?: recover(this))
       }
     }
-    return START_STICKY
+    // A stop/pause intent is a one-shot command: do not resurrect a finished
+    // walk when the system later recreates the process. The recording start
+    // path keeps START_STICKY so an OS kill is resumed mid-walk.
+    return when (intent?.action) {
+      ACTION_STOP, ACTION_PAUSE -> START_NOT_STICKY
+      else -> START_STICKY
+    }
   }
 
   private fun attach(requestedId: String?) {
@@ -328,7 +349,25 @@ class WalkRecorderService : Service() {
   private fun stopRecording() {
     val id = sessionId
     if (id == null) {
-      stopSafely()
+      // The notification's Stop action can recreate this service after the
+      // process died, with no ACTION_START and therefore no attached session.
+      // If an open row exists, finalise it exactly like MovementPlugin.stop
+      // does; otherwise the tap would silently do nothing and the walk would
+      // keep waiting for the next app launch.
+      val orphan = recover(this)
+      if (orphan == null) {
+        Log.w(TAG, "$MARKER stop with no open session")
+        stopSafely()
+        return
+      }
+      Log.i(TAG, "$MARKER finalizing orphan from stop action session=$orphan")
+      runCatching { locationSource?.stop() }
+      locationSource = null
+      activeSessionId = null
+      updateNotification(saving = true, sessionIdForPoints = orphan)
+      emitState()
+      handler.postDelayed(uploadGuard, UPLOAD_GUARD_MS)
+      finalizeOrphan(this, orphan) { stopSafely() }
       return
     }
     flush()
@@ -423,7 +462,7 @@ class WalkRecorderService : Service() {
     val store = MovementStore.get(this)
     MovementPlugin.emitState(
       MovementState(
-        armed = false,
+        armed = MovementPlugin.armed,
         recording = id != null && !paused,
         sessionId = id,
         startedAt = if (id != null) store.session(id)?.startedWall ?: startedWall else null,
