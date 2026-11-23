@@ -28,7 +28,6 @@ from app.auth.dependencies import AuthContext, get_db, require_device
 from app.db.repositories.base import dump_json, fetch_one
 from app.db.repositories.movement import (
     MAX_LIST_LIMIT,
-    MAX_POINTS_LIMIT,
     PlaceRepo,
     SessionRepo,
 )
@@ -626,9 +625,7 @@ def complete_session(
         raise _bad_request(
             ValueError("point_count does not match the uploaded samples")
         )
-    points = repo.list_points(
-        ctx.user_id, session_id, limit=MAX_POINTS_LIMIT
-    )
+    points = repo.list_points(ctx.user_id, session_id)
     events = repo.list_events(ctx.user_id, session_id)
 
     generated: list[Event] = []
@@ -642,24 +639,46 @@ def complete_session(
     except ValueError as exc:
         raise _bad_request(exc) from exc
 
-    if derived.status == "discard":
+    # A dismissed session is a user decision: re-completing it refreshes the
+    # numbers but never deletes it or overturns the dismissal, and it does not
+    # participate in dedupe (it never counts in aggregates).
+    preserve_status = session.status == "dismissed"
+    if derived.status == "discard" and not preserve_status:
         repo.hard_delete(ctx.user_id, session_id)
         return CompleteResponse(status="discarded", session=None, surviving_id=None)
+    if preserve_status:
+        derived = replace(derived, status=None)
 
+    # Decide the winner against every candidate before deleting anything: an
+    # eager loop could remove a duplicate that would itself have survived the
+    # incoming session.
+    duplicates: list[Session] = []
+    if not preserve_status:
+        duplicates = _duplicate_candidates(
+            repo, ctx.user_id, session, started, ended
+        )
     incoming_span = ended - started
+    beating = next(
+        (
+            other
+            for other in duplicates
+            if not _incoming_wins(session, incoming_span, other)
+        ),
+        None,
+    )
+
     surviving_id: str | None = None
     # Dedupe and promotion commit together, so a crash can never delete the
     # loser and leave the winner pending.
     with repo.write_transaction():
-        for other in _duplicate_candidates(
-            repo, ctx.user_id, session, started, ended
-        ):
-            if not _incoming_wins(session, incoming_span, other):
-                repo.hard_delete(ctx.user_id, session_id)
-                return CompleteResponse(
-                    status="discarded", session=None, surviving_id=other.id
-                )
+        if beating is not None:
+            repo.hard_delete(ctx.user_id, session_id)
+            return CompleteResponse(
+                status="discarded", session=None, surviving_id=beating.id
+            )
+        for other in duplicates:
             repo.hard_delete(ctx.user_id, other.id)
+        if duplicates:
             surviving_id = session.id
 
         _set_ended_at(repo, ctx.user_id, session_id, _iso(ended))
@@ -829,9 +848,7 @@ def recompute_session(
     except LookupError as exc:
         raise _not_found() from exc
 
-    points = repo.list_points(
-        ctx.user_id, session_id, limit=MAX_POINTS_LIMIT
-    )
+    points = repo.list_points(ctx.user_id, session_id)
     events = repo.list_events(ctx.user_id, session_id)
     try:
         derived = compute(points, events, source=session.source)

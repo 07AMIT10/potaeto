@@ -690,3 +690,154 @@ def test_chunk_and_duration_limits(client, auth_headers):
     assert created.status_code == 201
     response = _complete(client, auth_headers, long_id, long_end, 0)
     assert response.status_code == 400
+
+
+def test_complete_keeps_sessions_beyond_the_old_sample_cap(client, auth_headers):
+    """A ~2h47m 1 Hz walk must complete with every sample accounted for."""
+    session_id = "act_long1"
+    points = _track(10_049)
+    _create(
+        client,
+        auth_headers,
+        id=session_id,
+        ended_at=_iso(BASE + timedelta(seconds=10_049)),
+    )
+    for start in range(0, len(points), 1000):
+        chunk = points[start : start + 1000]
+        uploaded = _upload(
+            client, auth_headers, session_id, chunk, from_seq=start
+        )
+        assert uploaded.status_code == 200
+
+    response = _complete(
+        client,
+        auth_headers,
+        session_id,
+        BASE + timedelta(seconds=10_049),
+        len(points),
+    )
+    assert response.status_code == 200
+    session = response.json()["session"]
+    assert session["point_count"] == 10_050
+    assert session["duration_s"] == 10_049
+    assert session["distance_m"] > 13_000
+    assert len(
+        client.get(f"{PREFIX}/sessions/{session_id}", headers=auth_headers).json()[
+            "laps"
+        ]
+    ) >= 13
+
+
+def test_dedupe_does_not_delete_a_surviving_duplicate(client, api_db, auth_headers):
+    """A losing incoming session must not take a surviving duplicate with it."""
+    repo = SessionRepo(api_db)
+
+    def seed(session_id, *, started, ended, source, status="recorded"):
+        repo.create(
+            "auth-user",
+            kind="walk",
+            source=source,
+            started_at=_iso(started),
+            ended_at=_iso(ended),
+            tz_offset_min=0,
+            status=status,
+            session_id=session_id,
+        )
+
+    # B overlaps A only (and ends before C starts).
+    seed(
+        "act_dupb",
+        started=BASE,
+        ended=BASE + timedelta(minutes=5),
+        source="auto",
+    )
+    # C is tap like A but longer, so it outranks A under equal precedence.
+    seed(
+        "act_dupc",
+        started=BASE + timedelta(minutes=10),
+        ended=BASE + timedelta(minutes=130),
+        source="tap",
+    )
+
+    incoming_id = "act_dupa"
+    points = _track(3_600)
+    _create(
+        client,
+        auth_headers,
+        id=incoming_id,
+        ended_at=_iso(BASE + timedelta(seconds=3_600)),
+    )
+    for start in range(0, len(points), 1000):
+        chunk = points[start : start + 1000]
+        assert (
+            _upload(client, auth_headers, incoming_id, chunk, from_seq=start)
+            .status_code
+            == 200
+        )
+
+    response = _complete(
+        client,
+        auth_headers,
+        incoming_id,
+        BASE + timedelta(seconds=3_600),
+        len(points),
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "discarded",
+        "session": None,
+        "surviving_id": "act_dupc",
+    }
+
+    assert (
+        client.get(f"{PREFIX}/sessions/{incoming_id}", headers=auth_headers).status_code
+        == 404
+    )
+    assert (
+        client.get(f"{PREFIX}/sessions/act_dupb", headers=auth_headers).status_code
+        == 200
+    )
+    surviving = client.get(
+        f"{PREFIX}/sessions/act_dupc", headers=auth_headers
+    ).json()
+    assert surviving["id"] == "act_dupc"
+
+    everything = client.get(
+        f"{PREFIX}/sessions?status=all", headers=auth_headers
+    ).json()
+    assert {session["id"] for session in everything["sessions"]} == {
+        "act_dupb",
+        "act_dupc",
+    }
+
+
+def test_recomplete_preserves_a_dismissed_status(client, auth_headers):
+    session_id = "act_redismiss1"
+    points = _track(120)
+    _create(client, auth_headers, id=session_id)
+    _upload(client, auth_headers, session_id, points)
+    ended_at = BASE + timedelta(seconds=120)
+    assert (
+        _complete(client, auth_headers, session_id, ended_at, len(points)).json()[
+            "status"
+        ]
+        == "recorded"
+    )
+
+    dismissed = client.patch(
+        f"{PREFIX}/sessions/{session_id}",
+        json={"status": "dismissed"},
+        headers=auth_headers,
+    )
+    assert dismissed.status_code == 200
+    assert dismissed.json()["status"] == "dismissed"
+
+    again = _complete(client, auth_headers, session_id, ended_at, len(points))
+    assert again.status_code == 200
+    assert again.json()["status"] == "dismissed"
+    assert again.json()["session"]["status"] == "dismissed"
+    assert again.json()["session"]["point_count"] == len(points)
+
+    detail = client.get(f"{PREFIX}/sessions/{session_id}", headers=auth_headers).json()
+    assert detail["status"] == "dismissed"
+    assert len(detail["laps"]) == 1
