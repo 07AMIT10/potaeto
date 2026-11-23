@@ -135,6 +135,26 @@ def test_explicit_pause_events_win_over_motion_estimates():
     assert derived.moving_s == 59
 
 
+def test_explicit_pause_path_excludes_a_gps_gap():
+    points = [
+        replace(point, t_ms=point.t_ms + (59 * SECOND_MS if index >= 60 else 0))
+        for index, point in enumerate(_clean())
+    ]
+    events = [
+        Event(t_ms=BASE_MS + 10 * SECOND_MS, kind="pause"),
+        Event(t_ms=BASE_MS + 20 * SECOND_MS, kind="resume"),
+    ]
+
+    derived = compute(points, events)
+
+    # A 60 s gap (178 s elapsed, 118 s inside segments) and a 10 s pause that
+    # falls inside the first segment: 118 - 10 = 108 moving seconds.
+    assert points[60].t_ms - points[59].t_ms == 60 * SECOND_MS
+    assert derived.duration_s == 178
+    assert derived.moving_s == 108
+    assert derived.distance_m == pytest.approx(CLEAN_DISTANCE_M, rel=0.02)
+
+
 def test_elevation_sawtooth_does_not_accumulate_ascent():
     points = [
         replace(point, ele_m=10.0 + (index % 2))
