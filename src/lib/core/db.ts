@@ -13,6 +13,7 @@
  */
 
 import Dexie, { type Table } from 'dexie';
+import type { MovementCard } from '@/lib/movement/types';
 import type { MessageRole, PrimaryAgent } from './types';
 
 export interface OutboxEntry {
@@ -30,6 +31,13 @@ export interface CachedMessage {
   role: MessageRole;
   content: string;
   createdAt: string;
+  /**
+   * Optional server-persisted message metadata (Task 10B). Movement route
+   * cards live here so a reload or a sync pull can render them again.
+   */
+  meta?: {
+    cards?: MovementCard[];
+  };
 }
 
 export interface MetaEntry {
@@ -49,6 +57,14 @@ export class LocalDb extends Dexie {
   constructor(name = 'potaeto') {
     super(name);
     this.version(1).stores({
+      messages: 'id, conversationId, createdAt',
+      outbox: 'idempotencyKey, createdAt',
+      meta: 'key',
+    });
+    // v2 adds an optional non-indexed `meta` field to messages (route cards).
+    // The stores are restated unchanged so the upgrade is additive: existing
+    // cached messages without `meta` are kept and load exactly as before.
+    this.version(2).stores({
       messages: 'id, conversationId, createdAt',
       outbox: 'idempotencyKey, createdAt',
       meta: 'key',

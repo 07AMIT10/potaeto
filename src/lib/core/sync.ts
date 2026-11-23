@@ -12,8 +12,19 @@
  * `messages` cache (deletes become tombstones).
  */
 
-import type { LocalDb } from './db';
+import type { CachedMessage, LocalDb } from './db';
 import type { FlushResult, PushConflict, PushOperation, PushResult, SyncChange, SyncResponse } from './types';
+
+/**
+ * Copy the message's persisted metadata (route cards) into the local cache.
+ * The sync payload carries the server `meta_json` dataclass field; accept a
+ * camelCase `meta` too so tests and future clients share one shape.
+ */
+function readCachedMeta(raw: unknown): CachedMessage['meta'] | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const cards = (raw as Record<string, unknown>).cards;
+  return Array.isArray(cards) ? { cards } : undefined;
+}
 
 export interface SyncClient {
   push(operations: PushOperation[]): Promise<PushResult[]>;
@@ -114,12 +125,14 @@ export class SyncEngine {
       return;
     }
 
+    const meta = readCachedMeta(payload.meta ?? payload.meta_json);
     await this.db.messages.put({
       id: change.entityId,
       conversationId: typeof payload.conversation_id === 'string' ? payload.conversation_id : '',
       role: payload.role === 'assistant' ? 'assistant' : 'user',
       content: typeof payload.content === 'string' ? payload.content : '',
       createdAt: typeof payload.created_at === 'string' ? payload.created_at : new Date().toISOString(),
+      ...(meta ? { meta } : {}),
     });
   }
 }
