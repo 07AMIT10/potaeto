@@ -2694,6 +2694,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-audiobook",
+ "tauri-plugin-movement",
  "tauri-plugin-notification",
  "tauri-plugin-opener",
 ]
@@ -3691,6 +3692,17 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-audiobook"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tauri-plugin-movement"
 version = "0.1.0"
 dependencies = [
  "serde",

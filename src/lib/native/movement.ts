@@ -1,0 +1,231 @@
+/**
+ * Bridge to the local `tauri-plugin-movement` plugin.
+ *
+ * This module is the only place that knows the plugin's command names and
+ * payload shape. It is safe to import on the web: nothing touches
+ * `@tauri-apps/api/core` until `loadMovementBridge()` is awaited, and on
+ * anything other than the Android Tauri WebView that call rejects with a
+ * `MovementUnavailableError` (`code === 'unavailable'`).
+ *
+ * The native side is a skeleton: it reports in-memory state, so a caller must
+ * not treat the values as a durable recording index.
+ */
+
+import { isTauri } from '@/lib/native/platform';
+
+const PLUGIN = 'movement';
+
+/** Commands registered by the Rust bridge. */
+export const MOVEMENT_COMMANDS = {
+  configure: `plugin:${PLUGIN}|configure`,
+  arm: `plugin:${PLUGIN}|arm`,
+  disarm: `plugin:${PLUGIN}|disarm`,
+  start: `plugin:${PLUGIN}|start`,
+  stop: `plugin:${PLUGIN}|stop`,
+  pause: `plugin:${PLUGIN}|pause`,
+  resume: `plugin:${PLUGIN}|resume`,
+  getState: `plugin:${PLUGIN}|get_state`,
+  requestPermissions: `plugin:${PLUGIN}|request_permissions`,
+} as const;
+
+/** Event name for `addPluginListener('movement', 'state')`. */
+export const MOVEMENT_STATE_EVENT = 'state';
+
+/** Error code used when the native plugin cannot be reached. */
+export const MOVEMENT_UNAVAILABLE_CODE = 'unavailable';
+
+export interface PluginListenerHandle {
+  unregister: () => Promise<void> | void;
+}
+
+/**
+ * Recorder snapshot. Field names match the Rust `MovementState` and the
+ * Kotlin `MovementState` (camelCase on the wire).
+ */
+export interface MovementState {
+  /** Automatic capture (step watcher) is armed. */
+  armed: boolean;
+  /** A session is currently recording. */
+  recording: boolean;
+  /** Server-side `act_...` id once a session exists. */
+  sessionId: string | null;
+  /** Recording start, UTC epoch milliseconds. */
+  startedAt: number | null;
+  /** Locally persisted sample count for the open session. */
+  points: number;
+  /** Last error surfaced by the recorder, if any. */
+  error: string | null;
+}
+
+/** Runtime/background grants reported by `request_permissions`. */
+export interface MovementPermissions {
+  activityRecognition: boolean;
+  notifications: boolean;
+  fineLocation: boolean;
+  coarseLocation: boolean;
+  backgroundLocation: boolean;
+  batteryOptimizationsIgnored: boolean;
+}
+
+/** The bridge surface, mirroring the command names one-for-one. */
+export interface MovementBridge {
+  configure: (baseUrl: string, token: string) => Promise<MovementState>;
+  arm: () => Promise<MovementState>;
+  disarm: () => Promise<MovementState>;
+  start: () => Promise<MovementState>;
+  stop: () => Promise<MovementState>;
+  pause: () => Promise<MovementState>;
+  resume: () => Promise<MovementState>;
+  getState: () => Promise<MovementState>;
+  requestPermissions: () => Promise<MovementPermissions>;
+  /** Subscribes to the `state` event; call `handle.unregister()` to stop. */
+  onState: (callback: (state: MovementState) => void) => Promise<PluginListenerHandle>;
+}
+
+/** Rejection type for callers outside the Android app. */
+export class MovementUnavailableError extends Error {
+  readonly code = MOVEMENT_UNAVAILABLE_CODE;
+
+  constructor(message = 'movement plugin unavailable outside the Android app') {
+    super(message);
+    this.name = 'MovementUnavailableError';
+  }
+}
+
+/** True when the app is running inside any Tauri WebView. */
+export function isTauriRuntime(): boolean {
+  return isTauri();
+}
+
+/** True when the WebView reports an Android user agent. */
+export function isAndroidRuntime(): boolean {
+  return (
+    typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent ?? '')
+  );
+}
+
+/**
+ * The native recorder only exists on Android; desktop Tauri and the browser
+ * have no fallback capture path (imports cover them, not this plugin).
+ */
+export function isMovementNativeAvailable(): boolean {
+  return isTauriRuntime() && isAndroidRuntime();
+}
+
+/** Default snapshot, used in tests and by callers that start from nothing. */
+export function emptyMovementState(): MovementState {
+  return {
+    armed: false,
+    recording: false,
+    sessionId: null,
+    startedAt: null,
+    points: 0,
+    error: null,
+  };
+}
+
+/**
+ * Coerces a native payload into [`MovementState`].
+ *
+ * Missing or wrongly typed fields fall back to the idle value instead of
+ * throwing, so an older/newer plugin cannot break the UI.
+ */
+export function normalizeMovementState(raw: unknown): MovementState {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const sessionId = value.sessionId;
+  const startedAt = value.startedAt;
+  const points = value.points;
+  const error = value.error;
+
+  return {
+    armed: value.armed === true,
+    recording: value.recording === true,
+    sessionId:
+      typeof sessionId === 'string' && sessionId.length > 0 ? sessionId : null,
+    startedAt:
+      typeof startedAt === 'number' && Number.isFinite(startedAt)
+        ? startedAt
+        : null,
+    points:
+      typeof points === 'number' && Number.isFinite(points) && points >= 0
+        ? points
+        : 0,
+    error: typeof error === 'string' && error.length > 0 ? error : null,
+  };
+}
+
+/** Coerces a native permission payload; every field defaults to `false`. */
+export function normalizeMovementPermissions(raw: unknown): MovementPermissions {
+  const value = (raw ?? {}) as Record<string, unknown>;
+
+  return {
+    activityRecognition: value.activityRecognition === true,
+    notifications: value.notifications === true,
+    fineLocation: value.fineLocation === true,
+    coarseLocation: value.coarseLocation === true,
+    backgroundLocation: value.backgroundLocation === true,
+    batteryOptimizationsIgnored: value.batteryOptimizationsIgnored === true,
+  };
+}
+
+/**
+ * Resolve the plugin bridge. The dynamic import keeps `@tauri-apps/api/core`
+ * out of the web bundle path and lets Vitest run without Tauri present.
+ */
+export async function loadMovementBridge(): Promise<MovementBridge> {
+  if (!isTauriRuntime()) {
+    throw new MovementUnavailableError();
+  }
+  if (!isAndroidRuntime()) {
+    throw new MovementUnavailableError('movement plugin is Android-only');
+  }
+
+  const core = await import('@tauri-apps/api/core');
+  if (typeof core.invoke !== 'function') {
+    throw new Error('tauri invoke is unavailable');
+  }
+
+  const invoke = <T>(command: string, args?: Record<string, unknown>) =>
+    core.invoke<T>(command, args);
+
+  return {
+    configure: async (baseUrl, token) =>
+      normalizeMovementState(
+        await invoke(MOVEMENT_COMMANDS.configure, { baseUrl, token }),
+      ),
+    arm: async () =>
+      normalizeMovementState(await invoke(MOVEMENT_COMMANDS.arm)),
+    disarm: async () =>
+      normalizeMovementState(await invoke(MOVEMENT_COMMANDS.disarm)),
+    start: async () =>
+      normalizeMovementState(await invoke(MOVEMENT_COMMANDS.start)),
+    stop: async () =>
+      normalizeMovementState(await invoke(MOVEMENT_COMMANDS.stop)),
+    pause: async () =>
+      normalizeMovementState(await invoke(MOVEMENT_COMMANDS.pause)),
+    resume: async () =>
+      normalizeMovementState(await invoke(MOVEMENT_COMMANDS.resume)),
+    getState: async () =>
+      normalizeMovementState(await invoke(MOVEMENT_COMMANDS.getState)),
+    requestPermissions: async () =>
+      normalizeMovementPermissions(
+        await invoke(MOVEMENT_COMMANDS.requestPermissions),
+      ),
+    onState: (callback) =>
+      core.addPluginListener<unknown>(PLUGIN, MOVEMENT_STATE_EVENT, (payload) =>
+        callback(normalizeMovementState(payload)),
+      ),
+  };
+}
+
+/**
+ * Convenience wrapper: load the bridge and subscribe in one step.
+ *
+ * Rejects with `MovementUnavailableError` outside the Android app.
+ */
+export async function subscribeMovementState(
+  callback: (state: MovementState) => void,
+): Promise<PluginListenerHandle> {
+  const bridge = await loadMovementBridge();
+  return bridge.onState(callback);
+}

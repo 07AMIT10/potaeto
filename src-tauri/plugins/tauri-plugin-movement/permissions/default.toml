@@ -1,0 +1,26 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = """
+This permission set configures the movement plugin.
+
+#### Granted Permissions
+
+It allows the webview to configure, arm, and drive native movement capture on
+Android, read the recorder/permission snapshots, and subscribe to the `state`
+event used by the Movement UI.
+"""
+
+permissions = [
+  "allow-configure",
+  "allow-arm",
+  "allow-disarm",
+  "allow-start",
+  "allow-stop",
+  "allow-pause",
+  "allow-resume",
+  "allow-get-state",
+  "allow-request-permissions",
+  "allow-register-listener",
+  "allow-remove-listener",
+]
