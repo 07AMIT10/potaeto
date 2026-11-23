@@ -1,0 +1,614 @@
+"""HTTP contract for movement analytics, routes, samples, export, and import.
+
+Every coordinate here is synthetic around the origin: the fixtures and the
+generated tracks carry no real place, route, or bounding box.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import time as time_module
+import xml.etree.ElementTree as ET
+from datetime import UTC, date, datetime, time, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import gpxpy
+import pytest
+
+from app.db.repositories.movement import SessionRepo
+from app.movement.settings import movement_settings
+from app.movement.types import Derived, Point
+
+PREFIX = "/v1/movement"
+FIXTURES = Path(__file__).parent / "fixtures" / "movement"
+CLEAN_GPX = FIXTURES / "clean.gpx"
+
+BERLIN = ZoneInfo("Europe/Berlin")
+#: 2024-01-01T00:00:00Z, the clean fixture's first timestamp.
+FIXTURE_BASE_MS = 1_704_067_200_000
+
+
+@pytest.fixture(autouse=True)
+def _fresh_movement_settings(monkeypatch):
+    """Keep the cached settings out of the way of per-test env overrides."""
+    monkeypatch.delenv("POTAETO_MOVEMENT_TZ", raising=False)
+    monkeypatch.delenv("POTAETO_MOVEMENT_RAW_DIR", raising=False)
+    movement_settings.cache_clear()
+    yield
+    movement_settings.cache_clear()
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat(timespec="seconds")
+
+
+def _local(day: date, hour: int = 10, minute: int = 0) -> datetime:
+    """An instant at ``day``/``hour`` in Europe/Berlin, as UTC."""
+    return datetime.combine(day, time(hour, minute), tzinfo=BERLIN).astimezone(UTC)
+
+
+def _seed(
+    db,
+    session_id: str,
+    *,
+    started: datetime,
+    duration_s: int = 1800,
+    moving_s: int = 1500,
+    distance_m: float = 2000.0,
+    kind: str = "walk",
+    status: str = "recorded",
+    avg_pace_s_km: float | None = None,
+    tz_offset_min: int = 0,
+) -> None:
+    """Insert a session with pinned derived numbers (no pipeline run)."""
+    repo = SessionRepo(db)
+    repo.create(
+        "auth-user",
+        kind=kind,
+        source="tap",
+        started_at=_iso(started),
+        ended_at=_iso(started + timedelta(seconds=duration_s)),
+        tz_offset_min=tz_offset_min,
+        session_id=session_id,
+    )
+    repo.set_derived(
+        "auth-user",
+        session_id,
+        Derived(
+            duration_s=duration_s,
+            moving_s=moving_s,
+            distance_m=distance_m,
+            kind=kind,
+            status=None if status == "pending" else status,
+            avg_speed_mps=distance_m / moving_s if moving_s else None,
+            avg_pace_s_km=avg_pace_s_km,
+        ),
+    )
+
+
+def _seed_points(
+    db, session_id: str, count: int = 120, *, start_ms: int = FIXTURE_BASE_MS
+) -> list[Point]:
+    """Store a northward 1 Hz synthetic track on an existing session."""
+    points = [
+        Point(
+            t_ms=start_ms + index * 1000,
+            lat=index * 1e-5,
+            lon=0.0,
+            ele_m=10.0 + index * 0.01,
+            accuracy_m=4.0,
+            speed_mps=1.1,
+        )
+        for index in range(count)
+    ]
+    SessionRepo(db).add_points("auth-user", session_id, points)
+    return points
+
+
+def _count_sessions(db) -> int:
+    row = db.execute(
+        "SELECT COUNT(*) FROM movement_sessions WHERE user_id = 'auth-user'"
+    ).fetchone()
+    return int(row[0])
+
+
+def _raw_dir(monkeypatch, tmp_path) -> Path:
+    raw = tmp_path / "movement-raw"
+    monkeypatch.setenv("POTAETO_MOVEMENT_RAW_DIR", str(raw))
+    movement_settings.cache_clear()
+    return raw
+
+
+def test_analytics_routes_require_device_auth(client):
+    assert client.get(f"{PREFIX}/summary").status_code == 401
+    assert client.get(f"{PREFIX}/trend").status_code == 401
+    assert client.get(f"{PREFIX}/records").status_code == 401
+    assert client.get(f"{PREFIX}/places").status_code == 401
+    assert client.post(f"{PREFIX}/import").status_code == 401
+
+
+def test_summary_week_uses_owner_local_week(client, api_db, auth_headers):
+    today = datetime.now(UTC).astimezone(BERLIN).date()
+    monday = today - timedelta(days=today.weekday())
+    _seed(
+        api_db,
+        "act_mon",
+        started=_local(monday, 9),
+        moving_s=1800,
+        distance_m=3000.0,
+    )
+    _seed(
+        api_db,
+        "act_wed",
+        started=_local(monday + timedelta(days=2), 18),
+        moving_s=900,
+        distance_m=1200.0,
+    )
+    # Outside the local week, and never counted in totals.
+    _seed(api_db, "act_prev", started=_local(monday - timedelta(days=7), 9))
+    _seed(
+        api_db,
+        "act_dismissed",
+        started=_local(monday + timedelta(days=1), 11),
+        status="dismissed",
+    )
+    _seed(
+        api_db,
+        "act_candidate",
+        started=_local(monday + timedelta(days=3), 11),
+        status="candidate",
+    )
+    _seed(
+        api_db,
+        "act_pending",
+        started=_local(monday + timedelta(days=4), 11),
+        status="pending",
+    )
+
+    response = client.get(
+        f"{PREFIX}/summary",
+        params={"period": "week", "tz": "Europe/Berlin"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["from_date"] == monday.isoformat()
+    assert body["to_date"] == (monday + timedelta(days=6)).isoformat()
+    assert body["sessions"] == 2
+    assert body["moving_s"] == 2700
+    assert body["distance_m"] == pytest.approx(4200.0)
+    assert body["active_days"] == 2
+    assert body["candidate_count"] == 1
+    assert body["longest"]["activity_id"] == "act_mon"
+    assert body["longest"]["distance_m"] == pytest.approx(3000.0)
+
+
+def test_summary_places_late_utc_session_on_the_next_local_day(
+    client, api_db, auth_headers
+):
+    # 2026-06-07T22:30Z is 00:30 on 2026-06-08 in Berlin (UTC+2). The stored
+    # device offset agrees, but the query's IANA zone is what groups the day.
+    _seed(
+        api_db,
+        "act_late",
+        started=datetime(2026, 6, 7, 22, 30, tzinfo=UTC),
+        moving_s=1200,
+        distance_m=1600.0,
+        tz_offset_min=120,
+    )
+
+    next_day = client.get(
+        f"{PREFIX}/summary",
+        params={"from": "2026-06-08", "to": "2026-06-08", "tz": "Europe/Berlin"},
+        headers=auth_headers,
+    )
+    previous_day = client.get(
+        f"{PREFIX}/summary",
+        params={"from": "2026-06-07", "to": "2026-06-07", "tz": "Europe/Berlin"},
+        headers=auth_headers,
+    )
+
+    assert next_day.status_code == 200
+    assert next_day.json()["sessions"] == 1
+    assert next_day.json()["from_date"] == "2026-06-08"
+    assert previous_day.json()["sessions"] == 0
+
+
+def test_summary_timezone_precedence_query_then_env_then_server(
+    client, api_db, auth_headers, monkeypatch
+):
+    # 22:30Z on 2026-06-07 lands on the next local day in Berlin, not in UTC.
+    _seed(
+        api_db,
+        "act_late",
+        started=datetime(2026, 6, 7, 22, 30, tzinfo=UTC),
+        moving_s=1200,
+        distance_m=1600.0,
+    )
+
+    # Query zone wins over the environment.
+    monkeypatch.setenv("POTAETO_MOVEMENT_TZ", "UTC")
+    movement_settings.cache_clear()
+    assert (
+        client.get(
+            f"{PREFIX}/summary",
+            params={"from": "2026-06-07", "to": "2026-06-07"},
+            headers=auth_headers,
+        ).json()["sessions"]
+        == 1
+    )
+    assert (
+        client.get(
+            f"{PREFIX}/summary",
+            params={
+                "from": "2026-06-07",
+                "to": "2026-06-07",
+                "tz": "Europe/Berlin",
+            },
+            headers=auth_headers,
+        ).json()["sessions"]
+        == 0
+    )
+
+    # Environment wins over the server zone when no query zone is supplied.
+    monkeypatch.setenv("POTAETO_MOVEMENT_TZ", "Europe/Berlin")
+    movement_settings.cache_clear()
+    assert (
+        client.get(
+            f"{PREFIX}/summary",
+            params={"from": "2026-06-08", "to": "2026-06-08"},
+            headers=auth_headers,
+        ).json()["sessions"]
+        == 1
+    )
+
+    # Neither supplied: the server's local zone groups the day.
+    monkeypatch.delenv("POTAETO_MOVEMENT_TZ", raising=False)
+    movement_settings.cache_clear()
+    try:
+        monkeypatch.setenv("TZ", "UTC")
+        time_module.tzset()
+        assert (
+            client.get(
+                f"{PREFIX}/summary",
+                params={"from": "2026-06-07", "to": "2026-06-07"},
+                headers=auth_headers,
+            ).json()["sessions"]
+            == 1
+        )
+        monkeypatch.setenv("TZ", "Europe/Berlin")
+        time_module.tzset()
+        assert (
+            client.get(
+                f"{PREFIX}/summary",
+                params={"from": "2026-06-08", "to": "2026-06-08"},
+                headers=auth_headers,
+            ).json()["sessions"]
+            == 1
+        )
+    finally:
+        monkeypatch.delenv("TZ", raising=False)
+        time_module.tzset()
+
+
+def test_summary_rejects_an_invalid_timezone(client, auth_headers):
+    response = client.get(
+        f"{PREFIX}/summary",
+        params={"tz": "Mars/Olympus_Mons"},
+        headers=auth_headers,
+    )
+    assert response.status_code == 400
+
+
+def test_trend_returns_two_weeks_oldest_first(client, api_db, auth_headers):
+    today = datetime.now(UTC).astimezone(BERLIN).date()
+    monday = today - timedelta(days=today.weekday())
+    last_monday = monday - timedelta(days=7)
+    _seed(
+        api_db,
+        "act_last",
+        started=_local(last_monday, 9),
+        moving_s=1200,
+        distance_m=1800.0,
+    )
+    _seed(
+        api_db,
+        "act_mon",
+        started=_local(monday, 9),
+        moving_s=600,
+        distance_m=800.0,
+    )
+    _seed(
+        api_db,
+        "act_wed",
+        started=_local(monday + timedelta(days=2), 18),
+        moving_s=900,
+        distance_m=1300.0,
+    )
+    _seed(
+        api_db,
+        "act_old",
+        started=_local(last_monday - timedelta(days=7), 9),
+    )
+
+    response = client.get(
+        f"{PREFIX}/trend",
+        params={"weeks": 2, "tz": "Europe/Berlin"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    weeks = response.json()["weeks"]
+    assert [week["start_date"] for week in weeks] == [
+        last_monday.isoformat(),
+        monday.isoformat(),
+    ]
+    assert weeks[0]["sessions"] == 1
+    assert weeks[0]["moving_s"] == 1200
+    assert weeks[0]["distance_m"] == pytest.approx(1800.0)
+    assert weeks[0]["active_days"] == 1
+    assert weeks[1]["sessions"] == 2
+    assert weeks[1]["moving_s"] == 1500
+    assert weeks[1]["distance_m"] == pytest.approx(2100.0)
+    assert weeks[1]["active_days"] == 2
+
+
+def test_records_report_duration_distance_and_run_pace(client, api_db, auth_headers):
+    base = datetime(2026, 3, 2, 8, 0, tzinfo=UTC)
+    _seed(
+        api_db,
+        "act_long_time",
+        started=base,
+        duration_s=7200,
+        moving_s=7000,
+        distance_m=20_000.0,
+    )
+    _seed(
+        api_db,
+        "act_long_distance",
+        started=base + timedelta(days=1),
+        duration_s=3600,
+        moving_s=3500,
+        distance_m=25_000.0,
+    )
+    _seed(
+        api_db,
+        "act_run_fast",
+        started=base + timedelta(days=2),
+        kind="run",
+        duration_s=1500,
+        moving_s=1500,
+        distance_m=5000.0,
+        avg_pace_s_km=300.0,
+    )
+    # Below 1 km: never a pace record, even though the pace would be fastest.
+    _seed(
+        api_db,
+        "act_run_short",
+        started=base + timedelta(days=3),
+        kind="run",
+        duration_s=60,
+        moving_s=60,
+        distance_m=400.0,
+        avg_pace_s_km=150.0,
+    )
+
+    response = client.get(
+        f"{PREFIX}/records", params={"tz": "Europe/Berlin"}, headers=auth_headers
+    )
+
+    assert response.status_code == 200
+    records = {record["name"]: record for record in response.json()["records"]}
+    assert records["longest_duration"]["activity_id"] == "act_long_time"
+    assert records["longest_duration"]["value"] == pytest.approx(7200)
+    assert records["longest_duration"]["unit"] == "s"
+    assert records["longest_distance"]["activity_id"] == "act_long_distance"
+    assert records["longest_distance"]["value"] == pytest.approx(25_000.0)
+    assert records["longest_distance"]["unit"] == "m"
+    assert records["fastest_run_pace"]["activity_id"] == "act_run_fast"
+    assert records["fastest_run_pace"]["value"] == pytest.approx(300.0)
+    assert records["fastest_run_pace"]["unit"] == "s/km"
+    for record in records.values():
+        assert record["started_at"]
+
+
+def test_route_geojson_returns_the_full_line_and_endpoints(
+    client, api_db, auth_headers
+):
+    _seed(
+        api_db,
+        "act_route",
+        started=datetime(2024, 1, 1, tzinfo=UTC),
+        duration_s=119,
+        moving_s=119,
+        distance_m=156.9,
+    )
+    points = _seed_points(api_db, "act_route", count=120)
+
+    response = client.get(
+        f"{PREFIX}/sessions/act_route/route.geojson",
+        params={"max_points": 10},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["type"] == "FeatureCollection"
+    line = body["features"][0]
+    assert line["geometry"]["type"] == "LineString"
+    # No trim parameter: the whole recorded route comes back.
+    assert len(line["geometry"]["coordinates"]) == len(points)
+    first_lon, first_lat = line["geometry"]["coordinates"][0][:2]
+    assert first_lat == pytest.approx(points[0].lat)
+    assert first_lon == pytest.approx(points[0].lon)
+
+    endpoints = {
+        feature["properties"]["role"]: feature
+        for feature in body["features"]
+        if feature["geometry"]["type"] == "Point"
+    }
+    assert set(endpoints) == {"start", "end"}
+    assert endpoints["start"]["geometry"]["coordinates"][1] == pytest.approx(
+        points[0].lat
+    )
+    assert endpoints["end"]["geometry"]["coordinates"][1] == pytest.approx(
+        points[-1].lat
+    )
+
+
+def test_samples_decimate_and_respect_the_point_cap(client, api_db, auth_headers):
+    _seed(
+        api_db,
+        "act_samples",
+        started=datetime(2024, 1, 1, tzinfo=UTC),
+        duration_s=11,
+        moving_s=11,
+        distance_m=12.0,
+    )
+    points = _seed_points(api_db, "act_samples", count=12)
+
+    strided = client.get(
+        f"{PREFIX}/sessions/act_samples/samples",
+        params={"stride": 2, "max_points": 3000},
+        headers=auth_headers,
+    )
+    capped = client.get(
+        f"{PREFIX}/sessions/act_samples/samples",
+        params={"stride": 1, "max_points": 4},
+        headers=auth_headers,
+    )
+    oversized = client.get(
+        f"{PREFIX}/sessions/act_samples/samples",
+        params={"max_points": 50_000},
+        headers=auth_headers,
+    )
+
+    assert strided.status_code == 200
+    body = strided.json()
+    assert body["stride"] == 2
+    assert [sample["t_ms"] for sample in body["samples"]] == [
+        point.t_ms for point in points[::2]
+    ]
+    assert len(capped.json()["samples"]) == 4
+    # Above the hard cap is clamped, never a 422 and never more than the cap.
+    assert oversized.status_code == 200
+    assert len(oversized.json()["samples"]) == len(points)
+
+
+def test_export_gpx_is_privacy_safe(client, api_db, auth_headers):
+    _seed(
+        api_db,
+        "act_export",
+        started=datetime(2024, 1, 1, tzinfo=UTC),
+        duration_s=119,
+        moving_s=119,
+        distance_m=156.9,
+    )
+    points = _seed_points(api_db, "act_export", count=120)
+
+    response = client.get(
+        f"{PREFIX}/sessions/act_export/export.gpx", headers=auth_headers
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/gpx+xml")
+    document = gpxpy.parse(response.text)
+    assert document.creator == "Potaeto"
+    assert document.name is None
+    assert document.description is None
+    assert document.author_name is None
+    assert document.time is not None
+
+    root = ET.fromstring(response.text)
+    metadata = root.find("{http://www.topografix.com/GPX/1/1}metadata")
+    assert metadata is not None
+    children = {child.tag.rsplit("}", 1)[-1] for child in metadata}
+    assert children <= {"time"}
+    assert "extensions" not in response.text
+    assert "device" not in response.text.lower()
+
+    exported = document.tracks[0].segments[0].points
+    assert len(exported) == len(points)
+    assert exported[0].latitude == pytest.approx(points[0].lat)
+    assert exported[-1].longitude == pytest.approx(points[-1].lon)
+
+
+def test_import_creates_a_recorded_session_and_replays_are_idempotent(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    files = {"file": ("clean.gpx", data, "application/gpx+xml")}
+
+    first = client.post(f"{PREFIX}/import", files=files, headers=auth_headers)
+    second = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert first.status_code == 200
+    body = first.json()
+    assert body["status"] == "recorded"
+    assert body["source"] == "import"
+    assert body["raw_format"] == "gpx"
+    assert body["point_count"] == 120
+    assert body["distance_m"] == pytest.approx(156.903, rel=1e-3)
+    assert body["raw_sha256"] == hashlib.sha256(data).hexdigest()
+    assert second.status_code == 200
+    assert second.json()["id"] == body["id"]
+    assert _count_sessions(api_db) == 1
+    assert (raw_dir / f"{body['raw_sha256']}.gpx").exists()
+
+
+def test_import_dedupes_an_overlapping_different_file(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    first = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+    # Same times, a different first coordinate: new bytes, same walk.
+    overlapping = data.replace(b'lat="0.000000000"', b'lat="0.000000100"', 1)
+
+    second = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("copy.gpx", overlapping, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["id"] == first.json()["id"]
+    assert _count_sessions(api_db) == 1
+
+
+def test_import_rejects_unsupported_extensions_and_oversized_files(
+    client, auth_headers, monkeypatch, tmp_path
+):
+    _raw_dir(monkeypatch, tmp_path)
+
+    unsupported = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("track.fit", b"not a gpx", "application/octet-stream")},
+        headers=auth_headers,
+    )
+    oversized = client.post(
+        f"{PREFIX}/import",
+        files={
+            "file": (
+                "huge.gpx",
+                b"0" * (5 * 1024 * 1024 + 1),
+                "application/gpx+xml",
+            )
+        },
+        headers=auth_headers,
+    )
+
+    assert unsupported.status_code == 400
+    assert oversized.status_code == 413
