@@ -79,7 +79,9 @@ SessionKind = Literal["walk", "run", "other"]
 SessionSource = Literal["auto", "tap", "manual", "import"]
 SessionStatus = Literal["pending", "recorded", "candidate", "dismissed"]
 PatchedStatus = Literal["recorded", "candidate", "dismissed"]
-EventKind = Literal["pause", "resume", "gps_gap"]
+EventKind = Literal[
+    "start", "pause", "resume", "stop", "gps_gap", "auto_start", "auto_end"
+]
 
 
 def _utc(value: datetime) -> datetime:

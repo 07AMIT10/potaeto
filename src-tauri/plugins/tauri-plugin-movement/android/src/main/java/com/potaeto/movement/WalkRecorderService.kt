@@ -190,7 +190,6 @@ class WalkRecorderService : Service() {
   private var buffer = mutableListOf<StoredPoint>()
   private var locationSource: LocationSource? = null
   private var promoted = false
-  private var gapOpen = false
   private var pendingUploads = false
   private var stopTailHandled = false
 
@@ -504,7 +503,6 @@ class WalkRecorderService : Service() {
     paused = false
     nextSeq = 0L
     buffer = mutableListOf()
-    gapOpen = false
     autoSession = true
     routeStatus = "pending"
     resumedSteps = 0
@@ -811,10 +809,6 @@ class WalkRecorderService : Service() {
 
   private fun onFix(location: Location) {
     val id = sessionId ?: return
-    if (gapOpen) {
-      gapOpen = false
-      MovementStore.get(this).addEvent(id, "gps_gap", JSONObject().put("reason", "fixes_resumed").toString())
-    }
     val elapsed = if (location.elapsedRealtimeNanos > 0L) {
       location.elapsedRealtimeNanos
     } else {
@@ -842,12 +836,10 @@ class WalkRecorderService : Service() {
   private fun onLocationError(reason: String) {
     Log.w(TAG, "$MARKER location error=$reason")
     // No fresh speed means the detector must fall back to the stationary rule;
-    // keeping the last value would delay the end by the moving cap.
+    // keeping the last value would delay the end by the moving cap. A transient
+    // availability blip is not a track gap: the pipeline already splits on
+    // walls gaps > 30 s, and only a process restart records an explicit event.
     detector?.updateSpeed(null)
-    val id = sessionId ?: return
-    if (gapOpen) return
-    gapOpen = true
-    MovementStore.get(this).addEvent(id, "gps_gap", JSONObject().put("reason", reason).toString())
   }
 
   /** Writes the buffered fixes and refreshes the notification/progress. */
