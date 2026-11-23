@@ -108,6 +108,16 @@ object Uploader {
         Log.w(TAG, "$MARKER upload attempt $attempt/$MAX_ATTEMPTS failed: HTTP ${error.status}")
         if (attempt >= MAX_ATTEMPTS) return
         if (!sleepBeforeRetry(attempt)) return
+      } catch (error: UploadProtocolException) {
+        // Safe to log verbatim: these messages are fixed strings written here,
+        // never a server body, token, host, or coordinate.
+        attempt += 1
+        Log.w(
+          TAG,
+          "$MARKER upload attempt $attempt/$MAX_ATTEMPTS protocol error: ${error.message}",
+        )
+        if (attempt >= MAX_ATTEMPTS) return
+        if (!sleepBeforeRetry(attempt)) return
       } catch (error: Exception) {
         attempt += 1
         Log.w(
@@ -177,14 +187,20 @@ object Uploader {
         "/v1/movement/sessions/${session.id}/points",
         payload,
       )
-      // A missing acknowledgement must never move the watermark: the same
-      // chunk is re-sent later, and point inserts are idempotent on
-      // (session_id, seq). Throw so the whole upload is retried instead of
-      // silently completing with unacked points.
+      // Invariant: a successful chunk reply must move the watermark strictly
+      // forward (`acked_through > acked`). A missing, equal, or lower value is
+      // a broken/regressing server reply; accepting it would make the
+      // `while (acked < lastSeq)` loop repost the same chunk forever at network
+      // speed and wedge the single upload executor. Treat it as a retryable
+      // protocol failure so the bounded retry/backoff path logs and exits.
       if (!reply.has("acked_through") || reply.isNull("acked_through")) {
-        throw IOException("HTTP 2xx without acked_through")
+        throw UploadProtocolException("HTTP 2xx without acked_through")
       }
-      acked = maxOf(acked, reply.getLong("acked_through"))
+      val ackedThrough = reply.getLong("acked_through")
+      if (ackedThrough <= acked) {
+        throw UploadProtocolException("HTTP 2xx did not advance acked_through")
+      }
+      acked = maxOf(acked, ackedThrough)
       store.setAckedSeq(session.id, acked)
     }
 
@@ -310,3 +326,13 @@ class UploadHttpException(
   val retryable: Boolean
     get() = status >= 500
 }
+
+/**
+ * A 2xx reply that violates the upload protocol (for example a
+ * non-advancing `acked_through`).
+ *
+ * Messages are fixed strings defined in this file, so logging them cannot leak
+ * a token, host, session id, or coordinate. The uploader retries a bounded
+ * number of times and then leaves the completed rows for the next launch.
+ */
+class UploadProtocolException(message: String) : IOException(message)
