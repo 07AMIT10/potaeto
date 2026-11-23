@@ -70,6 +70,8 @@ MAX_SAMPLE_POINTS = 10_000
 ACTIVE_DAY_MOVING_S = 300
 #: `/trend` never builds more than two years of buckets.
 MAX_TREND_WEEKS = 104
+#: A pending import older than this is a crash leftover, not a live upload.
+STALE_IMPORT_AFTER = timedelta(minutes=10)
 
 SummaryPeriod = Literal["week", "month", "year", "all"]
 
@@ -107,6 +109,20 @@ def _not_found() -> HTTPException:
 def _bad_request(exc: ValueError) -> HTTPException:
     return HTTPException(
         status_code=http_status.HTTP_400_BAD_REQUEST, detail=str(exc)
+    )
+
+
+class ImportInProgress(Exception):
+    """A concurrent import still owns the same content hash."""
+
+
+def _import_conflict() -> JSONResponse:
+    """The 409 body for an import racing a live pending row."""
+    return JSONResponse(
+        status_code=http_status.HTTP_409_CONFLICT,
+        content={
+            "error": {"code": "conflict", "message": "import in progress"}
+        },
     )
 
 
@@ -207,6 +223,26 @@ def _session_by_raw_sha(
     return None if row is None else Session.from_row(row)
 
 
+def _is_stale_pending(session: Session) -> bool:
+    """Whether a pending import is old enough to be a crash leftover."""
+    if session.status != "pending":
+        return False
+    return datetime.now(UTC) - _parse(session.created_at) >= STALE_IMPORT_AFTER
+
+
+def _discard_pending_owner(
+    db: sqlite3.Connection, user_id: str, owner: Session
+) -> None:
+    """Remove a crashed pending import and its orphaned raw file."""
+    SessionRepo(db).hard_delete(user_id, owner.id)
+    if owner.raw_sha256:
+        _remove_raw(
+            db,
+            _raw_path(owner.raw_sha256, owner.raw_format),
+            owner.raw_sha256,
+        )
+
+
 def _raw_path(sha256: str, raw_format: str | None) -> Path:
     """The content-addressed path of an imported file."""
     return movement_settings().raw_dir / f"{sha256}.{raw_format or 'gpx'}"
@@ -268,17 +304,26 @@ def _claim_raw_sha(
             owner = _session_by_raw_sha(
                 db, user_id, digest, include_pending=True
             )
-            if owner is not None and owner.status == "pending" and attempt == 0:
-                repo.hard_delete(user_id, owner.id)
-                continue
+            if owner is not None and owner.status == "pending":
+                if not _is_stale_pending(owner):
+                    # A live concurrent import owns the bytes: never delete it.
+                    repo.hard_delete(user_id, session_id)
+                    raise ImportInProgress from None
+                _discard_pending_owner(db, user_id, owner)
+                if attempt == 0:
+                    continue
+                # A fresh pending row appeared on the retry: report a conflict
+                # rather than deleting what may be another live upload.
+                repo.hard_delete(user_id, session_id)
+                raise ImportInProgress from None
             repo.hard_delete(user_id, session_id)
             completed = _session_by_raw_sha(db, user_id, digest)
             if completed is not None:
                 return completed
-            if owner is not None and owner.status != "pending":
+            if owner is not None:
                 return owner
-            raise
-    raise AssertionError("unreachable")  # pragma: no cover
+            raise ImportInProgress from None
+    raise ImportInProgress  # pragma: no cover - loop always returns or raises
 
 
 def _summary_bounds(
@@ -1589,7 +1634,7 @@ async def import_track(
     file: Annotated[UploadFile, File(...)],
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
-) -> SessionResponse:
+) -> SessionResponse | JSONResponse:
     """Import a GPX/TCX file, run the pipeline, and dedupe it.
 
     Identical bytes are answered from ``raw_sha256`` before parsing. A
@@ -1616,11 +1661,14 @@ async def import_track(
     existing = _session_by_raw_sha(db, ctx.user_id, digest)
     if existing is not None:
         return SessionResponse.from_session(existing)
-    stale = _session_by_raw_sha(db, ctx.user_id, digest, include_pending=True)
-    if stale is not None and stale.status == "pending":
-        # A crash left a half-created import holding the unique key: drop it
-        # (points included) and import these bytes cleanly.
-        SessionRepo(db).hard_delete(ctx.user_id, stale.id)
+    pending = _session_by_raw_sha(db, ctx.user_id, digest, include_pending=True)
+    if pending is not None:
+        # Only a pending row can reach here (anything finished was returned
+        # above). A fresh one is a live concurrent import; an old one is a
+        # crash leftover whose row and raw file must be cleared first.
+        if not _is_stale_pending(pending):
+            return _import_conflict()
+        _discard_pending_owner(db, ctx.user_id, pending)
 
     settings = movement_settings()
     raw_path: Path | None = None
@@ -1651,6 +1699,9 @@ async def import_track(
         claimed_by = _claim_raw_sha(
             db, repo, ctx.user_id, session.id, digest, raw_format
         )
+    except ImportInProgress:
+        _remove_raw(db, raw_path, digest)
+        return _import_conflict()
     except sqlite3.IntegrityError:
         _remove_raw(db, raw_path, digest)
         raise
