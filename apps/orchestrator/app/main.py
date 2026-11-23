@@ -34,6 +34,7 @@ from app.api.library_player import router as library_player_router
 from app.api.memory import router as memory_router
 from app.api.models import router as models_router
 from app.api.monitor import router as monitor_router
+from app.api.movement import router as movement_router
 from app.api.notes import router as notes_router
 from app.api.polestar import router as polestar_router
 from app.api.reading import router as reading_router
@@ -210,6 +211,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(models_router)
     app.include_router(memory_router)
     app.include_router(notes_router)
+    app.include_router(movement_router)
     app.include_router(polestar_router)
     app.include_router(chat_router)
     app.include_router(voice_router)
