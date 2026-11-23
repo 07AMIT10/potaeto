@@ -1,0 +1,407 @@
+'use client';
+
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import Link from 'next/link';
+import { useCore } from '@/components/providers/CoreProvider';
+import { MovementApi } from '@/lib/movement/api';
+import { distance, localDate } from '@/lib/movement/format';
+import type {
+  ListSessionsParams,
+  MovementPlace,
+  MovementSession,
+  MovementSummary,
+  MovementTrend,
+} from '@/lib/movement/types';
+import { SessionCard, dayLabel } from './SessionCard';
+import { UnsureInbox } from './UnsureInbox';
+import { WeekStrip } from './WeekStrip';
+
+type Filter = 'all' | 'walks' | 'runs' | 'unsure' | 'dismissed';
+
+const FILTERS: Array<{ id: Filter; label: string }> = [
+  { id: 'all', label: 'All' },
+  { id: 'walks', label: 'Walks' },
+  { id: 'runs', label: 'Runs' },
+  { id: 'unsure', label: 'Unsure' },
+  { id: 'dismissed', label: 'Dismissed' },
+];
+
+const FILTER_PARAMS: Record<Filter, ListSessionsParams> = {
+  all: { status: 'recorded' },
+  walks: { status: 'recorded', kind: 'walk' },
+  runs: { status: 'recorded', kind: 'run' },
+  unsure: { status: 'candidate' },
+  dismissed: { status: 'dismissed' },
+};
+
+function statusFor(filter: Filter): MovementSession['status'] {
+  if (filter === 'unsure') return 'candidate';
+  if (filter === 'dismissed') return 'dismissed';
+  return 'recorded';
+}
+
+function kindFor(filter: Filter): MovementSession['kind'] | null {
+  if (filter === 'walks') return 'walk';
+  if (filter === 'runs') return 'run';
+  return null;
+}
+
+function SummarySkeleton() {
+  return (
+    <section className="card p-4" aria-busy="true">
+      <div className="h-4 w-24 animate-pulse rounded bg-[var(--card-border)]" />
+      <div className="mt-3 grid grid-cols-3 gap-2">
+        {Array.from({ length: 3 }, (_, index) => (
+          <div key={index} className="h-10 animate-pulse rounded-lg bg-[var(--card-border)]" />
+        ))}
+      </div>
+      <span className="sr-only">Loading this week&apos;s movement…</span>
+    </section>
+  );
+}
+
+function ListSkeleton() {
+  return (
+    <div className="flex flex-col gap-3" aria-busy="true">
+      {Array.from({ length: 2 }, (_, index) => (
+        <div key={index} className="card h-28 animate-pulse" />
+      ))}
+      <span className="sr-only">Loading your movement…</span>
+    </div>
+  );
+}
+
+interface SummaryCardProps {
+  summary: MovementSummary;
+}
+
+function SummaryCard({ summary }: SummaryCardProps) {
+  const minutes = Math.round(summary.movingS / 60);
+  return (
+    <section className="card min-w-0 p-4" aria-label="This week summary">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="text-sm font-semibold text-[var(--foreground)]">This week</h2>
+        <p className="text-[11px] text-[var(--muted)]">
+          {dayLabel(summary.fromDate)} – {dayLabel(summary.toDate)}
+        </p>
+      </div>
+      <dl className="mt-3 grid grid-cols-3 gap-2">
+        <div className="min-w-0">
+          <dt className="text-[10px] uppercase tracking-wide text-[var(--muted)]">Moving</dt>
+          <dd className="mt-0.5 text-lg font-bold text-[var(--foreground)]">{minutes} min</dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-[10px] uppercase tracking-wide text-[var(--muted)]">Distance</dt>
+          <dd className="mt-0.5 text-lg font-bold text-[var(--foreground)]">
+            {distance(summary.distanceM)}
+          </dd>
+        </div>
+        <div className="min-w-0">
+          <dt className="text-[10px] uppercase tracking-wide text-[var(--muted)]">Active days</dt>
+          <dd className="mt-0.5 text-lg font-bold text-[var(--foreground)]">
+            {summary.activeDays} {summary.activeDays === 1 ? 'day' : 'days'}
+          </dd>
+        </div>
+      </dl>
+      {summary.candidateCount > 0 && (
+        <p className="mt-3 text-[11px] text-[var(--muted)]">
+          {summary.candidateCount} unsure{' '}
+          {summary.candidateCount === 1 ? 'walk is' : 'walks are'} waiting in Unsure and not
+          counted here.
+        </p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * The Movement archive: a truthful weekly summary, a consistency strip, filter
+ * chips, a day-grouped list, and separate Unsure / Dismissed views.
+ */
+export function MovementShell() {
+  const { client } = useCore();
+  const api = useMemo(() => new MovementApi(client), [client]);
+
+  const [filter, setFilter] = useState<Filter>('all');
+  const [sessions, setSessions] = useState<MovementSession[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const [summary, setSummary] = useState<MovementSummary | null>(null);
+  const [trend, setTrend] = useState<MovementTrend | null>(null);
+  const [places, setPlaces] = useState<MovementPlace[]>([]);
+  const [overviewLoading, setOverviewLoading] = useState(true);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+
+  const loadSessions = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    setSessions([]);
+    try {
+      const rows = await api.listSessions({ ...FILTER_PARAMS[filter], limit: 100 });
+      const status = statusFor(filter);
+      const kind = kindFor(filter);
+      // The core already filters; drop anything that belongs to another view so
+      // candidate and dismissed rows can never leak into the archive totals.
+      setSessions(
+        rows.filter((row) => row.status === status && (kind === null || row.kind === kind)),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not load your walks.');
+    } finally {
+      setLoading(false);
+    }
+  }, [api, filter]);
+
+  const loadOverview = useCallback(async () => {
+    setOverviewLoading(true);
+    setOverviewError(null);
+    try {
+      const [nextSummary, nextTrend, nextPlaces] = await Promise.all([
+        api.summary({ period: 'week' }),
+        api.trend({ weeks: 12 }),
+        api.places(),
+      ]);
+      setSummary(nextSummary);
+      setTrend(nextTrend);
+      setPlaces(nextPlaces);
+    } catch (err) {
+      setOverviewError(
+        err instanceof Error ? err.message : 'Could not load your movement summary.',
+      );
+    } finally {
+      setOverviewLoading(false);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  useEffect(() => {
+    void loadOverview();
+  }, [loadOverview]);
+
+  const placeNames = useMemo(() => {
+    const names: Record<string, string> = {};
+    for (const entry of places) names[entry.id] = entry.name;
+    return names;
+  }, [places]);
+
+  const groups = useMemo(() => {
+    const map = new Map<string, MovementSession[]>();
+    for (const session of sessions) {
+      const key = localDate(session.startedAt, session.tzOffsetMin) || 'Unknown date';
+      const bucket = map.get(key);
+      if (bucket) bucket.push(session);
+      else map.set(key, [session]);
+    }
+    return Array.from(map.entries());
+  }, [sessions]);
+
+  const updateStatus = useCallback(
+    async (sessionId: string, status: 'recorded' | 'dismissed') => {
+      setBusyId(sessionId);
+      setError(null);
+      try {
+        await api.updateSession(sessionId, { status });
+        await Promise.all([loadSessions(), loadOverview()]);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not update that session.');
+      } finally {
+        setBusyId(null);
+      }
+    },
+    [api, loadSessions, loadOverview],
+  );
+
+  const archiveEmpty =
+    !loading &&
+    !error &&
+    filter === 'all' &&
+    sessions.length === 0 &&
+    summary !== null &&
+    summary.sessions === 0;
+
+  return (
+    <section className="flex min-w-0 flex-col gap-5" aria-label="Movement archive">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight text-[var(--foreground)]">Movement</h1>
+        <p className="mt-1 text-sm text-[var(--muted)]">
+          Your private walks and runs. Nothing here counts until it is recorded.
+        </p>
+      </div>
+
+      {overviewError && (
+        <div className="card p-4 text-center" role="alert">
+          <p className="text-sm font-semibold text-[var(--foreground)]">
+            Could not load your movement summary
+          </p>
+          <p className="mt-1 break-words text-xs text-[var(--muted)]">{overviewError}</p>
+          <button
+            type="button"
+            className="btn-secondary mt-3 px-4 py-2 text-xs"
+            onClick={() => void loadOverview()}
+          >
+            Try again
+          </button>
+        </div>
+      )}
+
+      {overviewLoading && !summary && <SummarySkeleton />}
+
+      {summary && summary.sessions > 0 && <SummaryCard summary={summary} />}
+
+      <WeekStrip weeks={trend?.weeks ?? []} loading={overviewLoading && trend === null} />
+
+      <div
+        className="flex flex-wrap gap-2"
+        role="group"
+        aria-label="Filter movement sessions"
+      >
+        {FILTERS.map((entry) => {
+          const active = filter === entry.id;
+          return (
+            <button
+              key={entry.id}
+              type="button"
+              aria-pressed={active}
+              className={`min-h-11 rounded-xl border px-3 py-2 text-xs font-semibold transition-all ${
+                active
+                  ? 'border-potato-500 bg-potato-500 text-white shadow-sm'
+                  : 'border-[var(--card-border)] bg-[var(--card)] text-[var(--muted)] hover:text-[var(--foreground)]'
+              }`}
+              onClick={() => setFilter(entry.id)}
+            >
+              {entry.label}
+            </button>
+          );
+        })}
+      </div>
+
+      {error && (
+        <div className="card p-4 text-center" role="alert">
+          <p className="text-sm font-semibold text-[var(--foreground)]">
+            Could not load your walks
+          </p>
+          <p className="mt-1 break-words text-xs text-[var(--muted)]">{error}</p>
+          <button
+            type="button"
+            className="btn-secondary mt-3 px-4 py-2 text-xs"
+            onClick={() => void loadSessions()}
+          >
+            Try again
+          </button>
+        </div>
+      )}
+
+      {!error && filter === 'unsure' && !loading && sessions.length > 0 && (
+        <UnsureInbox
+          sessions={sessions}
+          placeNames={placeNames}
+          busyId={busyId}
+          onKeep={(sessionId) => updateStatus(sessionId, 'recorded')}
+          onDismiss={(sessionId) => updateStatus(sessionId, 'dismissed')}
+        />
+      )}
+
+      {!error && filter === 'dismissed' && !loading && sessions.length > 0 && (
+        <ul className="flex flex-col gap-3" aria-label="Dismissed movement sessions">
+          {sessions.map((session) => (
+            <li key={session.id}>
+              <SessionCard
+                session={session}
+                placeName={session.placeId ? placeNames[session.placeId] : null}
+                actions={
+                  <button
+                    type="button"
+                    className="btn-secondary min-h-11 px-4 py-2 text-xs"
+                    aria-label={`Restore session ${session.id}`}
+                    disabled={busyId === session.id}
+                    onClick={() => void updateStatus(session.id, 'recorded')}
+                  >
+                    Restore
+                  </button>
+                }
+              />
+            </li>
+          ))}
+        </ul>
+      )}
+
+      {!error &&
+        filter !== 'unsure' &&
+        filter !== 'dismissed' &&
+        !loading &&
+        sessions.length > 0 && (
+          <div className="flex flex-col gap-5">
+            {groups.map(([day, rows]) => (
+              <section key={day} aria-label={`Sessions on ${dayLabel(day)}`}>
+                <h2 className="mb-2 text-xs font-semibold uppercase tracking-wide text-[var(--muted)]">
+                  {dayLabel(day)}
+                </h2>
+                <ul className="flex flex-col gap-3">
+                  {rows.map((session) => (
+                    <li key={session.id}>
+                      <SessionCard
+                        session={session}
+                        placeName={session.placeId ? placeNames[session.placeId] : null}
+                      />
+                    </li>
+                  ))}
+                </ul>
+              </section>
+            ))}
+          </div>
+        )}
+
+      {!error && loading && <ListSkeleton />}
+
+      {archiveEmpty && (
+        <div className="card p-8 text-center">
+          <p className="text-3xl" aria-hidden>
+            🚶
+          </p>
+          <h2 className="mt-2 text-sm font-semibold text-[var(--foreground)]">No walks yet</h2>
+          <p className="mx-auto mt-1 max-w-sm text-xs text-[var(--muted)]">
+            Walk with the phone in your pocket and Po will record it, or ask in chat to
+            import a GPX file. Nothing is estimated.
+          </p>
+          <Link href="/chat" className="btn-primary mt-4 inline-flex min-h-11 px-5 py-2.5 text-sm">
+            Talk to Po in chat
+          </Link>
+        </div>
+      )}
+
+      {!error && !loading && sessions.length === 0 && !archiveEmpty && (
+        <div className="card p-6 text-center">
+          <h2 className="text-sm font-semibold text-[var(--foreground)]">
+            {filter === 'runs'
+              ? 'No runs yet.'
+              : filter === 'unsure'
+                ? 'Nothing is unsure.'
+                : filter === 'dismissed'
+                  ? 'Nothing dismissed.'
+                  : 'No walks in this view.'}
+          </h2>
+          <p className="mx-auto mt-1 max-w-sm text-xs text-[var(--muted)]">
+            {filter === 'runs'
+              ? 'Po files a run here when the cadence and speed say you were running.'
+              : filter === 'unsure'
+                ? 'Every automatic detection passed the confidence check, so there is nothing to review.'
+                : filter === 'dismissed'
+                  ? 'Dismissed sessions stay out of totals; restore one to count it again.'
+                  : 'Try another filter, or record a walk with tap-to-start.'}
+          </p>
+        </div>
+      )}
+
+      {!loading && !error && sessions.length > 0 && (
+        <p className="text-center text-[11px] text-[var(--muted)]">
+          {sessions.length} {sessions.length === 1 ? 'session' : 'sessions'} in this view
+        </p>
+      )}
+    </section>
+  );
+}
