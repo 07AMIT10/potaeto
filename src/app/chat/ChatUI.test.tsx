@@ -492,3 +492,130 @@ describe('ChatUI approval resume', () => {
     );
   });
 });
+
+const MOVEMENT_CARD = {
+  type: 'movement_route' as const,
+  activityId: 'act_1',
+  title: 'Morning loop',
+  subtitle: '2026-11-22 · 4.20 km · 52 min',
+  href: '/movement/session?id=act_1',
+};
+
+function movementToolEvents(
+  result: Record<string, unknown>,
+  text = 'You walked 4.2 km on Sunday.',
+) {
+  return async function* () {
+    yield {
+      type: 'tool_call',
+      data: { id: 'call_1', name: 'movement_route', arguments: { activity_id: 'act_1' } },
+    };
+    yield { type: 'tool_result', data: { id: 'call_1', name: 'movement_route', result } };
+    yield { type: 'token', data: { text } };
+    yield { type: 'done', data: { message_id: 'asst-card' } };
+  };
+}
+
+async function sendTurn(text = 'How was my walk?') {
+  const input = await screen.findByPlaceholderText(/message potaeto/i);
+  fireEvent.change(input, { target: { value: text } });
+  await waitFor(() =>
+    expect(screen.getByRole('button', { name: /^send$/i })).not.toBeDisabled(),
+  );
+  fireEvent.click(screen.getByRole('button', { name: /^send$/i }));
+  await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(1));
+}
+
+describe('ChatUI movement route cards', () => {
+  it('renders a live card from tool_result in the classic transcript', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    mocks.chatStream.mockImplementationOnce(
+      movementToolEvents({ ok: true, cards: [MOVEMENT_CARD] }),
+    );
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+    await sendTurn();
+
+    const link = await screen.findByRole('link', { name: /morning loop/i });
+    expect(link).toHaveAttribute('href', '/movement/session?id=act_1');
+    expect(link).not.toHaveAttribute('target');
+    expect(screen.getByText(MOVEMENT_CARD.subtitle)).toBeInTheDocument();
+
+    // The card sits in the assistant row, not in a detached live region.
+    const modelRow = document.querySelector(
+      '[data-testid="chat-message"][data-role="model"]',
+    );
+    expect(modelRow).toContainElement(link);
+    expect(
+      modelRow?.querySelector('[data-testid="chat-message-cards"]'),
+    ).toContainElement(link as HTMLElement);
+  });
+
+  it('ignores a failed result and renders no card', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    mocks.chatStream.mockImplementationOnce(
+      movementToolEvents({
+        ok: false,
+        error: 'not_found',
+        message: 'activity not found',
+        cards: [MOVEMENT_CARD],
+      }),
+    );
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+    await sendTurn();
+
+    await waitFor(() =>
+      expect(screen.getByText('You walked 4.2 km on Sunday.')).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('chat-message-cards')).not.toBeInTheDocument();
+  });
+
+  it('accepts at most three cards per turn', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    const cards = Array.from({ length: 5 }, (_, i) => ({
+      ...MOVEMENT_CARD,
+      activityId: `act_${i}`,
+      title: `Walk ${i}`,
+      href: `/movement/session?id=act_${i}`,
+    }));
+    mocks.chatStream.mockImplementationOnce(movementToolEvents({ ok: true, cards }));
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+    await sendTurn();
+
+    await screen.findByRole('link', { name: /walk 0/i });
+    expect(screen.getAllByRole('link', { name: /walk \d/i })).toHaveLength(3);
+    expect(screen.queryByRole('link', { name: /walk 3/i })).not.toBeInTheDocument();
+  });
+
+  it('renders the compact card under LiveCaptions in voice mode', async () => {
+    localStorage.removeItem('potaeto_chat_view_mode');
+    mocks.chatStream.mockImplementationOnce(
+      movementToolEvents({ ok: true, cards: [MOVEMENT_CARD] }),
+    );
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    // Voice view is the default: there is no transcript.
+    await sendTurn();
+    expect(screen.queryByTestId('chat-message')).not.toBeInTheDocument();
+
+    const captions = await screen.findByRole('region', { name: /live speech captions/i });
+    const link = await screen.findByRole('link', { name: /morning loop/i });
+    expect(link).toHaveAttribute('href', '/movement/session?id=act_1');
+    expect(link).not.toHaveAttribute('target');
+
+    // The card renders in the captions wrapper, directly under LiveCaptions.
+    const cardContainer = screen.getByTestId('voice-route-cards');
+    expect(captions.parentElement).toContainElement(cardContainer);
+  });
+
+  it('links to Movement from System Navigation', () => {
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    const link = screen.getByRole('link', { name: /movement/i });
+    expect(link).toHaveAttribute('href', '/movement');
+  });
+});

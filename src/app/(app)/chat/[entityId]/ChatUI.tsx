@@ -29,6 +29,8 @@ import { sendNotification } from '@/lib/native/notifications';
 import type { AvatarTemplateId } from '@/lib/avatar/template';
 import { Potato3DCanvas, type Potato3DCanvasHandle } from '@/components/avatar/Potato3DCanvas';
 import { LiveCaptions } from '@/components/chat/LiveCaptions';
+import { MovementRouteCard } from '@/components/movement/MovementRouteCard';
+import type { MovementCard } from '@/lib/movement/types';
 import { VoiceAmbientOrb } from '@/components/chat/VoiceAmbientOrb';
 import { useExpression } from '@/lib/expressions/useExpression';
 import { useTalkingMouth } from '@/lib/expressions/useTalkingMouth';
@@ -203,6 +205,37 @@ function SoundToggle() {
       )}
     </button>
   );
+}
+
+const MAX_ROUTE_CARDS = 3;
+
+/**
+ * Read route-card references out of a movement tool result. Only a successful
+ * result yields cards, and only in-app hrefs are accepted so a card can never
+ * escape the Tauri shell.
+ */
+function readMovementCards(result: unknown): MovementCard[] {
+  if (!result || typeof result !== 'object') return [];
+  const payload = result as Record<string, unknown>;
+  if (payload.ok !== true || !Array.isArray(payload.cards)) return [];
+  const cards: MovementCard[] = [];
+  for (const raw of payload.cards) {
+    if (!raw || typeof raw !== 'object') continue;
+    const card = raw as Record<string, unknown>;
+    if (card.type !== 'movement_route') continue;
+    if (typeof card.activityId !== 'string' || !card.activityId) continue;
+    if (typeof card.title !== 'string' || typeof card.subtitle !== 'string') continue;
+    if (typeof card.href !== 'string' || !card.href.startsWith('/')) continue;
+    cards.push({
+      type: 'movement_route',
+      activityId: card.activityId,
+      title: card.title,
+      subtitle: card.subtitle,
+      href: card.href,
+    });
+    if (cards.length === MAX_ROUTE_CARDS) break;
+  }
+  return cards;
 }
 
 export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: ChatUIProps) {
@@ -560,6 +593,34 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
               if (last.role === 'model') next[next.length - 1] = { ...last, parts: full };
               return next;
             });
+          } else if (event.type === 'tool_result') {
+            // Movement tools return small card references. Attach them to the
+            // assistant message that is streaming right now so the card is
+            // tappable before the turn finishes.
+            const cards = readMovementCards(event.data.result);
+            if (cards.length > 0) {
+              setMessages((m) => {
+                const next = [...m];
+                const last = next[next.length - 1];
+                if (!last || last.role !== 'model') return m;
+                const existing = last.cards ?? [];
+                const merged = [...existing];
+                for (const card of cards) {
+                  if (!merged.some((c) => c.type === card.type && c.activityId === card.activityId)) {
+                    merged.push(card);
+                  }
+                }
+                const capped = merged.slice(0, MAX_ROUTE_CARDS);
+                if (
+                  capped.length === existing.length &&
+                  capped.every((card, index) => card === existing[index])
+                ) {
+                  return m;
+                }
+                next[next.length - 1] = { ...last, cards: capped };
+                return next;
+              });
+            }
           } else if (event.type === 'approval_required' || event.type === 'tool_approval_required') {
             const approvalId = String(event.data.approval_id ?? event.data.id ?? '');
             const toolName = String(event.data.tool_name ?? '');
@@ -866,6 +927,15 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
     return '';
   }, [messages]);
 
+  // Route cards on the newest assistant row, shown under LiveCaptions in voice
+  // mode (the voice view has no transcript).
+  const latestAssistantCards = useMemo(() => {
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (messages[i].role === 'model') return messages[i].cards ?? [];
+    }
+    return [];
+  }, [messages]);
+
   // Latest user text for voice mode exchange preview
   const lastUserMessage = useMemo(() => {
     for (let i = messages.length - 1; i >= 0; i--) {
@@ -1107,6 +1177,15 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
               <span aria-hidden>⭐</span>
               <span className="truncate">Polestar</span>
             </Link>
+            <Link
+              href="/movement"
+              onClick={() => setIsOverflowOpen(false)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
+              title="Movement — private activity archive"
+            >
+              <span aria-hidden>🚶</span>
+              <span className="truncate">Movement</span>
+            </Link>
           </div>
         </div>
       </div>
@@ -1201,6 +1280,17 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
                 duplexMode={true}
                 onOpenChat={() => handleToggleMode('classic')}
               />
+              {latestAssistantCards.length > 0 && (
+                <div className="mt-2 space-y-1.5" data-testid="voice-route-cards">
+                  {latestAssistantCards.map((card) => (
+                    <MovementRouteCard
+                      key={`${card.type}:${card.activityId}`}
+                      card={card}
+                      compact
+                    />
+                  ))}
+                </div>
+              )}
               {speechEngine && (
                 <div
                   role="status"
