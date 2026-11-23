@@ -5,15 +5,16 @@
 //! ```text
 //! webview  --invoke-->  Rust commands  --JNI-->  Kotlin MovementPlugin
 //!    ^                                               |
-//!    |                                      foreground service (later phase)
+//!    |                                      foreground service + SQLite
 //!    |                                               |
 //!    +------- Channel "state" <---- trigger <--------+
 //! ```
 //!
 //! The Rust side is a thin bridge; capture itself belongs to the Kotlin
-//! `MovementPlugin` and the recorder service it will own. This crate is the
-//! skeleton: commands are wired end to end, while the Kotlin side keeps an
-//! in-memory stub state and no service, GNSS, database, or uploader runs yet.
+//! `MovementPlugin`, the `WalkRecorderService` it starts, and the local
+//! `MovementStore`/`Uploader` pair. Tap-to-start recording and the background
+//! upload path are implemented here; the automatic step watcher is a later
+//! phase.
 //!
 //! On non-Android targets the plugin compiles to an idle stub so desktop builds
 //! and `cargo check` work; the frontend gates its bridge on Android.
@@ -53,6 +54,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::resume,
             commands::get_state,
             commands::request_permissions,
+            commands::request_foreground_permissions,
+            commands::open_system_settings,
             commands::register_listener,
             commands::remove_listener,
         ])

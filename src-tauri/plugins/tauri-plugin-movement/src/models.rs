@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Snapshot of the native recorder, returned by every mutating command and
 /// pushed on the `state` event (`addPluginListener('movement', 'state')`).
 ///
-/// In this skeleton the state is in memory only: no service, no GNSS, no
-/// database. Session bookkeeping arrives with the recorder.
+/// The values are read back from the Kotlin local SQLite store, so they survive
+/// a WebView recreation while the service keeps recording.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MovementState {

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="movement_channel_name">Walk recording</string>
+    <string name="movement_channel_description">Shows the active walk recording and lets you pause or stop it from the lock screen.</string>
+    <string name="movement_notification_title">Recording your walk</string>
+    <string name="movement_notification_paused">Paused · tap to resume</string>
+    <string name="movement_notification_saving">Saving your walk to your own server…</string>
+    <string name="movement_action_pause">Pause</string>
+    <string name="movement_action_resume">Resume</string>
+    <string name="movement_action_stop">Stop</string>
+    <plurals name="movement_notification_points">
+        <item quantity="one">%1$d point recorded</item>
+        <item quantity="other">%1$d points recorded</item>
+    </plurals>
+</resources>

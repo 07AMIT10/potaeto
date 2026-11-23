@@ -70,6 +70,14 @@ impl<R: Runtime> Movement<R> {
         Ok(MovementPermissions::none())
     }
 
+    pub fn request_foreground_permissions(&self) -> Result<MovementPermissions> {
+        Ok(MovementPermissions::none())
+    }
+
+    pub fn open_system_settings(&self, _target: String) -> Result<MovementPermissions> {
+        Ok(MovementPermissions::none())
+    }
+
     pub fn register_listener(
         &self,
         _event: String,

@@ -6,6 +6,17 @@
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.CAMERA" />
 
+    <!-- Movement recorder (declared in the plugin's merged manifest as well;
+         listed here so the APK's permission surface is reviewable in one
+         place). Runtime flow lives in CaptureSetup + MovementPermissionFlow. -->
+    <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_HEALTH" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
     <!-- Keep-alive foreground service: keeps the host process out of the cached
          oom bucket while the photo picker or another app covers us. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />

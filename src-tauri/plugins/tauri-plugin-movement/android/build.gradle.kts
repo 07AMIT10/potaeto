@@ -39,7 +39,14 @@ dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
     implementation("androidx.appcompat:appcompat:1.7.1")
 
-    // The recorder adds Play Services' fused location provider (with a
-    // LocationManager fallback) and kotlinx-coroutines; the skeleton has no
-    // capture dependency so the host check stays offline and cheap.
+    // Local, on-device fused location provider with a LocationManager fallback.
+    // This is the plugin's only Play Services dependency; it does not send
+    // anything off the device.
+    implementation("com.google.android.gms:play-services-location:21.3.0")
+    // EncryptedSharedPreferences: the background uploader needs the core URL
+    // and device token while the WebView may be suspended.
+    implementation("androidx.security:security-crypto:1.1.0")
+
+    // No kotlinx-coroutines: the service uses a main-thread Handler for the
+    // 5 s flush / 30 s heartbeat and a single executor for uploads.
 }

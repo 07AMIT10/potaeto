@@ -7,13 +7,19 @@
  * anything other than the Android Tauri WebView that call rejects with a
  * `MovementUnavailableError` (`code === 'unavailable'`).
  *
- * The native side is a skeleton: it reports in-memory state, so a caller must
- * not treat the values as a durable recording index.
+ * `arm` and `start` first hand the core URL and device token from
+ * `localStorage` to the native side, so a background upload never depends on a
+ * live WebView.
  */
 
+import { resolveCoreBaseUrl } from '@/lib/core/config';
 import { isTauri } from '@/lib/native/platform';
 
 const PLUGIN = 'movement';
+
+/** localStorage keys written during pairing / server settings. */
+export const MOVEMENT_CORE_URL_KEY = 'potaeto_core_url';
+export const MOVEMENT_DEVICE_TOKEN_KEY = 'potaeto_device_token';
 
 /** Commands registered by the Rust bridge. */
 export const MOVEMENT_COMMANDS = {
@@ -26,13 +32,27 @@ export const MOVEMENT_COMMANDS = {
   resume: `plugin:${PLUGIN}|resume`,
   getState: `plugin:${PLUGIN}|get_state`,
   requestPermissions: `plugin:${PLUGIN}|request_permissions`,
+  requestForegroundPermissions: `plugin:${PLUGIN}|request_foreground_permissions`,
+  openSystemSettings: `plugin:${PLUGIN}|open_system_settings`,
 } as const;
+
+/** System screens the setup checklist can open. */
+export type MovementSettingsTarget = 'background_location' | 'battery' | 'app';
 
 /** Event name for `addPluginListener('movement', 'state')`. */
 export const MOVEMENT_STATE_EVENT = 'state';
 
 /** Error code used when the native plugin cannot be reached. */
 export const MOVEMENT_UNAVAILABLE_CODE = 'unavailable';
+
+/** Error code used when the core URL / device token are missing. */
+export const MOVEMENT_UNCONFIGURED_CODE = 'unconfigured';
+
+/** Core URL + bearer token used by the background uploader. */
+export interface MovementCoreConfig {
+  baseUrl: string;
+  token: string;
+}
 
 export interface PluginListenerHandle {
   unregister: () => Promise<void> | void;
@@ -78,6 +98,10 @@ export interface MovementBridge {
   resume: () => Promise<MovementState>;
   getState: () => Promise<MovementState>;
   requestPermissions: () => Promise<MovementPermissions>;
+  /** Opens the runtime dialog for the missing foreground grants. */
+  requestForegroundPermissions: () => Promise<MovementPermissions>;
+  /** Opens a system settings page the app cannot grant itself. */
+  openSystemSettings: (target: MovementSettingsTarget) => Promise<MovementPermissions>;
   /** Subscribes to the `state` event; call `handle.unregister()` to stop. */
   onState: (callback: (state: MovementState) => void) => Promise<PluginListenerHandle>;
 }
@@ -89,6 +113,43 @@ export class MovementUnavailableError extends Error {
   constructor(message = 'movement plugin unavailable outside the Android app') {
     super(message);
     this.name = 'MovementUnavailableError';
+  }
+}
+
+/**
+ * Rejection type for `arm`/`start` before the core URL and device token are
+ * configured. Recording could start, but nothing could ever upload it, so the
+ * bridge refuses instead of filling the phone with orphaned rows.
+ */
+export class MovementConfigurationError extends Error {
+  readonly code = MOVEMENT_UNCONFIGURED_CODE;
+
+  constructor(
+    message = 'movement: set the core URL and pair this device before recording',
+  ) {
+    super(message);
+    this.name = 'MovementConfigurationError';
+  }
+}
+
+/**
+ * Reads the pairing values the rest of the app writes to `localStorage`.
+ *
+ * `potaeto_core_url` is the explicit server override; when it is absent the
+ * Tauri companion default applies, exactly like `CoreProvider`. The device
+ * token is required and never guessed.
+ */
+export function readMovementConfig(): MovementCoreConfig | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const explicit = window.localStorage.getItem(MOVEMENT_CORE_URL_KEY)?.trim() ?? '';
+    const baseUrl = (explicit || resolveCoreBaseUrl()).replace(/\/+$/, '');
+    const token = window.localStorage.getItem(MOVEMENT_DEVICE_TOKEN_KEY)?.trim() ?? '';
+    if (!baseUrl || !token) return null;
+    return { baseUrl, token };
+  } catch {
+    // Storage can be blocked in a hardened WebView.
+    return null;
   }
 }
 
@@ -188,17 +249,34 @@ export async function loadMovementBridge(): Promise<MovementBridge> {
   const invoke = <T>(command: string, args?: Record<string, unknown>) =>
     core.invoke<T>(command, args);
 
+  /**
+   * Hands the current pair to the native side before anything can record.
+   * Re-reading on every arm/start keeps a server change effective immediately.
+   */
+  const ensureConfigured = async (): Promise<void> => {
+    const config = readMovementConfig();
+    if (!config) throw new MovementConfigurationError();
+    await invoke(MOVEMENT_COMMANDS.configure, {
+      baseUrl: config.baseUrl,
+      token: config.token,
+    });
+  };
+
   return {
     configure: async (baseUrl, token) =>
       normalizeMovementState(
         await invoke(MOVEMENT_COMMANDS.configure, { baseUrl, token }),
       ),
-    arm: async () =>
-      normalizeMovementState(await invoke(MOVEMENT_COMMANDS.arm)),
+    arm: async () => {
+      await ensureConfigured();
+      return normalizeMovementState(await invoke(MOVEMENT_COMMANDS.arm));
+    },
     disarm: async () =>
       normalizeMovementState(await invoke(MOVEMENT_COMMANDS.disarm)),
-    start: async () =>
-      normalizeMovementState(await invoke(MOVEMENT_COMMANDS.start)),
+    start: async () => {
+      await ensureConfigured();
+      return normalizeMovementState(await invoke(MOVEMENT_COMMANDS.start));
+    },
     stop: async () =>
       normalizeMovementState(await invoke(MOVEMENT_COMMANDS.stop)),
     pause: async () =>
@@ -210,6 +288,14 @@ export async function loadMovementBridge(): Promise<MovementBridge> {
     requestPermissions: async () =>
       normalizeMovementPermissions(
         await invoke(MOVEMENT_COMMANDS.requestPermissions),
+      ),
+    requestForegroundPermissions: async () =>
+      normalizeMovementPermissions(
+        await invoke(MOVEMENT_COMMANDS.requestForegroundPermissions),
+      ),
+    openSystemSettings: async (target) =>
+      normalizeMovementPermissions(
+        await invoke(MOVEMENT_COMMANDS.openSystemSettings, { target }),
       ),
     onState: (callback) =>
       core.addPluginListener<unknown>(PLUGIN, MOVEMENT_STATE_EVENT, (payload) =>

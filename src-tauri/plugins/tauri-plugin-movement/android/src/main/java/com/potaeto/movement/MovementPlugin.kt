@@ -1,18 +1,17 @@
 package com.potaeto.movement
 
-import android.Manifest
 import android.app.Activity
-import android.content.pm.PackageManager
-import android.os.Build
-import android.os.PowerManager
+import android.content.Intent
+import android.os.SystemClock
+import android.provider.Settings
+import android.util.Log
 import android.webkit.WebView
-import androidx.core.app.NotificationManagerCompat
-import androidx.core.content.ContextCompat
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.Plugin
+import java.security.SecureRandom
 
 /** Name of the plugin event used by `addPluginListener('movement', 'state')`. */
 const val MOVEMENT_STATE_EVENT = "state"
@@ -22,6 +21,13 @@ const val MOVEMENT_STATE_EVENT = "state"
 class ConfigureArgs {
   var baseUrl: String = ""
   var token: String = ""
+}
+
+/** Payload of `plugin:movement|open_system_settings`. */
+@InvokeArg
+class OpenSettingsArgs {
+  /** `background_location`, `battery`, or anything else for app settings. */
+  var target: String = "app"
 }
 
 /**
@@ -54,24 +60,25 @@ class MovementPermissions(
 )
 
 /**
- * Tauri plugin entry point. It is instantiated by the Rust bridge
- * (`register_android_plugin`) with the host activity and forwards every
- * `plugin:movement|*` invocation to the capture implementation.
+ * Tauri plugin entry point. The Rust bridge (`register_android_plugin`)
+ * instantiates it with the host activity and forwards every `plugin:movement|*`
+ * invocation here.
  *
- * **This is a skeleton.** There is no foreground service, no GNSS, no step
- * watcher, no local database, and no uploader yet: the state below lives in
- * memory, resets with the process, and only proves the Rust/Kotlin/JS wiring.
- * The recorder replaces it and owns the real state.
- *
- * `registerListener`/`removeListener` are inherited from [Plugin]; the Rust
- * bridge forwards to them so state snapshots can be pushed to the webview.
+ * The recorder itself lives in [WalkRecorderService]; this class only owns the
+ * session anchor (written before the first fix), the encrypted upload config,
+ * and the permission flows. Recorder state is read back from [MovementStore],
+ * so it survives a WebView or plugin recreation.
  */
 @TauriPlugin
 class MovementPlugin(private val activity: Activity) : Plugin(activity) {
 
   companion object {
+    private const val TAG = "PotaetoMovementPlugin"
+
     @Volatile
     private var instance: MovementPlugin? = null
+
+    private val random = SecureRandom()
 
     /**
      * Pushes a snapshot to every JS listener of the `state` event.
@@ -83,19 +90,35 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
     fun emitState(state: MovementState) {
       instance?.triggerObject(MOVEMENT_STATE_EVENT, state)
     }
+
+    /** Server-compatible lower-case id: `act_` + 24 hex characters. */
+    fun newSessionId(): String {
+      val bytes = ByteArray(12)
+      random.nextBytes(bytes)
+      return "act_" + bytes.joinToString("") {
+        (it.toInt() and 0xff).toString(16).padStart(2, '0')
+      }
+    }
   }
 
-  // In-memory skeleton state, deliberately not persisted.
+  // Task 14 owns the automatic watcher; arming is in-memory in this phase.
   private var armed = false
-  private var recording = false
-  private var sessionId: String? = null
-  private var startedAt: Long? = null
-  private var points = 0L
   private var lastError: String? = null
 
   override fun load(webView: WebView) {
     instance = this
     super.load(webView)
+    // App launch after process death: resume a fresh open session, finalise a
+    // stale one, and retry any upload the previous run left behind.
+    runCatching {
+      val resumable = WalkRecorderService.recover(activity)
+      if (resumable != null && !WalkRecorderService.isActive) {
+        WalkRecorderService.start(activity, resumable)
+      }
+      Uploader.enqueuePending(activity)
+    }.onFailure {
+      Log.w(TAG, "$MARKER recovery failed: ${it.javaClass.simpleName}")
+    }
   }
 
   override fun onDestroy() {
@@ -105,8 +128,23 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
     super.onDestroy()
   }
 
-  private fun snapshot(): MovementState =
-    MovementState(armed, recording, sessionId, startedAt, points, lastError)
+  /**
+   * Reads recorder state from SQLite (not from memory), so a recreated WebView
+   * still sees the walk that is being recorded by the service.
+   */
+  private fun snapshot(recordingOverride: Boolean? = null): MovementState {
+    val store = MovementStore.get(activity)
+    val open = store.latestResumable()
+    val id = open?.id
+    return MovementState(
+      armed = armed,
+      recording = recordingOverride ?: (open?.state == MovementStore.STATE_OPEN),
+      sessionId = id,
+      startedAt = open?.startedWall,
+      points = if (id != null) store.pointCount(id) else 0L,
+      error = lastError,
+    )
+  }
 
   private fun emit() {
     emitState(snapshot())
@@ -117,46 +155,21 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
       .onFailure { invoke.reject(it.message ?: it.toString()) }
   }
 
-  private fun hasPermission(permission: String): Boolean =
-    ContextCompat.checkSelfPermission(activity, permission) ==
-      PackageManager.PERMISSION_GRANTED
-
-  private fun grants(): MovementPermissions {
-    val notificationPermission =
-      Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-        hasPermission(Manifest.permission.POST_NOTIFICATIONS)
-    val powerManager = activity.getSystemService(PowerManager::class.java)
-
-    return MovementPermissions(
-      activityRecognition = hasPermission(Manifest.permission.ACTIVITY_RECOGNITION),
-      notifications = notificationPermission &&
-        NotificationManagerCompat.from(activity).areNotificationsEnabled(),
-      fineLocation = hasPermission(Manifest.permission.ACCESS_FINE_LOCATION),
-      coarseLocation = hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION),
-      backgroundLocation = hasPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION),
-      batteryOptimizationsIgnored =
-        powerManager?.isIgnoringBatteryOptimizations(activity.packageName) == true
-    )
-  }
-
-  /**
-   * Validates the core URL and device token.
-   *
-   * Task 13 persists the pair in app-private storage for background uploads;
-   * the skeleton only checks that both are present.
-   */
+  /** Validates and persists the core URL + device token for background uploads. */
   @Command
   fun configure(invoke: Invoke) {
     runCatching {
       val args = invoke.parseArgs(ConfigureArgs::class.java)
-      require(args.baseUrl.isNotBlank()) { "movement: baseUrl must not be empty" }
-      require(args.token.isNotBlank()) { "movement: token must not be empty" }
+      MovementConfig(activity).save(args.baseUrl, args.token)
+      lastError = null
       invoke.resolveObject(snapshot())
     }.onFailure { invoke.reject(it.message ?: it.toString()) }
   }
 
   @Command
   fun arm(invoke: Invoke) = respond(invoke) {
+    // The step watcher arrives with Task 14; arming is recorded so the JS
+    // contract and state event stay stable.
     armed = true
     lastError = null
     emit()
@@ -171,56 +184,115 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   /**
-   * Starts a tap session. The recorder creates the `act_...` id and the local
-   * row; the skeleton only flips the in-memory flags.
+   * Starts a tap session: persist the anchor, then ask the service for fixes.
+   *
+   * If a resumable row already exists (the owner reopened the app after the
+   * service was killed) it is resumed instead of starting a second session.
    */
   @Command
-  fun start(invoke: Invoke) = respond(invoke) {
-    recording = true
-    startedAt = startedAt ?: System.currentTimeMillis()
-    lastError = null
-    emit()
-    snapshot()
+  fun start(invoke: Invoke) {
+    runCatching {
+      val grants = MovementPermissionFlow.check(activity)
+      require(grants.fineLocation || grants.coarseLocation) {
+        "movement: location permission is required to record"
+      }
+      val store = MovementStore.get(activity)
+      val existing = store.latestResumable()
+      val sessionId = existing?.id ?: newSessionId()
+      if (existing == null) {
+        store.openSession(sessionId, System.currentTimeMillis(), SystemClock.elapsedRealtimeNanos())
+      }
+      WalkRecorderService.start(activity, sessionId)
+      if (existing?.state == MovementStore.STATE_PAUSED) {
+        WalkRecorderService.request(activity, WalkRecorderService.ACTION_RESUME)
+      }
+      lastError = null
+      invoke.resolveObject(snapshot(recordingOverride = true))
+    }.onFailure { error ->
+      lastError = error.message
+      invoke.reject(error.message ?: error.toString())
+    }
   }
 
   @Command
   fun stop(invoke: Invoke) = respond(invoke) {
-    recording = false
-    sessionId = null
-    startedAt = null
-    points = 0L
-    emit()
-    snapshot()
+    val open = MovementStore.get(activity).latestResumable()
+    if (open != null) {
+      if (WalkRecorderService.isActive) {
+        WalkRecorderService.request(activity, WalkRecorderService.ACTION_STOP)
+      } else {
+        WalkRecorderService.finalizeOrphan(activity, open.id)
+      }
+    }
+    snapshot(recordingOverride = false)
   }
 
-  /** Pausing never breaks the raw sample stream; it only stops recording. */
   @Command
   fun pause(invoke: Invoke) = respond(invoke) {
-    recording = false
-    emit()
-    snapshot()
+    val open = MovementStore.get(activity).latestResumable()
+    if (open != null) {
+      WalkRecorderService.request(activity, WalkRecorderService.ACTION_PAUSE)
+    }
+    snapshot(recordingOverride = false)
   }
 
   @Command
   fun resume(invoke: Invoke) = respond(invoke) {
-    recording = true
-    startedAt = startedAt ?: System.currentTimeMillis()
-    emit()
-    snapshot()
+    val open = MovementStore.get(activity).latestResumable()
+    if (open != null) {
+      WalkRecorderService.request(activity, WalkRecorderService.ACTION_RESUME)
+    }
+    snapshot(recordingOverride = open != null)
   }
 
   @Command
   fun getState(invoke: Invoke) = respond(invoke) { snapshot() }
 
   /**
-   * Reports the current grants without opening a permission dialog.
+   * Reports current grants without opening a dialog.
    *
-   * `ACCESS_BACKGROUND_LOCATION` needs a separate settings-page grant and the
-   * interactive runtime flow belongs to the recorder, so this is read-only.
+   * Used by the setup checklist's Verify button after the owner returns from a
+   * system screen.
    */
   @Command
-  fun requestPermissions(invoke: Invoke) {
-    runCatching { invoke.resolveObject(grants()) }
+  fun getPermissionGrants(invoke: Invoke) {
+    runCatching { invoke.resolveObject(MovementPermissionFlow.check(activity)) }
       .onFailure { invoke.reject(it.message ?: it.toString()) }
+  }
+
+  /**
+   * Opens the runtime dialog for the missing foreground grants and reports the
+   * grants as they stand now; the UI re-checks after the activity resumes.
+   */
+  @Command
+  fun requestForegroundPermissions(invoke: Invoke) {
+    runCatching {
+      MovementPermissionFlow.requestForeground(activity)
+      invoke.resolveObject(MovementPermissionFlow.check(activity))
+    }.onFailure { invoke.reject(it.message ?: it.toString()) }
+  }
+
+  /**
+   * Opens a system settings page the app cannot grant itself.
+   *
+   * `background_location` opens the app's settings page ("Location > Allow all
+   * the time"); `battery` opens the battery-optimisation list used for the
+   * Samsung "Unrestricted" step.
+   */
+  @Command
+  fun openSystemSettings(invoke: Invoke) {
+    runCatching {
+      val args = invoke.parseArgs(OpenSettingsArgs::class.java)
+      when (args.target) {
+        "background_location" -> MovementPermissionFlow.requestBackground(activity)
+        "battery" -> MovementPermissionFlow.openBatterySettings(activity)
+        else -> activity.startActivity(
+          Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = android.net.Uri.fromParts("package", activity.packageName, null)
+          }
+        )
+      }
+      invoke.resolveObject(MovementPermissionFlow.check(activity))
+    }.onFailure { invoke.reject(it.message ?: it.toString()) }
   }
 }
