@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useCore } from '@/components/providers/CoreProvider';
 import { MovementApi } from '@/lib/movement/api';
@@ -126,7 +126,11 @@ export function MovementShell() {
   const [sessions, setSessions] = useState<MovementSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  // Filters are switched faster than a slow core answers. Only the newest
+  // request may write state; an older reply arriving last is discarded.
+  const listRequestRef = useRef(0);
 
   const [summary, setSummary] = useState<MovementSummary | null>(null);
   const [trend, setTrend] = useState<MovementTrend | null>(null);
@@ -135,11 +139,15 @@ export function MovementShell() {
   const [overviewError, setOverviewError] = useState<string | null>(null);
 
   const loadSessions = useCallback(async () => {
+    const requestId = listRequestRef.current + 1;
+    listRequestRef.current = requestId;
     setLoading(true);
     setError(null);
+    setActionError(null);
     setSessions([]);
     try {
       const rows = await api.listSessions({ ...FILTER_PARAMS[filter], limit: 100 });
+      if (requestId !== listRequestRef.current) return;
       const status = statusFor(filter);
       const kind = kindFor(filter);
       // The core already filters; drop anything that belongs to another view so
@@ -148,35 +156,61 @@ export function MovementShell() {
         rows.filter((row) => row.status === status && (kind === null || row.kind === kind)),
       );
     } catch (err) {
+      if (requestId !== listRequestRef.current) return;
       setError(err instanceof Error ? err.message : 'Could not load your walks.');
     } finally {
-      setLoading(false);
+      if (requestId === listRequestRef.current) setLoading(false);
     }
   }, [api, filter]);
 
   const loadOverview = useCallback(async () => {
     setOverviewLoading(true);
     setOverviewError(null);
-    try {
-      const [nextSummary, nextTrend, nextPlaces] = await Promise.all([
-        api.summary({ period: 'week' }),
-        api.trend({ weeks: 12 }),
-        api.places(),
-      ]);
-      setSummary(nextSummary);
-      setTrend(nextTrend);
-      setPlaces(nextPlaces);
-    } catch (err) {
-      setOverviewError(
-        err instanceof Error ? err.message : 'Could not load your movement summary.',
+    const [summaryResult, trendResult, placesResult] = await Promise.allSettled([
+      api.summary({ period: 'week' }),
+      api.trend({ weeks: 12 }),
+      api.places(),
+    ]);
+
+    const failures: string[] = [];
+    if (summaryResult.status === 'fulfilled') setSummary(summaryResult.value);
+    else {
+      failures.push(
+        summaryResult.reason instanceof Error
+          ? summaryResult.reason.message
+          : 'Could not load this week’s totals.',
       );
-    } finally {
-      setOverviewLoading(false);
     }
+
+    if (trendResult.status === 'fulfilled') setTrend(trendResult.value);
+    else {
+      failures.push(
+        trendResult.reason instanceof Error
+          ? trendResult.reason.message
+          : 'Could not load the weekly trend.',
+      );
+    }
+
+    // Places only label cards; a failure must not blank a good summary.
+    if (placesResult.status === 'fulfilled') setPlaces(placesResult.value);
+    else {
+      failures.push(
+        placesResult.reason instanceof Error
+          ? placesResult.reason.message
+          : 'Could not load your places.',
+      );
+    }
+
+    setOverviewError(failures.length > 0 ? failures.join(' ') : null);
+    setOverviewLoading(false);
   }, [api]);
 
   useEffect(() => {
     void loadSessions();
+    // A filter change or unmount invalidates any request still in flight.
+    return () => {
+      listRequestRef.current += 1;
+    };
   }, [loadSessions]);
 
   useEffect(() => {
@@ -203,12 +237,14 @@ export function MovementShell() {
   const updateStatus = useCallback(
     async (sessionId: string, status: 'recorded' | 'dismissed') => {
       setBusyId(sessionId);
-      setError(null);
+      setActionError(null);
       try {
         await api.updateSession(sessionId, { status });
         await Promise.all([loadSessions(), loadOverview()]);
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Could not update that session.');
+        setActionError(
+          err instanceof Error ? err.message : 'Could not update this walk.',
+        );
       } finally {
         setBusyId(null);
       }
@@ -236,7 +272,7 @@ export function MovementShell() {
       {overviewError && (
         <div className="card p-4 text-center" role="alert">
           <p className="text-sm font-semibold text-[var(--foreground)]">
-            Could not load your movement summary
+            Some movement data could not load
           </p>
           <p className="mt-1 break-words text-xs text-[var(--muted)]">{overviewError}</p>
           <button
@@ -293,6 +329,15 @@ export function MovementShell() {
           >
             Try again
           </button>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="card p-3 text-center" role="alert">
+          <p className="text-sm font-semibold text-[var(--foreground)]">
+            Could not update this walk
+          </p>
+          <p className="mt-1 break-words text-xs text-[var(--muted)]">{actionError}</p>
         </div>
       )}
 

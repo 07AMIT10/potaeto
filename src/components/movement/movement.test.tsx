@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   ListSessionsParams,
@@ -190,12 +190,64 @@ describe('MovementShell', () => {
       );
     });
 
+    api.listSessions.mockClear();
     fireEvent.click(screen.getByRole('button', { name: 'All' }));
     await waitFor(() => {
-      expect(api.listSessions).toHaveBeenCalledWith(
-        expect.objectContaining({ status: 'recorded' }),
-      );
+      expect(api.listSessions).toHaveBeenLastCalledWith({ status: 'recorded', limit: 100 });
     });
+  });
+
+  it('ignores an older filter response that resolves after the newer one', async () => {
+    let resolveAll!: (rows: MovementSession[]) => void;
+    api.listSessions.mockImplementation((params: ListSessionsParams = {}) => {
+      if (params.status === 'dismissed') return Promise.resolve([dismissed()]);
+      return new Promise<MovementSession[]>((resolve) => {
+        resolveAll = resolve;
+      });
+    });
+
+    render(<MovementShell />);
+    await screen.findByText('90 min');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismissed' }));
+    expect(await screen.findByText('Old loop')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveAll([session()]);
+    });
+
+    // The stale All response must not replace the Dismissed rows.
+    expect(screen.getByText('Old loop')).toBeInTheDocument();
+    expect(screen.queryByText('Riverside Park')).not.toBeInTheDocument();
+  });
+
+  it('shows an action error without hiding the list behind a load error', async () => {
+    api.updateSession.mockRejectedValue(new Error('patch rejected'));
+
+    render(<MovementShell />);
+    await screen.findByText('90 min');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Dismissed' }));
+    expect(await screen.findByText('Old loop')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /restore session act_d/i }));
+
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText(/could not update this walk/i)).toBeInTheDocument();
+    expect(within(alert).getByText(/patch rejected/i)).toBeInTheDocument();
+    expect(screen.queryByText('Could not load your walks')).not.toBeInTheDocument();
+    expect(screen.getByText('Old loop')).toBeInTheDocument();
+  });
+
+  it('keeps a successful summary and trend when places fail', async () => {
+    api.places.mockRejectedValue(new Error('places unreachable'));
+
+    render(<MovementShell />);
+
+    expect(await screen.findByText('90 min')).toBeInTheDocument();
+    expect(screen.getByText('5.1 km')).toBeInTheDocument();
+    const alert = screen.getByRole('alert');
+    expect(within(alert).getByText(/places unreachable/i)).toBeInTheDocument();
   });
 
   it('keeps a candidate in the Unsure inbox and out of the main list', async () => {
