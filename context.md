@@ -133,7 +133,7 @@ Private walks/runs: the phone captures a track, the core derives metrics and kee
   - analytics: `GET /summary` (`period=week|month|year|all`, optional `from`/`to`/`tz`), `GET /trend`, `GET /records`
   - data export: `GET /sessions/{id}/route.geojson`, `GET /sessions/{id}/samples`, `GET /sessions/{id}/export.gpx`
   - places: `GET|POST /places`, `PATCH|DELETE /places/{id}`
-  - import: `POST /import` (multipart GPX/TCX, ≤ 5 MB; content-addressed `raw_sha256` dedupe and overlap precedence `tap > import > auto`)
+  - import: `POST /import` (multipart GPX/TCX, ≤ 5 MB; content-addressed `raw_sha256` dedupe and overlap precedence `tap/manual > import > auto`)
 - **Status semantics:** only `recorded` rows count in totals. `candidate` is the “Unsure” list and is reported as `candidate_count`; `pending` rows are invisible; `dismissed` stays queryable and restorable but never counts. Delete is hard; dismiss is a status change.
 - **Zone precedence:** `tz` query → `POTAETO_MOVEMENT_TZ` → server zone. Active day = a local date with `moving_s >= 300`.
 
