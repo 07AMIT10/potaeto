@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
   MovementBridge,
@@ -7,8 +7,10 @@ import type {
 } from '@/lib/native/movement';
 import { MovementUnavailableError, emptyMovementState } from '@/lib/native/movement';
 import {
+  AUTO_DETECT_DETAIL,
   CaptureSetup,
   SAMSUNG_GUIDANCE,
+  autoDetectRules,
   buildCaptureSetup,
   buildCaptureSteps,
   isFullyConfigured,
@@ -53,6 +55,7 @@ function makeBridge(overrides: Partial<MovementBridge> = {}): MovementBridge {
     configure: vi.fn(async () => state()),
     arm: vi.fn(async () => state({ armed: true })),
     disarm: vi.fn(async () => state()),
+    syncArmed: vi.fn(async () => {}),
     start: vi.fn(async () => state({ recording: true, sessionId: 'act_test' })),
     stop: vi.fn(async () => state()),
     pause: vi.fn(async () => state({ recording: false, sessionId: 'act_test' })),
@@ -136,6 +139,38 @@ describe('capture step rules', () => {
   });
 });
 
+describe('automatic detection rules', () => {
+  it('requires activity recognition before the watcher can be armed', () => {
+    expect(autoDetectRules(none)).toMatchObject({
+      canArm: false,
+      needsBackgroundLocation: true,
+    });
+    expect(autoDetectRules(null).canArm).toBe(false);
+    expect(autoDetectRules(perms({ activityRecognition: true })).canArm).toBe(true);
+  });
+
+  it('explains the notification prompt when background location is denied', () => {
+    const rules = autoDetectRules(
+      perms({ activityRecognition: true, backgroundLocation: false }),
+    );
+
+    expect(rules.needsBackgroundLocation).toBe(true);
+    expect(rules.note.toLowerCase()).toContain('notification');
+    expect(rules.note.toLowerCase()).toContain('instead of silently');
+    expect(
+      autoDetectRules(allGranted).needsBackgroundLocation,
+    ).toBe(false);
+  });
+
+  it('documents the ongoing notification, battery step, and tap-only fallback', () => {
+    expect(AUTO_DETECT_DETAIL).toContain('ongoing');
+    expect(AUTO_DETECT_DETAIL).toContain('Unrestricted');
+    expect(AUTO_DETECT_DETAIL).toContain('Sleeping apps');
+    expect(AUTO_DETECT_DETAIL).toContain('tap-to-start only');
+    expect(AUTO_DETECT_DETAIL).toContain('notification');
+  });
+});
+
 describe('CaptureSetup panel', () => {
   it('renders the checklist and re-reads grants on Verify', async () => {
     const requestPermissions = vi
@@ -156,7 +191,11 @@ describe('CaptureSetup panel', () => {
     expect(screen.getByLabelText('Location while using the app')).toBeInTheDocument();
     expect(screen.getByLabelText('Location all the time')).toBeInTheDocument();
     expect(screen.getByLabelText('Battery unrestricted')).toBeInTheDocument();
-    expect(screen.getByText(SAMSUNG_GUIDANCE, { exact: false })).toBeInTheDocument();
+    expect(
+      within(screen.getByLabelText('Battery unrestricted')).getByText(SAMSUNG_GUIDANCE, {
+        exact: false,
+      }),
+    ).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
 
@@ -297,5 +336,104 @@ describe('CaptureSetup panel', () => {
     expect(screen.getByText(/inside the Potaeto Android app/)).toBeInTheDocument();
     expect(screen.queryByLabelText('Activity recognition')).not.toBeInTheDocument();
     expect(screen.getByText('Android app only')).toBeInTheDocument();
+  });
+});
+
+describe('automatic detection toggle', () => {
+  it('explains automatic capture and arms/disarms the watcher', async () => {
+    const arm = vi.fn(async () => state({ armed: true }));
+    const disarm = vi.fn(async () => state());
+    const bridge = makeBridge({ arm, disarm });
+
+    render(<CaptureSetup native defaultOpen loadBridge={async () => bridge} />);
+
+    expect(await screen.findByText(AUTO_DETECT_DETAIL, { exact: false })).toBeInTheDocument();
+    const toggle = screen.getByRole('checkbox', {
+      name: /Detect walks automatically/,
+    });
+    expect(toggle).not.toBeChecked();
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(arm).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toggle).toBeChecked());
+
+    fireEvent.click(toggle);
+    await waitFor(() => expect(disarm).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(toggle).not.toBeChecked());
+  });
+
+  it('restores the armed state reported by the native side', async () => {
+    const bridge = makeBridge({
+      getState: vi.fn(async () => state({ armed: true })),
+    });
+
+    render(<CaptureSetup native defaultOpen loadBridge={async () => bridge} />);
+
+    const toggle = await screen.findByRole('checkbox', {
+      name: /Detect walks automatically/,
+    });
+    await waitFor(() => expect(toggle).toBeChecked());
+    expect(screen.getByText('Watching for walks')).toBeInTheDocument();
+  });
+
+  it('keeps the toggle off and says why without activity recognition', async () => {
+    const bridge = makeBridge({
+      requestPermissions: vi.fn(async () =>
+        perms({
+          notifications: true,
+          fineLocation: true,
+          coarseLocation: true,
+          backgroundLocation: true,
+        }),
+      ),
+    });
+
+    render(<CaptureSetup native defaultOpen loadBridge={async () => bridge} />);
+
+    const toggle = await screen.findByRole('checkbox', {
+      name: /Detect walks automatically/,
+    });
+    expect(toggle).toBeDisabled();
+    expect(screen.getByText(/Grant activity recognition first/i)).toBeInTheDocument();
+  });
+
+  it('surfaces a configuration error instead of arming silently', async () => {
+    const arm = vi.fn(async () => {
+      throw new Error('movement: set the core URL and pair this device before recording');
+    });
+    const bridge = makeBridge({ arm });
+
+    render(<CaptureSetup native defaultOpen loadBridge={async () => bridge} />);
+
+    fireEvent.click(
+      await screen.findByRole('checkbox', { name: /Detect walks automatically/ }),
+    );
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/pair this device/i);
+    expect(
+      screen.getByRole('checkbox', { name: /Detect walks automatically/ }),
+    ).not.toBeChecked();
+  });
+
+  it('mirrors a native armed state into the Rust prevent-exit flag', async () => {
+    let emit: ((next: MovementState) => void) | null = null;
+    const syncArmed = vi.fn(async () => {});
+    const bridge = makeBridge({
+      syncArmed,
+      onState: vi.fn(async (callback) => {
+        emit = callback;
+        return { unregister: vi.fn() };
+      }),
+    });
+
+    render(<CaptureSetup native defaultOpen loadBridge={async () => bridge} />);
+    await screen.findByRole('checkbox', { name: /Detect walks automatically/ });
+
+    act(() => emit?.(state({ armed: true })));
+
+    await waitFor(() => expect(syncArmed).toHaveBeenLastCalledWith(true));
+    expect(
+      screen.getByRole('checkbox', { name: /Detect walks automatically/ }),
+    ).toBeChecked();
   });
 });

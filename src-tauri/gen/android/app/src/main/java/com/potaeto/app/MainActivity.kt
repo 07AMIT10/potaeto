@@ -5,6 +5,8 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.WebView
 import androidx.activity.enableEdgeToEdge
+import com.potaeto.movement.MovementPrefs
+import com.potaeto.movement.MovementVisibility
 
 class MainActivity : TauriActivity() {
   private var webView: WebView? = null
@@ -35,6 +37,7 @@ class MainActivity : TauriActivity() {
   override fun onResume() {
     super.onResume()
     RendererRecovery.setVisible(this, true)
+    MovementVisibility.set(this, true)
     // Visible again: the picker/Home round trip is over, so the host no longer
     // needs the foreground-service adj. Delay the stop by one second: a quick
     // pause/resume can resume before the just-started service reached
@@ -46,6 +49,15 @@ class MainActivity : TauriActivity() {
   override fun onPause() {
     cancelPendingStop()
     RendererRecovery.setVisible(this, false)
+    MovementVisibility.set(this, false)
+    // The step watcher already holds a long-lived `health` foreground service
+    // while armed; adding the 3-minute `shortService` keep-alive would mean two
+    // notifications and a service that times out. One FGS owns the process.
+    if (MovementPrefs.isAutoDetectEnabled(this)) {
+      KeepAliveService.stop(this)
+      super.onPause()
+      return
+    }
     // The photo picker and Home both pause (not stop) this Activity. Cached at
     // oom_score_adj 900 the host gets killed by LMKD, which no renderer-recovery
     // code can survive, so promote it while it is still visible. Starting here

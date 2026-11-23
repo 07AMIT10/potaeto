@@ -21,7 +21,33 @@ import {
 export const SAMSUNG_GUIDANCE =
   'Samsung: set Battery usage to Unrestricted, remove Potaeto from Sleeping apps and Deep sleeping apps, and turn off “Put unused apps to sleep”.';
 
+/**
+ * Honest explanation of the automatic watcher, shown beside its toggle.
+ *
+ * Three facts the owner cannot discover from the permission dialogs: Android
+ * keeps an ongoing notification for as long as the watcher runs, the Samsung
+ * battery screens decide whether the watcher survives the screen going off,
+ * and a denied background-location grant degrades to a notification prompt
+ * instead of silently producing a route-less failure.
+ */
+export const AUTO_DETECT_DETAIL = [
+  'While this is on, Android shows an ongoing “Watching for a walk” notification, and Potaeto can start a walk without you opening the app.',
+  `Battery: ${SAMSUNG_GUIDANCE} Without that, Android may freeze the watcher once the screen is off.`,
+  'If location is set to “Allow all the time”, a detected walk starts a GPS route. If it is not, Potaeto posts a notification asking you to allow location instead of silently recording a route that cannot start.',
+  'Turn this off to return to tap-to-start only.',
+].join(' ');
+
 export type CaptureStepId = 'sensor' | 'location' | 'background' | 'battery';
+
+/** What the automatic-detection toggle can do with the current grants. */
+export interface AutoDetectRules {
+  /** Activity recognition is the watcher's one hard requirement. */
+  canArm: boolean;
+  /** Without it a detected walk still records steps, but posts a prompt. */
+  needsBackgroundLocation: boolean;
+  /** One-line explanation shown under the toggle. */
+  note: string;
+}
 
 export interface CaptureStep {
   id: CaptureStepId;
@@ -40,6 +66,8 @@ export interface CaptureSetupView {
   autoReady: boolean;
   /** A non-blocking warning about the recording notification. */
   notificationWarning: string | null;
+  /** What the automatic watcher can do right now and why. */
+  autoRules: AutoDetectRules;
 }
 
 /**
@@ -118,12 +146,38 @@ export function notificationWarning(permissions: MovementPermissions | null): st
   return 'Notifications are off. Recording still works, but Android may hide the ongoing recording controls until you allow Potaeto notifications.';
 }
 
+/**
+ * Gates the automatic watcher and explains the one degraded path.
+ *
+ * Activity recognition is a hard requirement: without it the step sensor and
+ * the `health` foreground service are both unavailable, so the toggle stays
+ * off instead of pretending to watch. Background location is soft: the walk is
+ * still noticed, but GPS cannot be added while the app is closed, so the owner
+ * gets a notification prompt rather than a silent failure.
+ */
+export function autoDetectRules(permissions: MovementPermissions | null): AutoDetectRules {
+  const canArm = permissions?.activityRecognition === true;
+  const needsBackgroundLocation = permissions?.backgroundLocation !== true;
+
+  let note: string;
+  if (!canArm) {
+    note = 'Grant activity recognition first; without it Potaeto cannot watch for walks in the background.';
+  } else if (needsBackgroundLocation) {
+    note = 'Background location is off. Potaeto still notices a walk and then posts a notification asking you to allow location, instead of silently starting a route that cannot run.';
+  } else {
+    note = 'Ready. A detected walk starts in the background and returns here when it ends.';
+  }
+
+  return { canArm, needsBackgroundLocation, note };
+}
+
 export function buildCaptureSetup(permissions: MovementPermissions | null): CaptureSetupView {
   return {
     steps: buildCaptureSteps(permissions),
     tapReady: tapToStartReady(permissions),
     autoReady: isFullyConfigured(permissions),
     notificationWarning: notificationWarning(permissions),
+    autoRules: autoDetectRules(permissions),
   };
 }
 
@@ -196,6 +250,18 @@ export function CaptureSetup({
         } finally {
           if (!cancelled) setLoading(false);
         }
+        // The watcher may already be armed from a previous launch or a boot
+        // re-arm; restore the toggle from native state, not from defaults.
+        void loaded
+          .getState()
+          .then((snapshot) => {
+            if (cancelled) return;
+            setState(snapshot);
+            void loaded.syncArmed(snapshot.armed).catch(() => {});
+          })
+          .catch(() => {
+            // Commands still return snapshots; this read is a convenience.
+          });
       })
       .catch((err) => {
         if (cancelled) return;
@@ -213,7 +279,12 @@ export function CaptureSetup({
     let cancelled = false;
     let unregister: (() => void) | null = null;
     bridge
-      .onState(setState)
+      .onState((next) => {
+        setState(next);
+        // A disarm from the notification action is Kotlin-only; mirror it so
+        // Tauri can release prevent_exit() on the next close request.
+        void bridge.syncArmed(next.armed).catch(() => {});
+      })
       .then((handle) => {
         if (cancelled) {
           void handle.unregister();
@@ -310,15 +381,23 @@ export function CaptureSetup({
       );
     });
 
+  const setAutoDetect = (enabled: boolean) =>
+    run('auto', async () => {
+      if (!bridge) return;
+      setState(enabled ? await bridge.arm() : await bridge.disarm());
+    });
+
   const badge = unavailable
     ? 'Android app only'
     : loading
       ? 'Checking…'
-      : view.autoReady
-        ? 'Ready'
-        : view.tapReady
-          ? 'Tap-to-start ready'
-          : 'Location needed';
+      : state?.armed
+        ? 'Watching for walks'
+        : view.autoReady
+          ? 'Ready'
+          : view.tapReady
+            ? 'Tap-to-start ready'
+            : 'Location needed';
 
   const recording = state?.recording === true;
   const paused = !recording && typeof state?.sessionId === 'string' && state.sessionId.length > 0;
@@ -389,6 +468,39 @@ export function CaptureSetup({
                   {view.notificationWarning}
                 </p>
               )}
+
+              <div className="rounded-xl border border-[var(--card-border)] p-3">
+                <label className="flex items-start gap-3">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5 h-5 w-5 shrink-0 accent-potato-600"
+                    checked={state?.armed === true}
+                    disabled={
+                      busy !== null ||
+                      (!view.autoRules.canArm && state?.armed !== true)
+                    }
+                    aria-describedby="auto-detect-detail auto-detect-note"
+                    onChange={(event) => void setAutoDetect(event.currentTarget.checked)}
+                  />
+                  <span className="min-w-0">
+                    <span className="block text-xs font-semibold text-[var(--foreground)]">
+                      Detect walks automatically
+                    </span>
+                    <span
+                      id="auto-detect-detail"
+                      className="mt-1 block text-[11px] text-[var(--muted)]"
+                    >
+                      {AUTO_DETECT_DETAIL}
+                    </span>
+                    <span
+                      id="auto-detect-note"
+                      className="mt-1 block text-[11px] text-[var(--muted)]"
+                    >
+                      {view.autoRules.note}
+                    </span>
+                  </span>
+                </label>
+              </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <button

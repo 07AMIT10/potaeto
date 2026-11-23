@@ -123,12 +123,18 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
   override fun load(webView: WebView) {
     instance = this
     super.load(webView)
-    // App launch after process death: resume a fresh open session, finalise a
-    // stale one, and retry any upload the previous run left behind.
+    // The preference, not the in-memory flag, survives process death and boot.
+    setArmed(MovementPrefs.isAutoDetectEnabled(activity))
+    // App launch after process death: re-arm the watcher, resume a fresh open
+    // session, finalise a stale one, and retry any upload the last run left.
     runCatching {
-      val resumable = WalkRecorderService.recover(activity)
-      if (resumable != null && !WalkRecorderService.isActive) {
-        WalkRecorderService.start(activity, resumable)
+      if (armed) {
+        WalkRecorderService.arm(activity)
+      } else {
+        val resumable = WalkRecorderService.recover(activity)
+        if (resumable != null && !WalkRecorderService.isActive) {
+          WalkRecorderService.start(activity, resumable)
+        }
       }
       Uploader.enqueuePending(activity)
     }.onFailure {
@@ -182,18 +188,31 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command
-  fun arm(invoke: Invoke) = respond(invoke) {
-    // The step watcher arrives with Task 14; arming is recorded so the JS
-    // contract and state event stay stable.
-    setArmed(true)
-    lastError = null
-    emit()
-    snapshot()
+  fun arm(invoke: Invoke) {
+    runCatching {
+      val grants = MovementPermissionFlow.check(activity)
+      require(grants.activityRecognition) {
+        "movement: activity recognition is required for automatic walk detection"
+      }
+      MovementPrefs.setAutoDetectEnabled(activity, true)
+      setArmed(true)
+      // Started from a visible activity, which is the reliable FGS path on
+      // One UI. The service writes the armed notification and the watchdog.
+      WalkRecorderService.arm(activity)
+      lastError = null
+      emit()
+      invoke.resolveObject(snapshot())
+    }.onFailure { error ->
+      lastError = error.message
+      invoke.reject(error.message ?: error.toString())
+    }
   }
 
   @Command
   fun disarm(invoke: Invoke) = respond(invoke) {
+    MovementPrefs.setAutoDetectEnabled(activity, false)
     setArmed(false)
+    WalkRecorderService.disarm(activity)
     emit()
     snapshot()
   }

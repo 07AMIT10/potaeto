@@ -141,7 +141,7 @@ object Uploader {
       put("id", session.id)
       put("started_at", iso(session.startedWall))
       put("kind", "walk")
-      put("source", "tap")
+      put("source", session.source)
       put("tz_offset_min", TimeZone.getDefault().getOffset(session.startedWall) / 60_000)
     }
     val created = post(config, "/v1/movement/sessions", envelope)
@@ -209,8 +209,11 @@ object Uploader {
     }
 
     // 4. Complete. The server validates the count against what it stored.
+    // An automatic step-only session has no fixes; its `auto_end` event is the
+    // honest end time, so never report the start as the end.
     val endedWall = maxOf(
       store.lastPointWall(session.id) ?: session.startedWall,
+      store.lastEventWall(session.id) ?: session.startedWall,
       session.startedWall,
     )
     val pointCount = store.pointCount(session.id)

@@ -41,7 +41,9 @@ pub async fn arm<R: Runtime>(
     _app: AppHandle<R>,
     movement: State<'_, Movement<R>>,
 ) -> Result<MovementState> {
-    movement.arm()
+    let state = movement.arm()?;
+    crate::state::set_armed(state.armed);
+    Ok(state)
 }
 
 #[command]
@@ -49,7 +51,20 @@ pub async fn disarm<R: Runtime>(
     _app: AppHandle<R>,
     movement: State<'_, Movement<R>>,
 ) -> Result<MovementState> {
-    movement.disarm()
+    let state = movement.disarm()?;
+    crate::state::set_armed(state.armed);
+    Ok(state)
+}
+
+/// Mirrors the Kotlin armed flag into the Rust process for `prevent_exit()`.
+///
+/// The Kotlin recorder is the source of truth. Every mutating command and
+/// `get_state` already refresh this cache; the UI also calls it when a `state`
+/// event arrives, which covers a disarm from the notification action while the
+/// Movement page is mounted.
+#[command]
+pub fn sync_armed(armed: bool) {
+    crate::state::set_armed(armed);
 }
 
 #[command]
@@ -57,7 +72,9 @@ pub async fn start<R: Runtime>(
     _app: AppHandle<R>,
     movement: State<'_, Movement<R>>,
 ) -> Result<MovementState> {
-    movement.start()
+    let state = movement.start()?;
+    crate::state::set_armed(state.armed);
+    Ok(state)
 }
 
 #[command]
@@ -65,7 +82,9 @@ pub async fn stop<R: Runtime>(
     _app: AppHandle<R>,
     movement: State<'_, Movement<R>>,
 ) -> Result<MovementState> {
-    movement.stop()
+    let state = movement.stop()?;
+    crate::state::set_armed(state.armed);
+    Ok(state)
 }
 
 #[command]
@@ -89,7 +108,10 @@ pub async fn get_state<R: Runtime>(
     _app: AppHandle<R>,
     movement: State<'_, Movement<R>>,
 ) -> Result<MovementState> {
-    movement.get_state()
+    let state = movement.get_state()?;
+    // A boot re-arm lives only in Kotlin storage until this first snapshot.
+    crate::state::set_armed(state.armed);
+    Ok(state)
 }
 
 /// Reports the current runtime/background permission grants.
