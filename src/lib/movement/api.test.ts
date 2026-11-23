@@ -90,6 +90,9 @@ describe('movement format', () => {
   it('formats distance in kilometres with one decimal', () => {
     expect(format.distance(3218)).toBe('3.2 km');
     expect(format.distance(840)).toBe('840 m');
+    expect(format.distance(999.4)).toBe('999 m');
+    expect(format.distance(999.6)).toBe('1.0 km');
+    expect(format.distance(1000)).toBe('1.0 km');
     expect(format.distance(null)).toBe('—');
   });
 
