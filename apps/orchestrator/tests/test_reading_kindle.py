@@ -10,6 +10,7 @@ import pytest
 
 from app.reading.kindle import (
     make_sample_sidecar,
+    parse_annotation,
     patch_annotation,
     patch_azw3f,
     patch_payload,
@@ -153,6 +154,53 @@ def test_annotation_read_handles_utf8_bom(tmp_path: Path) -> None:
     assert read_annotation_bytes(path.read_bytes())["type"] == (
         "LastPositionReadAnnotation"
     )
+
+
+def _annotation_record(prefix: str, pos: int, stamp: str) -> str:
+    payload = {
+        "annotationData": {"readingStartPosition": "6299"},
+        "modificationDate": stamp,
+        "contentReference": {
+            "format": "Mobi8",
+            "guid": "CR!EXAMPLE:A5BEF812",
+            "asin": "B00ICN066A",
+            "type": "EBOK",
+            "version": 0,
+        },
+        "action": "Create",
+        "position": {"pos": pos, "state": "00003a02", "begin": pos},
+        "type": "LastPositionReadAnnotation",
+    }
+    return f"{prefix}={json.dumps(payload, separators=(',', ':'))}"
+
+
+def _multi_annotation() -> str:
+    return (
+        _annotation_record("-925407530", 1390, "2026-11-18T18:49:12Z")
+        + "\n"
+        + _annotation_record("-925407531", 14850, "2026-11-23T16:35:54Z")
+        + "\n"
+    )
+
+
+def test_annotation_read_uses_newest_of_multiple_records() -> None:
+    parsed = read_annotation_bytes(_multi_annotation().encode("utf-8"))
+    assert parsed["position"]["pos"] == 14850
+    assert parsed["modificationDate"] == "2026-11-23T16:35:54Z"
+    assert parse_annotation(_multi_annotation())["position"]["pos"] == 14850
+
+
+def test_annotation_patch_uses_only_the_newest_record() -> None:
+    patched = patch_annotation(
+        _multi_annotation(), 20000, timestamp="2026-11-23T22:00:00Z"
+    )
+    assert patched.endswith("\n")
+    assert patched.count("\n") == 1
+    prefix, payload = patched.strip().split("=", 1)
+    assert prefix == "-925407531"
+    parsed = json.loads(payload)
+    assert parsed["position"]["pos"] == 20000
+    assert parsed["position"]["begin"] == 20000
 
 
 def test_payload_round_trips_sidecar_and_annotation() -> None:
