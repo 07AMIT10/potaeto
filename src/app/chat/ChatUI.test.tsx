@@ -665,6 +665,30 @@ describe('ChatUI movement route cards', () => {
     expect(screen.queryByTestId('chat-message-cards')).not.toBeInTheDocument();
   });
 
+  it.each([
+    ['a backslash after the slash', '/\\evil.example/x'],
+    ['an absolute http URL', 'http://evil.example/x'],
+    ['an empty href', ''],
+    ['a whitespace href', '   '],
+  ])('rejects %s in live tool results', async (_label, href) => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    mocks.chatStream.mockImplementationOnce(
+      movementToolEvents({
+        ok: true,
+        cards: [{ ...MOVEMENT_CARD, href }],
+      }),
+    );
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+    await sendTurn();
+
+    await waitFor(() =>
+      expect(screen.getByText('You walked 4.2 km on Sunday.')).toBeInTheDocument(),
+    );
+    expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('chat-message-cards')).not.toBeInTheDocument();
+  });
+
   it('does not fall back to the previous turn card after a failed send', async () => {
     localStorage.removeItem('potaeto_chat_view_mode');
     mocks.chatStream.mockImplementationOnce(
@@ -681,6 +705,10 @@ describe('ChatUI movement route cards', () => {
 
     const input = screen.getByPlaceholderText(/message potaeto/i);
     fireEvent.change(input, { target: { value: 'How about now?' } });
+    // Let the first turn finish streaming before starting the second one.
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /^send$/i })).not.toBeDisabled(),
+    );
     fireEvent.click(screen.getByRole('button', { name: /^send$/i }));
 
     await waitFor(() => expect(mocks.chatStream).toHaveBeenCalledTimes(2));
@@ -743,6 +771,19 @@ describe('ChatUI card durability', () => {
     render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
 
     expect(await screen.findByText('Cached reply with a bad link.')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('chat-message-cards')).not.toBeInTheDocument();
+  });
+
+  it('rejects backslash links stored in cached meta', async () => {
+    localStorage.setItem('potaeto_chat_view_mode', 'classic');
+    await seedAssistantMessage('Cached reply with a backslash link.', {
+      cards: [{ ...MOVEMENT_CARD, href: '/\\evil.example/x' }],
+    });
+
+    render(<ChatUI entityId="e_potaeto" entityName="Potaeto" />);
+
+    expect(await screen.findByText('Cached reply with a backslash link.')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: /morning loop/i })).not.toBeInTheDocument();
     expect(screen.queryByTestId('chat-message-cards')).not.toBeInTheDocument();
   });

@@ -224,6 +224,9 @@ function readMovementCard(raw: unknown): MovementCard | null {
   if (typeof card.activityId !== 'string' || !card.activityId) return null;
   if (typeof card.title !== 'string' || typeof card.subtitle !== 'string') return null;
   if (typeof card.href !== 'string') return null;
+  // WHATWG URL parsing folds "\" into "/", so "/\host" is protocol-relative
+  // too. Reject backslashes outright before checking the single "/" prefix.
+  if (card.href.includes('\\')) return null;
   if (!card.href.startsWith('/') || card.href.startsWith('//')) return null;
   return {
     type: 'movement_route',
