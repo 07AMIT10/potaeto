@@ -753,7 +753,13 @@ def test_delete_removes_raw_bytes_only_when_nobody_shares_them(
     assert not raw_path.exists()
 
 
-def _seed_pending_raw_owner(db, digest: str, session_id: str = "act_pending_owner"):
+def _seed_pending_raw_owner(
+    db,
+    digest: str,
+    session_id: str = "act_pending_owner",
+    *,
+    age_minutes: int = 0,
+):
     """Seed a crashed import: a pending row that already holds the raw sha."""
     repo = SessionRepo(db)
     repo.create(
@@ -765,13 +771,30 @@ def _seed_pending_raw_owner(db, digest: str, session_id: str = "act_pending_owne
         tz_offset_min=0,
         session_id=session_id,
     )
+    created_at = _iso(datetime.now(UTC) - timedelta(minutes=age_minutes))
     with repo.write_transaction():
         repo.conn.execute(
-            "UPDATE movement_sessions SET raw_sha256 = ?, raw_format = 'gpx' "
-            "WHERE id = ?",
-            (digest, session_id),
+            "UPDATE movement_sessions SET raw_sha256 = ?, raw_format = 'gpx', "
+            "created_at = ? WHERE id = ?",
+            (digest, created_at, session_id),
         )
     return session_id
+
+
+def _miss_first_pending_owner(monkeypatch) -> None:
+    """Force the import's pre-check to miss a pending owner (race window)."""
+    from app.api import movement as movement_api
+
+    real_lookup = movement_api._session_by_raw_sha
+    state = {"missed": False}
+
+    def flaky_lookup(db, user_id, value, *, include_pending=False):
+        if include_pending and not state["missed"]:
+            state["missed"] = True
+            return None
+        return real_lookup(db, user_id, value, include_pending=include_pending)
+
+    monkeypatch.setattr(movement_api, "_session_by_raw_sha", flaky_lookup)
 
 
 def _row_exists(db, session_id: str) -> bool:
@@ -787,7 +810,7 @@ def test_import_replaces_a_crashed_pending_import(
     _raw_dir(monkeypatch, tmp_path)
     data = CLEAN_GPX.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
-    pending_id = _seed_pending_raw_owner(api_db, digest)
+    pending_id = _seed_pending_raw_owner(api_db, digest, age_minutes=11)
 
     response = client.post(
         f"{PREFIX}/import",
@@ -802,27 +825,36 @@ def test_import_replaces_a_crashed_pending_import(
     assert _count_sessions(api_db) == 1
 
 
-def test_import_race_handler_retries_past_a_pending_owner(
+def test_a_fresh_pending_import_makes_import_return_409(
     client, api_db, auth_headers, monkeypatch, tmp_path
 ):
-    from app.api import movement as movement_api
-
     _raw_dir(monkeypatch, tmp_path)
     data = CLEAN_GPX.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     pending_id = _seed_pending_raw_owner(api_db, digest)
 
-    real_lookup = movement_api._session_by_raw_sha
-    missed = {"count": 0}
+    response = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=auth_headers,
+    )
 
-    def flaky_lookup(db, user_id, value, *, include_pending=False):
-        # Simulate the race window: the pre-import check misses the pending row.
-        if include_pending and missed["count"] == 0:
-            missed["count"] = 1
-            return None
-        return real_lookup(db, user_id, value, include_pending=include_pending)
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {"code": "conflict", "message": "import in progress"}
+    }
+    assert _row_exists(api_db, pending_id)
+    assert _count_sessions(api_db) == 1
 
-    monkeypatch.setattr(movement_api, "_session_by_raw_sha", flaky_lookup)
+
+def test_import_race_handler_retries_past_a_stale_pending_owner(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    pending_id = _seed_pending_raw_owner(api_db, digest, age_minutes=11)
+    _miss_first_pending_owner(monkeypatch)
 
     response = client.post(
         f"{PREFIX}/import",
@@ -834,6 +866,29 @@ def test_import_race_handler_retries_past_a_pending_owner(
     assert response.json()["status"] == "recorded"
     assert response.json()["id"] != pending_id
     assert not _row_exists(api_db, pending_id)
+    assert _count_sessions(api_db) == 1
+
+
+def test_import_race_handler_conflicts_with_a_live_pending_owner(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    pending_id = _seed_pending_raw_owner(api_db, digest)
+    _miss_first_pending_owner(monkeypatch)
+
+    response = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 409
+    assert response.json() == {
+        "error": {"code": "conflict", "message": "import in progress"}
+    }
+    assert _row_exists(api_db, pending_id)
     assert _count_sessions(api_db) == 1
 
 
