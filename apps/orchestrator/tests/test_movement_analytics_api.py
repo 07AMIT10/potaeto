@@ -869,6 +869,30 @@ def test_import_race_handler_retries_past_a_stale_pending_owner(
     assert _count_sessions(api_db) == 1
 
 
+def test_import_race_keeps_raw_bytes_when_repairing_the_same_format(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    pending_id = _seed_pending_raw_owner(api_db, digest, age_minutes=11)
+    _miss_first_pending_owner(monkeypatch)
+
+    response = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "recorded"
+    assert response.json()["id"] != pending_id
+    raw_path = raw_dir / f"{digest}.gpx"
+    # The race winner relies on the bytes this import just stored.
+    assert raw_path.exists()
+    assert raw_path.read_bytes() == data
+
+
 def test_import_race_handler_conflicts_with_a_live_pending_owner(
     client, api_db, auth_headers, monkeypatch, tmp_path
 ):

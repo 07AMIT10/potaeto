@@ -231,16 +231,31 @@ def _is_stale_pending(session: Session) -> bool:
 
 
 def _discard_pending_owner(
-    db: sqlite3.Connection, user_id: str, owner: Session
+    db: sqlite3.Connection,
+    user_id: str,
+    owner: Session,
+    *,
+    incoming: tuple[str, str] | None = None,
 ) -> None:
-    """Remove a crashed pending import and its orphaned raw file."""
+    """Remove a crashed pending import and its orphaned raw file.
+
+    ``incoming`` names the ``(sha256, format)`` the current import just stored.
+    When the stale owner points at exactly that content-addressed file, the
+    unlink is skipped: the race winner is about to rely on those same bytes.
+    """
     SessionRepo(db).hard_delete(user_id, owner.id)
-    if owner.raw_sha256:
-        _remove_raw(
-            db,
-            _raw_path(owner.raw_sha256, owner.raw_format),
-            owner.raw_sha256,
-        )
+    if not owner.raw_sha256:
+        return
+    if incoming is not None and (
+        owner.raw_sha256,
+        owner.raw_format,
+    ) == incoming:
+        return
+    _remove_raw(
+        db,
+        _raw_path(owner.raw_sha256, owner.raw_format),
+        owner.raw_sha256,
+    )
 
 
 def _raw_path(sha256: str, raw_format: str | None) -> Path:
@@ -309,7 +324,12 @@ def _claim_raw_sha(
                     # A live concurrent import owns the bytes: never delete it.
                     repo.hard_delete(user_id, session_id)
                     raise ImportInProgress from None
-                _discard_pending_owner(db, user_id, owner)
+                _discard_pending_owner(
+                    db,
+                    user_id,
+                    owner,
+                    incoming=(digest, raw_format),
+                )
                 if attempt == 0:
                     continue
                 # A fresh pending row appeared on the retry: report a conflict
