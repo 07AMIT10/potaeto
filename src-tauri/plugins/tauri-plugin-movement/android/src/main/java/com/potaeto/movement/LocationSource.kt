@@ -7,6 +7,7 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Bundle
 import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.google.android.gms.location.LocationCallback
@@ -37,27 +38,49 @@ class LocationSource(
   companion object {
     private const val TAG = "PotaetoMovementLocation"
     private const val INTERVAL_MS = 1_000L
+
+    /**
+     * Fused reports `LocationAvailability=false` for the first seconds while
+     * the GNSS chip warms up. Turn that into a real gap only after a fix has
+     * arrived once, or after this grace period at the start of a session.
+     */
+    private const val AVAILABILITY_GRACE_MS = 15_000L
   }
 
   private val appContext = context.applicationContext
   private val mainLooper = Looper.getMainLooper()
   private var started = false
   private var usingFused = false
+  private var receivedFix = false
+  private var startedElapsedMs = 0L
   private var fusedClient: com.google.android.gms.location.FusedLocationProviderClient? = null
   private var locationManager: LocationManager? = null
 
   private val fusedCallback = object : LocationCallback() {
     override fun onLocationResult(result: LocationResult) {
-      result.lastLocation?.let(onFix)
+      result.lastLocation?.let {
+        receivedFix = true
+        onFix(it)
+      }
     }
 
     override fun onLocationAvailability(availability: com.google.android.gms.location.LocationAvailability) {
-      if (!availability.isLocationAvailable) onError("location_unavailable")
+      if (availability.isLocationAvailable) return
+      // A session that just started has no fix yet; the provider is almost
+      // always still searching, not broken. Report the gap only once we know
+      // it is real, so the first event is not a spurious gps_gap.
+      val graceElapsed = SystemClock.elapsedRealtime() - startedElapsedMs
+      if (receivedFix || graceElapsed >= AVAILABILITY_GRACE_MS) {
+        onError("location_unavailable")
+      }
     }
   }
 
   private val gpsListener = object : LocationListener {
-    override fun onLocationChanged(location: Location) = onFix(location)
+    override fun onLocationChanged(location: Location) {
+      receivedFix = true
+      onFix(location)
+    }
     override fun onProviderEnabled(provider: String) = Unit
     override fun onProviderDisabled(provider: String) = onError("gps_disabled")
 
@@ -69,6 +92,8 @@ class LocationSource(
   fun start() {
     if (started) return
     started = true
+    receivedFix = false
+    startedElapsedMs = SystemClock.elapsedRealtime()
     if (startFused()) return
     startFallback()
   }

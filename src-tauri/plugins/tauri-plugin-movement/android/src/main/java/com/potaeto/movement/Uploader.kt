@@ -97,6 +97,17 @@ object Uploader {
         uploadOnce(context, store, session, config)
         Log.i(TAG, "$MARKER upload acked session=$sessionId")
         return
+      } catch (error: UploadHttpException) {
+        // 4xx is a client problem (stale pairing, bad payload, missing session).
+        // Retrying it only burns the backoff window and hides the real cause.
+        if (!error.retryable) {
+          Log.w(TAG, "$MARKER upload rejected for $sessionId: ${error.message}")
+          return
+        }
+        attempt += 1
+        Log.w(TAG, "$MARKER upload attempt $attempt/$MAX_ATTEMPTS failed: HTTP ${error.status}")
+        if (attempt >= MAX_ATTEMPTS) return
+        if (!sleepBeforeRetry(attempt)) return
       } catch (error: Exception) {
         attempt += 1
         Log.w(
@@ -104,15 +115,20 @@ object Uploader {
           "$MARKER upload attempt $attempt/$MAX_ATTEMPTS failed: ${error.javaClass.simpleName}",
         )
         if (attempt >= MAX_ATTEMPTS) return
-        try {
-          Thread.sleep(1_000L shl (attempt - 1))
-        } catch (interrupted: InterruptedException) {
-          Thread.currentThread().interrupt()
-          return
-        }
+        if (!sleepBeforeRetry(attempt)) return
       }
     }
   }
+
+  /** Backoff between retryable failures (1 s, 2 s, 4 s). */
+  private fun sleepBeforeRetry(attempt: Int): Boolean =
+    try {
+      Thread.sleep(1_000L shl (attempt - 1))
+      true
+    } catch (interrupted: InterruptedException) {
+      Thread.currentThread().interrupt()
+      false
+    }
 
   private fun uploadOnce(
     context: Context,
@@ -161,7 +177,14 @@ object Uploader {
         "/v1/movement/sessions/${session.id}/points",
         payload,
       )
-      acked = reply.optLong("acked_through", fromSeq + chunk.size - 1)
+      // A missing acknowledgement must never move the watermark: the same
+      // chunk is re-sent later, and point inserts are idempotent on
+      // (session_id, seq). Throw so the whole upload is retried instead of
+      // silently completing with unacked points.
+      if (!reply.has("acked_through") || reply.isNull("acked_through")) {
+        throw IOException("HTTP 2xx without acked_through")
+      }
+      acked = maxOf(acked, reply.getLong("acked_through"))
       store.setAckedSeq(session.id, acked)
     }
 
@@ -205,7 +228,13 @@ object Uploader {
     store.deleteSession(session.id)
   }
 
-  /** One uncompressed JSON POST; throws on any non-2xx reply. */
+  /**
+   * One uncompressed JSON POST.
+   *
+   * 4xx is surfaced as a non-retryable [UploadHttpException] with a hint that
+   * never includes the request body or the token; 5xx stays retryable. The
+   * status code is the only server detail that is logged.
+   */
   private fun post(
     config: MovementUploadConfig,
     path: String,
@@ -230,7 +259,7 @@ object Uploader {
       val stream = if (code in 200..299) connection.inputStream else connection.errorStream
       val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
       if (code !in 200..299) {
-        throw IOException("HTTP $code")
+        throw httpError(code)
       }
       return if (text.isBlank()) JSONObject() else JSONObject(text)
     } finally {
@@ -238,8 +267,43 @@ object Uploader {
     }
   }
 
+  /**
+   * Maps a non-2xx status to a message with an actionable hint.
+   *
+   * The hint is deliberately generic: it never echoes the request body, the
+   * bearer token, coordinates, or the session id.
+   */
+  private fun httpError(code: Int): IOException = when {
+    code == 401 || code == 403 ->
+      UploadHttpException(code, "HTTP $code: device token rejected; re-pair this device")
+    code == 400 || code == 422 ->
+      UploadHttpException(code, "HTTP $code: server rejected the payload; check the app version")
+    code == 404 ->
+      UploadHttpException(code, "HTTP $code: session missing on the server")
+    code in 400..499 ->
+      UploadHttpException(code, "HTTP $code: request rejected; not retrying")
+    code in 500..599 ->
+      UploadHttpException(code, "HTTP $code: server error; retrying")
+    else -> IOException("HTTP $code")
+  }
+
+  /** ISO-8601 UTC with milliseconds; the server parses fractional seconds. */
   private fun iso(epochMillis: Long): String =
-    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US).apply {
+    SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
       timeZone = TimeZone.getTimeZone("UTC")
     }.format(Date(epochMillis))
+}
+
+/**
+ * Non-2xx HTTP reply.
+ *
+ * `retryable` is false for every 4xx: a stale token or an invalid payload will
+ * not fix itself, and the UI/owner has to act. 5xx keeps the normal backoff.
+ */
+class UploadHttpException(
+  val status: Int,
+  message: String,
+) : IOException(message) {
+  val retryable: Boolean
+    get() = status >= 500
 }

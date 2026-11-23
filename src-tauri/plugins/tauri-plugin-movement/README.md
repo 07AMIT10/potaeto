@@ -104,6 +104,12 @@ phone:
    new session.
 7. With the server reachable, confirm the session appears in the archive and
    the phone's local `movement.db` no longer contains it.
+8. If the service is recreated without an attached session and Stop comes from
+   the notification, it must finalise the open row instead of doing nothing:
+   logcat shows `finalizing orphan from stop action session=act_…` followed by
+   the normal upload markers. A 401/403 in the upload log means the device token
+   is stale and the phone must be re-paired; a 400/422 means a version mismatch.
+   Neither is retried.
 
 Never paste real coordinates, tokens, or hostnames into a report.
 

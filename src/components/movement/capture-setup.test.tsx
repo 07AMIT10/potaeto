@@ -209,6 +209,47 @@ describe('CaptureSetup panel', () => {
     expect(screen.getByRole('button', { name: 'Record a walk' })).toBeEnabled();
   });
 
+  it('re-checks grants when the window regains focus', async () => {
+    const requestPermissions = vi.fn(async () =>
+      perms({ fineLocation: true, coarseLocation: true }),
+    );
+    const bridge = makeBridge({ requestPermissions });
+
+    render(<CaptureSetup native defaultOpen loadBridge={async () => bridge} />);
+
+    await waitFor(() => expect(requestPermissions).toHaveBeenCalledTimes(1));
+
+    fireEvent(window, new Event('focus'));
+
+    await waitFor(() => expect(requestPermissions).toHaveBeenCalledTimes(2));
+  });
+
+  it('re-checks grants when the document becomes visible again', async () => {
+    const requestPermissions = vi.fn(async () =>
+      perms({ fineLocation: true, coarseLocation: true }),
+    );
+    const bridge = makeBridge({ requestPermissions });
+
+    render(<CaptureSetup native defaultOpen loadBridge={async () => bridge} />);
+
+    await waitFor(() => expect(requestPermissions).toHaveBeenCalledTimes(1));
+
+    const descriptor = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+    fireEvent(document, new Event('visibilitychange'));
+
+    await waitFor(() => expect(requestPermissions).toHaveBeenCalledTimes(2));
+
+    if (descriptor) {
+      Object.defineProperty(Document.prototype, 'visibilityState', descriptor);
+    } else {
+      delete (document as unknown as Record<string, unknown>).visibilityState;
+    }
+  });
+
   it('disables Record a walk until location is granted, then starts and stops', async () => {
     const requestPermissions = vi
       .fn()
