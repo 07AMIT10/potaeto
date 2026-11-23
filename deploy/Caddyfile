@@ -16,6 +16,32 @@
 		reverse_proxy 127.0.0.1:8010
 	}
 
+	# Movement map assets live outside the git tree in /opt/potaeto/maps and are
+	# never served through the SPA fallback: a missing tile must be 404, never
+	# index.html. `handle` blocks are mutually exclusive and evaluated in the
+	# order written, so these stay ahead of the catch-all. No `log` directive is
+	# enabled for this site, so tile range requests never reach an access log.
+	#
+	# `uri strip_prefix /map` serves /map/<file> from /opt/potaeto/maps/<file>.
+	# The .pmtiles archive is already compressed, so it is deliberately not in
+	# any `encode` directive (none is enabled here) and its versioned filename
+	# makes the long-lived immutable cache safe.
+	handle /map/*.pmtiles {
+		uri strip_prefix /map
+		root * /opt/potaeto/maps
+		header Content-Type application/vnd.pmtiles
+		header Cache-Control "public, max-age=31536000, immutable"
+		file_server
+	}
+
+	# Style JSON, glyph PBFs, and sprites: short cache, same no-fallback rule.
+	handle /map/* {
+		uri strip_prefix /map
+		root * /opt/potaeto/maps
+		header Cache-Control "public, max-age=3600"
+		file_server
+	}
+
 	# Static Next.js export. Try the exact file, the pretty-URL .html file, a
 	# directory index, then the SPA/PWA shell.
 	handle {
