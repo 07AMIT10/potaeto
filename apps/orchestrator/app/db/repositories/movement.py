@@ -42,7 +42,8 @@ MAX_NOTE_CHARS = 4_000
 MAX_ROUTE_LABEL_CHARS = 300
 MAX_PLACE_NAME_CHARS = 300
 MAX_LIST_LIMIT = 100
-MAX_POINTS_LIMIT = 10_000
+#: Complete/recompute must load a whole session (24 h at 1 Hz is 86 400).
+MAX_POINTS_LIMIT = 100_000
 MAX_RADIUS_M = 100_000
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -515,7 +516,7 @@ class SessionRepo(BaseRepo):
         session_id: str,
         *,
         stride: int = 1,
-        limit: int = 10_000,
+        limit: int = MAX_POINTS_LIMIT,
     ) -> list[Point]:
         """Return a session's samples in seq order, optionally decimated.
 
