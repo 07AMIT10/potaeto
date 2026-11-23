@@ -648,6 +648,7 @@ def test_import_creates_a_recorded_session_and_replays_are_idempotent(
     assert body["raw_sha256"] == hashlib.sha256(data).hexdigest()
     assert second.status_code == 200
     assert second.json()["id"] == body["id"]
+    assert second.json()["status"] == "recorded"
     assert _count_sessions(api_db) == 1
     assert (raw_dir / f"{body['raw_sha256']}.gpx").exists()
 
@@ -752,13 +753,9 @@ def test_delete_removes_raw_bytes_only_when_nobody_shares_them(
     assert not raw_path.exists()
 
 
-def test_import_race_returns_the_row_that_already_owns_the_bytes(
-    client, api_db, auth_headers, monkeypatch, tmp_path
-):
-    _raw_dir(monkeypatch, tmp_path)
-    data = CLEAN_GPX.read_bytes()
-    digest = hashlib.sha256(data).hexdigest()
-    repo = SessionRepo(api_db)
+def _seed_pending_raw_owner(db, digest: str, session_id: str = "act_pending_owner"):
+    """Seed a crashed import: a pending row that already holds the raw sha."""
+    repo = SessionRepo(db)
     repo.create(
         "auth-user",
         kind="walk",
@@ -766,14 +763,31 @@ def test_import_race_returns_the_row_that_already_owns_the_bytes(
         started_at="2024-01-01T00:00:00+00:00",
         ended_at="2024-01-01T00:02:00+00:00",
         tz_offset_min=0,
-        session_id="act_pending_owner",
+        session_id=session_id,
     )
     with repo.write_transaction():
         repo.conn.execute(
             "UPDATE movement_sessions SET raw_sha256 = ?, raw_format = 'gpx' "
             "WHERE id = ?",
-            (digest, "act_pending_owner"),
+            (digest, session_id),
         )
+    return session_id
+
+
+def _row_exists(db, session_id: str) -> bool:
+    row = db.execute(
+        "SELECT 1 FROM movement_sessions WHERE id = ?", (session_id,)
+    ).fetchone()
+    return row is not None
+
+
+def test_import_replaces_a_crashed_pending_import(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    pending_id = _seed_pending_raw_owner(api_db, digest)
 
     response = client.post(
         f"{PREFIX}/import",
@@ -782,8 +796,78 @@ def test_import_race_returns_the_row_that_already_owns_the_bytes(
     )
 
     assert response.status_code == 200
-    assert response.json()["id"] == "act_pending_owner"
+    assert response.json()["id"] != pending_id
+    assert response.json()["status"] == "recorded"
+    assert not _row_exists(api_db, pending_id)
     assert _count_sessions(api_db) == 1
+
+
+def test_import_race_handler_retries_past_a_pending_owner(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    from app.api import movement as movement_api
+
+    _raw_dir(monkeypatch, tmp_path)
+    data = CLEAN_GPX.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    pending_id = _seed_pending_raw_owner(api_db, digest)
+
+    real_lookup = movement_api._session_by_raw_sha
+    missed = {"count": 0}
+
+    def flaky_lookup(db, user_id, value, *, include_pending=False):
+        # Simulate the race window: the pre-import check misses the pending row.
+        if include_pending and missed["count"] == 0:
+            missed["count"] = 1
+            return None
+        return real_lookup(db, user_id, value, include_pending=include_pending)
+
+    monkeypatch.setattr(movement_api, "_session_by_raw_sha", flaky_lookup)
+
+    response = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("clean.gpx", data, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "recorded"
+    assert response.json()["id"] != pending_id
+    assert not _row_exists(api_db, pending_id)
+    assert _count_sessions(api_db) == 1
+
+
+def test_delete_survives_a_raw_unlink_failure(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    _raw_dir(monkeypatch, tmp_path)
+    imported = client.post(
+        f"{PREFIX}/import",
+        files={
+            "file": ("clean.gpx", CLEAN_GPX.read_bytes(), "application/gpx+xml")
+        },
+        headers=auth_headers,
+    )
+    session_id = imported.json()["id"]
+    raw_name = f"{imported.json()['raw_sha256']}.gpx"
+    real_unlink = Path.unlink
+
+    def failing_unlink(self, *args, **kwargs):
+        if self.name == raw_name:
+            raise PermissionError("read-only raw directory")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", failing_unlink)
+
+    assert (
+        client.delete(f"{PREFIX}/sessions/{session_id}", headers=auth_headers).status_code
+        == 204
+    )
+    # The audit row was written before cleanup, so a replay is still a 204.
+    assert (
+        client.delete(f"{PREFIX}/sessions/{session_id}", headers=auth_headers).status_code
+        == 204
+    )
 
 
 def test_import_dedupe_removes_the_losing_import_raw_file(
