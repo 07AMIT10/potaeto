@@ -164,8 +164,9 @@ end uploads. Defaults (tunable after the on-device spike):
    in the Unsure inbox and count in no aggregate.
 3. `recorded` — everything else. Counts immediately.
 
-A tap session is `recorded` when it lasts at least 60 seconds and `discard`
-below that; the owner's explicit intent overrides the automatic quality rules.
+A tap, manual, or imported session uses the explicit-intent rule: `recorded`
+when it lasts at least 60 seconds and `discard` below that; the owner's explicit
+intent overrides the automatic quality rules.
 
 **Tap.** The owner presses start; recording begins immediately at 1 Hz and ends
 on stop. Pause/resume creates events, never gaps in the raw record.
@@ -392,13 +393,16 @@ session columns and laps.
 8. **Splits.** 1 km boundaries by cumulative distance with linear time
    interpolation; final partial split kept. Laps are derived, not user-authored.
 9. **Classification.** `run` when sustained cadence > 150 spm **or** smoothed
-   speed > 2.5 m/s for at least 60 s; `walk` when cadence < 135 and speed
-   < 2.0 m/s; otherwise keep the previous/dominant class. One session has one
-   kind; no interval detection in v1.
+   speed ≥ 2.5 m/s for at least 60 s; `walk` when cadence < 135 and speed
+   < 2.0 m/s; otherwise default to `walk` (v1 simplification; no interval
+   detection). One session has one kind.
 10. **Confidence and outcome.** `confidence = accepted_samples / total_samples`
     (0..1). Apply the capture outcome rule: discard, candidate, or recorded.
     `confidence < 0.6` yields `candidate` for automatic sessions; tap sessions
     are recorded when ≥ 60 s. `status` is written here, not by the API layer.
+    A `discard` outcome is transient and never persisted; the API deletes the
+    pending row. A gap or reboot discovered during normalisation produces a
+    `gps_gap` event that the API persists with the session.
 11. **Place label (server-side, after the pipeline).** A place claims the session
     when at least 2 of the first 3 accepted fixes fall inside its radius; resolve
     overlaps by containment, then nearest centre, then smaller radius. Never
