@@ -20,6 +20,8 @@ dependencies = [
   "pillow>=10.0.0",
   "sherpa-onnx>=2.0.0",
   "sqlite-vec>=0.1.9",
+  "geographiclib>=2.0",
+  "gpxpy>=1.6",
 ]
 
 [project.optional-dependencies]
