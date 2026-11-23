@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 #: Degrees -> integer scaling used by the `lat_e7` / `lon_e7` columns.
@@ -133,6 +133,9 @@ class Derived:
     pipeline_ver: str = "1"
     kind: str | None = None
     status: str | None = None
+    #: Derived laps, rebuilt together with the columns above. Not a database
+    #: field: callers write these through ``SessionRepo.replace_laps``.
+    laps: list[Split] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
