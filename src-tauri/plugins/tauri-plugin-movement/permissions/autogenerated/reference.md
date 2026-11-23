@@ -5,8 +5,9 @@ This permission set configures the movement plugin.
 #### Granted Permissions
 
 It allows the webview to configure, arm, and drive native movement capture on
-Android, read the recorder/permission snapshots, and subscribe to the `state`
-event used by the Movement UI.
+Android, read the recorder/permission snapshots, subscribe to the `state` event
+used by the Movement UI, and open the foreground permission dialog and system
+settings pages the recorder needs.
 
 #### This default permission set includes the following:
 
@@ -19,6 +20,8 @@ event used by the Movement UI.
 - `allow-resume`
 - `allow-get-state`
 - `allow-request-permissions`
+- `allow-request-foreground-permissions`
+- `allow-open-system-settings`
 - `allow-register-listener`
 - `allow-remove-listener`
 
@@ -138,6 +141,32 @@ Denies the get_state command without any pre-configured scope.
 <tr>
 <td>
 
+`movement:allow-open-system-settings`
+
+</td>
+<td>
+
+Enables the open_system_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`movement:deny-open-system-settings`
+
+</td>
+<td>
+
+Denies the open_system_settings command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
 `movement:allow-pause`
 
 </td>
@@ -209,6 +238,32 @@ Enables the remove_listener command without any pre-configured scope.
 <td>
 
 Denies the remove_listener command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`movement:allow-request-foreground-permissions`
+
+</td>
+<td>
+
+Enables the request_foreground_permissions command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`movement:deny-request-foreground-permissions`
+
+</td>
+<td>
+
+Denies the request_foreground_permissions command without any pre-configured scope.
 
 </td>
 </tr>

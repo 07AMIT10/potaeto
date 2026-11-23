@@ -86,7 +86,17 @@ impl<R: Runtime> Movement<R> {
 
     /// Returns the current permission grants; never prompts.
     pub fn request_permissions(&self) -> Result<MovementPermissions> {
-        self.call("requestPermissions", serde_json::json!({}))
+        self.call("getPermissionGrants", serde_json::json!({}))
+    }
+
+    /// Opens the runtime foreground-permission dialog, then reports grants.
+    pub fn request_foreground_permissions(&self) -> Result<MovementPermissions> {
+        self.call("requestForegroundPermissions", serde_json::json!({}))
+    }
+
+    /// Opens a system settings page (`background_location`, `battery`, `app`).
+    pub fn open_system_settings(&self, target: String) -> Result<MovementPermissions> {
+        self.call("openSystemSettings", serde_json::json!({ "target": target }))
     }
 
     /// Registers a JS channel with the Kotlin plugin's listener map.

@@ -12,11 +12,11 @@
          notification prompt and tap-start keeps working. -->
     <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <!-- One service, two phases: health while armed, health|location while a
-         walk is being recorded. The service is declared with the recorder. -->
+         walk is being recorded. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_HEALTH" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
-    <!-- BOOT_COMPLETED re-arms the watcher after a reboot. -->
+    <!-- BOOT_COMPLETED re-arms the watcher after a reboot (Task 14 receiver). -->
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <!-- Location is required in practice but the app must still install and
@@ -24,5 +24,17 @@
     <uses-feature
         android:name="android.hardware.location.gps"
         android:required="false" />
+
+    <application>
+        <!-- Tap-to-start recorder. Tap sessions start as health|location while
+             the app is visible; the armed phase (Task 14) will start with the
+             health type alone. stopWithTask=false keeps a walk alive when the
+             app is swiped away. -->
+        <service
+            android:name="com.potaeto.movement.WalkRecorderService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="health|location" />
+    </application>
 
 </manifest>

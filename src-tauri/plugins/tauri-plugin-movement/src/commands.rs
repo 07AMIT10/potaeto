@@ -95,13 +95,35 @@ pub async fn get_state<R: Runtime>(
 /// Reports the current runtime/background permission grants.
 ///
 /// It never opens a permission dialog: background location needs a separate
-/// settings-page grant, and the interactive flow belongs to the recorder.
+/// settings-page grant, and the interactive flow belongs to the setup panel.
 #[command]
 pub async fn request_permissions<R: Runtime>(
     _app: AppHandle<R>,
     movement: State<'_, Movement<R>>,
 ) -> Result<MovementPermissions> {
     movement.request_permissions()
+}
+
+/// Opens the runtime dialog for activity recognition, notifications, and
+/// fine/coarse location, then reports the grants as they stand immediately.
+#[command]
+pub async fn request_foreground_permissions<R: Runtime>(
+    _app: AppHandle<R>,
+    movement: State<'_, Movement<R>>,
+) -> Result<MovementPermissions> {
+    movement.request_foreground_permissions()
+}
+
+/// Opens a system settings page the app cannot grant itself.
+///
+/// `target` is `background_location`, `battery`, or `app`.
+#[command]
+pub async fn open_system_settings<R: Runtime>(
+    _app: AppHandle<R>,
+    movement: State<'_, Movement<R>>,
+    target: String,
+) -> Result<MovementPermissions> {
+    movement.open_system_settings(target)
 }
 
 /// Used by `addPluginListener('movement', 'state')`.

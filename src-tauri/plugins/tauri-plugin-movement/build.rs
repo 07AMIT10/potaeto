@@ -11,6 +11,8 @@ const COMMANDS: &[&str] = &[
     "resume",
     "get_state",
     "request_permissions",
+    "request_foreground_permissions",
+    "open_system_settings",
     // Used by `addPluginListener('movement', 'state')`; inherited helpers of
     // the Kotlin `Plugin` base class, bridged explicitly like audiobook.
     "register_listener",

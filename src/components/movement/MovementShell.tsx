@@ -13,6 +13,7 @@ import type {
   MovementTrend,
 } from '@/lib/movement/types';
 import { SessionCard, dayLabel } from './SessionCard';
+import { CaptureSetup } from './CaptureSetup';
 import { UnsureInbox } from './UnsureInbox';
 import { WeekStrip } from './WeekStrip';
 
@@ -268,6 +269,8 @@ export function MovementShell() {
           Your private walks and runs. Nothing here counts until it is recorded.
         </p>
       </div>
+
+      <CaptureSetup />
 
       {overviewError && (
         <div className="card p-4 text-center" role="alert">

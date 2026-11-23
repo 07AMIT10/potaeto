@@ -2535,10 +2535,10 @@
           "markdownDescription": "Denies the unminimize command without any pre-configured scope."
         },
         {
-          "description": "This permission set configures the movement plugin.\n\n#### Granted Permissions\n\nIt allows the webview to configure, arm, and drive native movement capture on\nAndroid, read the recorder/permission snapshots, and subscribe to the `state`\nevent used by the Movement UI.\n\n#### This default permission set includes:\n\n- `allow-configure`\n- `allow-arm`\n- `allow-disarm`\n- `allow-start`\n- `allow-stop`\n- `allow-pause`\n- `allow-resume`\n- `allow-get-state`\n- `allow-request-permissions`\n- `allow-register-listener`\n- `allow-remove-listener`",
+          "description": "This permission set configures the movement plugin.\n\n#### Granted Permissions\n\nIt allows the webview to configure, arm, and drive native movement capture on\nAndroid, read the recorder/permission snapshots, subscribe to the `state` event\nused by the Movement UI, and open the foreground permission dialog and system\nsettings pages the recorder needs.\n\n#### This default permission set includes:\n\n- `allow-configure`\n- `allow-arm`\n- `allow-disarm`\n- `allow-start`\n- `allow-stop`\n- `allow-pause`\n- `allow-resume`\n- `allow-get-state`\n- `allow-request-permissions`\n- `allow-request-foreground-permissions`\n- `allow-open-system-settings`\n- `allow-register-listener`\n- `allow-remove-listener`",
           "type": "string",
           "const": "movement:default",
-          "markdownDescription": "This permission set configures the movement plugin.\n\n#### Granted Permissions\n\nIt allows the webview to configure, arm, and drive native movement capture on\nAndroid, read the recorder/permission snapshots, and subscribe to the `state`\nevent used by the Movement UI.\n\n#### This default permission set includes:\n\n- `allow-configure`\n- `allow-arm`\n- `allow-disarm`\n- `allow-start`\n- `allow-stop`\n- `allow-pause`\n- `allow-resume`\n- `allow-get-state`\n- `allow-request-permissions`\n- `allow-register-listener`\n- `allow-remove-listener`"
+          "markdownDescription": "This permission set configures the movement plugin.\n\n#### Granted Permissions\n\nIt allows the webview to configure, arm, and drive native movement capture on\nAndroid, read the recorder/permission snapshots, subscribe to the `state` event\nused by the Movement UI, and open the foreground permission dialog and system\nsettings pages the recorder needs.\n\n#### This default permission set includes:\n\n- `allow-configure`\n- `allow-arm`\n- `allow-disarm`\n- `allow-start`\n- `allow-stop`\n- `allow-pause`\n- `allow-resume`\n- `allow-get-state`\n- `allow-request-permissions`\n- `allow-request-foreground-permissions`\n- `allow-open-system-settings`\n- `allow-register-listener`\n- `allow-remove-listener`"
         },
         {
           "description": "Enables the arm command without any pre-configured scope.",
@@ -2565,6 +2565,12 @@
           "markdownDescription": "Enables the get_state command without any pre-configured scope."
         },
         {
+          "description": "Enables the open_system_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "movement:allow-open-system-settings",
+          "markdownDescription": "Enables the open_system_settings command without any pre-configured scope."
+        },
+        {
           "description": "Enables the pause command without any pre-configured scope.",
           "type": "string",
           "const": "movement:allow-pause",
@@ -2581,6 +2587,12 @@
           "type": "string",
           "const": "movement:allow-remove-listener",
           "markdownDescription": "Enables the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the request_foreground_permissions command without any pre-configured scope.",
+          "type": "string",
+          "const": "movement:allow-request-foreground-permissions",
+          "markdownDescription": "Enables the request_foreground_permissions command without any pre-configured scope."
         },
         {
           "description": "Enables the request_permissions command without any pre-configured scope.",
@@ -2631,6 +2643,12 @@
           "markdownDescription": "Denies the get_state command without any pre-configured scope."
         },
         {
+          "description": "Denies the open_system_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "movement:deny-open-system-settings",
+          "markdownDescription": "Denies the open_system_settings command without any pre-configured scope."
+        },
+        {
           "description": "Denies the pause command without any pre-configured scope.",
           "type": "string",
           "const": "movement:deny-pause",
@@ -2647,6 +2665,12 @@
           "type": "string",
           "const": "movement:deny-remove-listener",
           "markdownDescription": "Denies the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the request_foreground_permissions command without any pre-configured scope.",
+          "type": "string",
+          "const": "movement:deny-request-foreground-permissions",
+          "markdownDescription": "Denies the request_foreground_permissions command without any pre-configured scope."
         },
         {
           "description": "Denies the request_permissions command without any pre-configured scope.",
