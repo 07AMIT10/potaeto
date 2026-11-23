@@ -226,25 +226,31 @@ def test_event_upload_is_idempotent(client, auth_headers):
     session_id = "act_events1"
     _create(client, auth_headers, id=session_id)
     events = [
-        {"seq": 0, "t_ms": BASE_MS, "kind": "pause"},
-        {"seq": 1, "t_ms": BASE_MS + 60_000, "kind": "resume"},
+        {"seq": 0, "t_ms": BASE_MS, "kind": "start"},
+        {"seq": 1, "t_ms": BASE_MS + 30_000, "kind": "pause"},
+        {"seq": 2, "t_ms": BASE_MS + 60_000, "kind": "resume"},
+        {"seq": 3, "t_ms": BASE_MS + 90_000, "kind": "stop"},
+        {"seq": 4, "t_ms": BASE_MS + 90_000, "kind": "auto_start"},
+        {"seq": 5, "t_ms": BASE_MS + 90_000, "kind": "auto_end"},
     ]
 
     first = _upload_events(client, auth_headers, session_id, events)
     assert first.status_code == 200
-    assert first.json() == {"count": 2}
+    assert first.json() == {"count": 6}
 
     replay = _upload_events(client, auth_headers, session_id, events)
     assert replay.json() == {"count": 0}
 
     detail = client.get(f"{PREFIX}/sessions/{session_id}", headers=auth_headers).json()
-    assert [event["kind"] for event in detail["events"]] == ["pause", "resume"]
+    assert [event["kind"] for event in detail["events"]] == [
+        "start", "pause", "resume", "stop", "auto_start", "auto_end"
+    ]
 
     bad = _upload_events(
         client,
         auth_headers,
         session_id,
-        [{"seq": 2, "t_ms": BASE_MS, "kind": "start"}],
+        [{"seq": 6, "t_ms": BASE_MS, "kind": "warmup"}],
     )
     assert bad.status_code == 422
 
