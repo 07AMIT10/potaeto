@@ -332,10 +332,15 @@ def test_history_keeps_long_windows_within_the_maximum(
     assert [point["values"]["temp"] for point in body["points"]] == [20.0]
 
 
-def test_history_reads_through_locked_fetch_all(
+def test_history_memory_database_uses_shared_fetch_all(
     client, auth_headers, api_db: sqlite3.Connection, monkeypatch
 ):
-    """History uses the shared fetch_all helper, not a cursor outside WRITE_LOCK."""
+    """In-memory databases cannot open a second handle, so use ``fetch_all``.
+
+    File-backed cores take the lock-free read-only path (covered in
+    ``test_hardware_history_perf``); this pins the test-only fallback that keeps
+    the in-memory fixture readable.
+    """
     from app.api import hardware as hardware_api
 
     calls: list[str] = []

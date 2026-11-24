@@ -24,6 +24,7 @@ from app.api.auth import router as auth_router
 from app.api.chat import router as chat_router
 from app.api.errors import install_error_handlers
 from app.api.executive import router as executive_router
+from app.api.hardware import HistoryCache
 from app.api.hardware import router as hardware_router
 from app.api.health import router as health_router
 from app.api.jobs import router as jobs_router
@@ -194,6 +195,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.rate_limiter = RateLimiter()
     app.state.telegram_bot = None
     app.state.scheduler = Scheduler(db)
+    app.state.telemetry_history_cache = HistoryCache()
     app.state.job_runner = None
     # "Run now" must work even when the background poll is disabled, so the
     # router can build the same runner on demand.

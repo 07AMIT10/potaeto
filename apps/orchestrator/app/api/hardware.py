@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
+import threading
 import time
+from collections import OrderedDict
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.auth.dependencies import AuthContext, require_device
+from app.db.connection import connect_readonly_db
 from app.db.repositories.base import fetch_all
 from app.hardware.alerts import EnvironmentalAlert, get_alert_manager
 from app.hardware.unified_bridge import get_unified_bridge
@@ -132,6 +139,152 @@ MIN_HISTORY_BUCKET = 5
 #: one decimal place off from the live card (and a step after a flash).
 PRESSURE_KPA_THRESHOLD = 200.0
 PRESSURE_KPA_SCALE = 10.0
+#: The PWA polls every 30 s with a new ``until`` but the same window length,
+#: bucket, and fields. Caching on that key lets two polls share one
+#: aggregation while keeping chart data at most one TTL behind real time.
+HISTORY_CACHE_TTL_SEC = 60.0
+#: An expired entry may still answer while a refresh fails, so a transient
+#: timeout does not blank a chart that was working a minute ago.
+HISTORY_CACHE_STALE_GRACE_SEC = 15 * 60.0
+HISTORY_CACHE_MAX_ENTRIES = 16
+#: Hard cap on one aggregation. A cold 7-day scan measured ~15 s on the
+#: production host; this leaves headroom without letting a wedged read pin a
+#: threadpool worker (and the client) forever.
+HISTORY_QUERY_BUDGET_SEC = 30.0
+
+
+@dataclass(frozen=True)
+class _HistoryCacheEntry:
+    points: tuple[TelemetryHistoryPoint, ...]
+    stored_at: float
+
+
+class HistoryCache:
+    """Small thread-safe TTL cache for bucketed telemetry history.
+
+    Sync endpoints run in FastAPI's threadpool, so two polls can enter at once.
+    The lock only guards the mapping; the aggregation itself never holds it.
+    """
+
+    def __init__(
+        self,
+        ttl_sec: float = HISTORY_CACHE_TTL_SEC,
+        stale_grace_sec: float = HISTORY_CACHE_STALE_GRACE_SEC,
+        max_entries: int = HISTORY_CACHE_MAX_ENTRIES,
+    ) -> None:
+        self.ttl_sec = ttl_sec
+        self.stale_grace_sec = stale_grace_sec
+        self.max_entries = max_entries
+        self._entries: OrderedDict[tuple[Any, ...], _HistoryCacheEntry] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(
+        self, key: tuple[Any, ...], *, fresh: bool = True
+    ) -> _HistoryCacheEntry | None:
+        """Return ``key`` while it is fresh (or within the stale grace)."""
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            age = now - entry.stored_at
+            if age > self.stale_grace_sec:
+                del self._entries[key]
+                return None
+            if fresh and age > self.ttl_sec:
+                return None
+            self._entries.move_to_end(key)
+            return entry
+
+    def put(
+        self, key: tuple[Any, ...], points: Sequence[TelemetryHistoryPoint]
+    ) -> None:
+        with self._lock:
+            self._entries[key] = _HistoryCacheEntry(tuple(points), time.monotonic())
+            self._entries.move_to_end(key)
+            while len(self._entries) > self.max_entries:
+                self._entries.popitem(last=False)
+
+
+def get_history_cache(request: Request) -> HistoryCache:
+    """Return the app's history cache (created by ``create_app``)."""
+    cache = getattr(request.app.state, "telemetry_history_cache", None)
+    if cache is None:
+        cache = HistoryCache()
+        request.app.state.telemetry_history_cache = cache
+    return cache
+
+
+def _history_cache_key(
+    since: float, until: float, bucket: int, fields: Sequence[str]
+) -> tuple[Any, ...]:
+    """Build the cache key for one chart window.
+
+    Live windows (the chart's rolling "now") key on the window *length* so the
+    PWA's 30 s poll reuses the entry after advancing ``until``; historical
+    windows key on their exact bounds so one period's points are never served
+    for another.
+    """
+    window = round(until - since, 3)
+    if until >= time.time() - HISTORY_CACHE_TTL_SEC:
+        return ("live", window, bucket, tuple(fields))
+    return ("exact", round(since, 3), round(until, 3), bucket, tuple(fields))
+
+
+def _history_fetch_rows(
+    db_path: str | Path,
+    shared_conn: sqlite3.Connection,
+    sql: str,
+    params: Sequence[Any],
+) -> list[sqlite3.Row]:
+    """Run the aggregation on a dedicated read-only connection.
+
+    The shared connection's helpers hold ``WRITE_LOCK`` for execute+fetchall, so
+    a multi-second scan would serialize every telemetry INSERT and every
+    ``/v1/health`` probe behind it. WAL readers do not need that lock: this
+    opens a second ``mode=ro`` handle and lets SQLite's progress handler abort
+    the statement once the budget is spent.
+
+    ``:memory:`` databases (tests) cannot be opened by a second connection, so
+    they fall back to the shared handle. A file database never does.
+    """
+    if str(db_path) == ":memory:":
+        return fetch_all(shared_conn, sql, params)
+
+    deadline = time.monotonic() + HISTORY_QUERY_BUDGET_SEC
+    conn = connect_readonly_db(db_path)
+    try:
+
+        def check_budget() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        # Check the clock every ~10k VM instructions: cheap relative to the
+        # json_extract work, and precise enough for a thirty-second budget.
+        conn.set_progress_handler(check_budget, 10_000)
+        return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def _build_history_points(
+    rows: Sequence[sqlite3.Row],
+    aggregations: Sequence[tuple[str, str]],
+) -> list[TelemetryHistoryPoint]:
+    """Convert aggregation rows to chart points, dropping null averages."""
+    points: list[TelemetryHistoryPoint] = []
+    for row in rows:
+        values = {
+            name: round(float(row[name]), 3)
+            for name, _ in aggregations
+            if row[name] is not None
+        }
+        points.append(
+            TelemetryHistoryPoint(
+                t=int(row["bucket_start"]),
+                values=dict(sorted(values.items())),
+            )
+        )
+    return points
 
 
 def _history_numeric_sql(key: str) -> str:
@@ -343,6 +496,12 @@ def get_telemetry_history(
     The window is clamped to :data:`MAX_HISTORY_WINDOW_SEC` and the bucket to
     :data:`MIN_HISTORY_BUCKET`; otherwise ``since=0&bucket=1`` would ask SQLite
     to group millions of buckets.
+
+    The scan runs on its own read-only connection so it never holds
+    ``WRITE_LOCK`` (telemetry writes and ``/v1/health`` stay responsive), and
+    identical/rolling windows are served from a 60 s cache so the PWA's 30 s
+    poll does not re-aggregate every time. Points may therefore trail real time
+    by up to one TTL; ``since``/``until`` still echo the request.
     """
     resolved_until = float(until) if until is not None else time.time()
     resolved_since = float(since) if since is not None else resolved_until - 3600.0
@@ -365,47 +524,60 @@ def get_telemetry_history(
         if (expression := _history_aggregate_sql(name)) is not None
     ]
     if db is not None and aggregations:
-        selected = ", ".join(f'"{name}"' for name, _ in aggregations)
-        grouped = ", ".join(
-            expression + ' AS "' + name + '"' for name, expression in aggregations
+        cache = get_history_cache(request)
+        cache_key = _history_cache_key(
+            resolved_since, resolved_until, resolved_bucket, resolved_fields
         )
-        placeholders = ", ".join("?" for _ in TELEMETRY_EVENT_TYPES)
-        # Group in SQLite and keep only the newest MAX_HISTORY_POINTS buckets;
-        # the outer ORDER BY restores chronological order for the chart.
-        sql = (
-            f"SELECT bucket_start, {selected} FROM ("
-            "SELECT CAST(created_at / ? AS INTEGER) * ? AS bucket_start, "
-            f"{grouped} FROM serial_events "
-            f"WHERE event_type IN ({placeholders}) "
-            "AND json_valid(payload_json) "
-            "AND json_type(payload_json) = 'object' "
-            "AND created_at >= ? AND created_at <= ? "
-            "GROUP BY bucket_start ORDER BY bucket_start DESC LIMIT ?"
-            ") ORDER BY bucket_start ASC"
-        )
-        params: list[Any] = [
-            resolved_bucket,
-            resolved_bucket,
-            *TELEMETRY_EVENT_TYPES,
-            resolved_since,
-            resolved_until,
-            MAX_HISTORY_POINTS,
-        ]
-        # fetch_all executes and consumes under WRITE_LOCK: telemetry writes on
-        # every frame must not reset a cursor that outlives the lock.
-        rows = fetch_all(db, sql, params)
-        for row in rows:
-            values = {
-                name: round(float(row[name]), 3)
-                for name, _ in aggregations
-                if row[name] is not None
-            }
-            points.append(
-                TelemetryHistoryPoint(
-                    t=int(row["bucket_start"]),
-                    values=dict(sorted(values.items())),
-                )
+        entry = cache.get(cache_key)
+        if entry is not None:
+            points = list(entry.points)
+        else:
+            selected = ", ".join(f'"{name}"' for name, _ in aggregations)
+            grouped = ", ".join(
+                expression + ' AS "' + name + '"' for name, expression in aggregations
             )
+            placeholders = ", ".join("?" for _ in TELEMETRY_EVENT_TYPES)
+            # Group in SQLite and keep only the newest MAX_HISTORY_POINTS buckets;
+            # the outer ORDER BY restores chronological order for the chart.
+            sql = (
+                f"SELECT bucket_start, {selected} FROM ("
+                "SELECT CAST(created_at / ? AS INTEGER) * ? AS bucket_start, "
+                f"{grouped} FROM serial_events "
+                f"WHERE event_type IN ({placeholders}) "
+                "AND json_valid(payload_json) "
+                "AND json_type(payload_json) = 'object' "
+                "AND created_at >= ? AND created_at <= ? "
+                "GROUP BY bucket_start ORDER BY bucket_start DESC LIMIT ?"
+                ") ORDER BY bucket_start ASC"
+            )
+            params: list[Any] = [
+                resolved_bucket,
+                resolved_bucket,
+                *TELEMETRY_EVENT_TYPES,
+                resolved_since,
+                resolved_until,
+                MAX_HISTORY_POINTS,
+            ]
+            try:
+                rows = _history_fetch_rows(
+                    request.app.state.settings.db_path, db, sql, params
+                )
+            except (sqlite3.Error, OSError) as exc:
+                # A wedged or interrupted read must not hang the request. Serve
+                # the last window if it is still trustworthy, else fail with the
+                # API's standard envelope and ask the client to retry.
+                logger.warning("telemetry history query failed: %s", exc)
+                stale = cache.get(cache_key, fresh=False)
+                if stale is None:
+                    raise HTTPException(
+                        status_code=503,
+                        detail="telemetry history temporarily unavailable",
+                        headers={"Retry-After": "5"},
+                    ) from exc
+                points = list(stale.points)
+            else:
+                points = _build_history_points(rows, aggregations)
+                cache.put(cache_key, points)
 
     return TelemetryHistoryResponse(
         points=points,

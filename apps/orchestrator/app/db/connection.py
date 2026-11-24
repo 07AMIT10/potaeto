@@ -126,6 +126,30 @@ def connect_db(path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def connect_readonly_db(
+    path: str | Path, *, busy_timeout_ms: int = 5000
+) -> sqlite3.Connection:
+    """Open a second, read-only handle for long analytical reads.
+
+    Long reads must not use the shared connection: :func:`fetch_one` /
+    :func:`fetch_all` hold the process-wide :data:`WRITE_LOCK` for
+    execute+consume, so a multi-second aggregation stalls every telemetry write
+    and every health probe behind it. WAL lets this connection read a
+    consistent snapshot while the single writer keeps committing.
+
+    ``mode=ro`` makes writes fail at the SQLite layer (a reporting path can
+    never mutate data); ``query_only`` pins that for the session and
+    ``busy_timeout`` bounds the wait when a checkpoint or exclusive lock is in
+    progress. Callers own the handle and must close it.
+    """
+    uri = f"{Path(path).expanduser().resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+    return conn
+
+
 def run_migrations(conn: sqlite3.Connection) -> None:
     """Apply every migration that has not been recorded in `schema_version`.
 
