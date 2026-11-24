@@ -317,5 +317,18 @@ describe('MovementShell', () => {
     expect(within(link).getByText('2.0 km')).toBeInTheDocument();
     expect(within(link).getByText('22:00')).toBeInTheDocument();
     expect(within(link).getByText('Riverside Park')).toBeInTheDocument();
+    expect(within(link).getByText(/moving pace/i)).toBeInTheDocument();
+  });
+
+  it('uses neutral copy for a session with no named place', async () => {
+    api.listSessions.mockResolvedValue([
+      session({ id: 'act_u', placeId: null, routeLabel: '' }),
+    ]);
+
+    render(<MovementShell />);
+
+    const link = await screen.findByRole('link', { name: /unnamed place/i });
+    expect(within(link).getByText('Unnamed place')).toBeInTheDocument();
+    expect(screen.queryByText(/no place label/i)).not.toBeInTheDocument();
   });
 });

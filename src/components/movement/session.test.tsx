@@ -57,19 +57,46 @@ vi.mock('pmtiles', () => ({ Protocol: vi.fn(() => ({ tile: vi.fn() })) }));
 // uPlot draws to canvas; keep the constructor and expose the opts so the test
 // can drive the cursor hook the same way a pointer move would.
 const { uplotInstances } = vi.hoisted(() => ({
-  uplotInstances: [] as Array<{ opts: Record<string, any>; data: unknown }>,
+  uplotInstances: [] as Array<{
+    opts: Record<string, any>;
+    data: unknown;
+    over: HTMLDivElement;
+    setCursor: ReturnType<typeof vi.fn>;
+  }>,
 }));
 vi.mock('uplot', () => ({
   default: class MockUPlot {
     opts: Record<string, any>;
     data: unknown;
+    over: HTMLDivElement;
+    setCursor: ReturnType<typeof vi.fn>;
     constructor(opts: Record<string, any>, data: unknown) {
       this.opts = opts;
       this.data = data;
+      this.over = document.createElement('div');
+      this.over.getBoundingClientRect = () => ({
+        left: 0,
+        top: 0,
+        width: 320,
+        height: 200,
+        right: 320,
+        bottom: 200,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      });
+      // Mirror uPlot's nearest-point cursor so a touch test can observe the
+      // same readout a finger would produce on the device.
+      this.setCursor = vi.fn(({ left }: { left: number }) => {
+        const xs = (data as number[][])[0] ?? [];
+        const index = xs.length
+          ? Math.min(xs.length - 1, Math.max(0, Math.round((left / 320) * (xs.length - 1))))
+          : -1;
+        opts.hooks?.setCursor?.[0]?.({ cursor: { idx: index } });
+      });
       uplotInstances.push(this);
     }
     setSize() {}
-    setCursor() {}
     destroy() {}
   },
 }));
@@ -370,7 +397,7 @@ describe('SessionDetail', () => {
     ).not.toBeInTheDocument();
   });
 
-  it('shows No place in the header after clearing the place', async () => {
+  it('shows an unnamed place in the header after clearing the place', async () => {
     api.getSession.mockResolvedValue(detail({ placeId: 'plc_1', place: place() }));
 
     render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
@@ -387,8 +414,36 @@ describe('SessionDetail', () => {
       expect(api.updateSession).toHaveBeenCalledWith('act_1', { placeId: '' });
     });
     expect(
-      await screen.findByRole('heading', { level: 1, name: 'No place' }),
+      await screen.findByRole('heading', { level: 1, name: 'Unnamed place' }),
     ).toBeInTheDocument();
+  });
+
+  it('offers a name-this-place call to action that focuses the picker', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Unnamed place' }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText('No place label')).not.toBeInTheDocument();
+
+    const cta = screen.getByRole('button', { name: /name this place/i });
+    fireEvent.click(cta);
+
+    expect(screen.getByLabelText(/new place name/i)).toHaveFocus();
+    expect(document.getElementById('session-place-picker')).toBeInTheDocument();
+  });
+
+  it('hides the name-this-place call to action once a place is set', async () => {
+    api.getSession.mockResolvedValue(detail({ placeId: 'plc_1', place: place() }));
+
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'Riverside Park' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /name this place/i }),
+    ).not.toBeInTheDocument();
   });
 
   it('moves the map cursor when the chart cursor changes', async () => {
@@ -426,6 +481,45 @@ describe('SessionChart', () => {
     });
 
     expect(onCursor).toHaveBeenCalledWith(2);
+  });
+
+  it('tracks a touch swipe without drag-zoom and reports the nearest sample', () => {
+    const onCursor = vi.fn();
+    render(
+      <SessionChart samples={samples()} cursorIndex={null} onCursor={onCursor} />,
+    );
+
+    const plot = uplotInstances.at(-1);
+    expect(plot).toBeTruthy();
+    expect(plot!.opts.cursor.drag).toEqual({ x: false, y: false });
+    expect(plot!.opts.cursor.points.show).toBe(true);
+
+    fireEvent.touchStart(plot!.over, {
+      touches: [{ clientX: 160, clientY: 100 }],
+    });
+
+    expect(plot!.setCursor).toHaveBeenCalledWith(
+      expect.objectContaining({ left: 160 }),
+    );
+    expect(onCursor).toHaveBeenCalledWith(1);
+  });
+
+  it('moves the detail readout from a touch swipe over the chart', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+
+    await screen.findByTestId('session-chart');
+    const plot = uplotInstances.at(-1);
+    expect(plot).toBeTruthy();
+
+    fireEvent.touchStart(plot!.over, {
+      touches: [{ clientX: 160, clientY: 100 }],
+    });
+    await act(async () => {
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+    });
+
+    expect(screen.getByTestId('chart-cursor')).toHaveTextContent('At 1:00');
+    expect(screen.getByTestId('map-cursor')).toBeInTheDocument();
   });
 });
 

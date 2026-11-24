@@ -51,7 +51,7 @@ export interface SessionCardProps {
  */
 export function SessionCard({ session, placeName, actions }: SessionCardProps) {
   const date = localDate(session.startedAt, session.tzOffsetMin);
-  const title = placeName || session.routeLabel || 'No place label';
+  const title = placeName || session.routeLabel || 'Unnamed place';
   const href = `/movement/session?id=${encodeURIComponent(session.id)}`;
 
   return (
@@ -88,7 +88,7 @@ export function SessionCard({ session, placeName, actions }: SessionCardProps) {
           </div>
           <div className="min-w-0">
             <dt className="text-[10px] uppercase tracking-wide text-[var(--muted)]">
-              Duration
+              Elapsed
             </dt>
             <dd className="mt-0.5 font-semibold text-[var(--foreground)]">
               {duration(session.durationS)}
@@ -96,7 +96,7 @@ export function SessionCard({ session, placeName, actions }: SessionCardProps) {
           </div>
           <div className="min-w-0">
             <dt className="text-[10px] uppercase tracking-wide text-[var(--muted)]">
-              Pace
+              Moving pace
             </dt>
             <dd className="mt-0.5 font-semibold text-[var(--foreground)]">
               {pace(session.avgPaceSecKm)}

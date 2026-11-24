@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, type FormEvent } from 'react';
+import { useState, type FormEvent, type Ref } from 'react';
 import type { MovementPlace } from '@/lib/movement/types';
 
 export interface PlacePickerStart {
@@ -16,6 +16,11 @@ export interface PlacePickerProps {
   busy?: boolean;
   onSelect: (placeId: string) => void;
   onCreate: (name: string) => void | Promise<void>;
+  /** Anchor for the "Name this place" call to action on the detail page. */
+  id?: string;
+  pickerRef?: Ref<HTMLDivElement>;
+  /** The create-from-start name field, focused by the call to action. */
+  nameInputRef?: Ref<HTMLInputElement>;
 }
 
 /**
@@ -29,6 +34,9 @@ export function PlacePicker({
   busy = false,
   onSelect,
   onCreate,
+  id,
+  pickerRef,
+  nameInputRef,
 }: PlacePickerProps) {
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -47,7 +55,7 @@ export function PlacePicker({
   }
 
   return (
-    <div className="mt-3 space-y-4">
+    <div id={id} ref={pickerRef} className="mt-3 space-y-4">
       <div>
         <label
           htmlFor="session-place"
@@ -60,7 +68,7 @@ export function PlacePicker({
           value={value ?? ''}
           disabled={busy}
           onChange={(event) => onSelect(event.target.value)}
-          className="input mt-1 min-h-11"
+          className="input-field mt-1 min-h-11"
         >
           <option value="">No place</option>
           {places.map((place) => (
@@ -81,12 +89,13 @@ export function PlacePicker({
         <div className="flex flex-wrap gap-2">
           <input
             id="new-place-name"
+            ref={nameInputRef}
             value={name}
             maxLength={80}
             disabled={busy || creating}
             onChange={(event) => setName(event.target.value)}
             placeholder="e.g. Lake loop"
-            className="input min-h-11 min-w-0 flex-1"
+            className="input-field min-h-11 min-w-0 flex-1"
           />
           <button
             type="submit"

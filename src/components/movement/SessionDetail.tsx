@@ -160,6 +160,16 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
 
   const requestRef = useRef(0);
   const cursorFrameRef = useRef(0);
+  const placePickerRef = useRef<HTMLDivElement | null>(null);
+  const placeNameRef = useRef<HTMLInputElement | null>(null);
+
+  const focusPlacePicker = useCallback(() => {
+    const picker = placePickerRef.current;
+    if (picker && typeof picker.scrollIntoView === 'function') {
+      picker.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    placeNameRef.current?.focus({ preventScroll: true });
+  }, []);
 
   // Pointer moves arrive far faster than React needs to re-render the whole
   // detail tree, so coalesce chart cursor updates to one per animation frame.
@@ -258,7 +268,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
               events: previous.events,
               // Keep the resolved place only when it still belongs to the
               // session; otherwise let the places lookup resolve the new id
-              // (or show "No place" after clearing).
+              // (or show "Unnamed place" after clearing).
               place:
                 previous.place && previous.placeId === updated.placeId
                   ? previous.place
@@ -422,7 +432,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
 
   const date = localDate(session.startedAt, session.tzOffsetMin);
   const isRun = session.kind === 'run';
-  const title = place?.name || session.routeLabel || 'No place';
+  const title = place?.name || session.routeLabel || 'Unnamed place';
 
   return (
     <div className="space-y-4 sm:space-y-5">
@@ -448,6 +458,16 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
         <h1 className="mt-2 break-words text-2xl font-bold tracking-tight text-[var(--foreground)]">
           {title}
         </h1>
+
+        {!session.placeId && (
+          <button
+            type="button"
+            className="btn-primary mt-3 min-h-11 px-4 py-2 text-xs"
+            onClick={focusPlacePicker}
+          >
+            Name this place
+          </button>
+        )}
 
         <dl
           data-testid="session-stats"
@@ -487,7 +507,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
           </div>
           <div className="min-w-0">
             <dt className="text-[10px] uppercase tracking-wide text-[var(--muted)]">
-              Pace
+              Moving pace
             </dt>
             <dd
               data-testid={isRun ? 'primary-pace' : 'secondary-pace'}
@@ -567,7 +587,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
             rows={3}
             disabled={busy}
             onChange={(event) => setNote(event.target.value)}
-            className="input mt-1 min-h-24 resize-y"
+            className="input-field mt-1 min-h-24 resize-y"
             placeholder="How did it feel?"
           />
           <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
@@ -601,7 +621,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
               disabled={busy}
               onChange={(event) => setRouteLabel(event.target.value)}
               placeholder="e.g. Morning loop"
-              className="input min-h-11 min-w-0 flex-1"
+              className="input-field min-h-11 min-w-0 flex-1"
             />
             <button
               type="button"
@@ -617,6 +637,9 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
         <div className="mt-4">
           <h3 className="text-sm font-semibold text-[var(--foreground)]">Place</h3>
           <PlacePicker
+            id="session-place-picker"
+            pickerRef={placePickerRef}
+            nameInputRef={placeNameRef}
             places={places}
             value={session.placeId}
             start={start}
