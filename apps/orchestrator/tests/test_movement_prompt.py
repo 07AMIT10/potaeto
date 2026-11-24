@@ -16,6 +16,9 @@ def test_movement_instruction_is_included_with_the_route_tool():
     assert "medical" in MOVEMENT_INSTRUCTION
     assert "training" in MOVEMENT_INSTRUCTION
     assert "two or three short sentences" in MOVEMENT_INSTRUCTION
+    assert "Never print a route card's href or URL" in MOVEMENT_INSTRUCTION
+    assert "moving time" in MOVEMENT_INSTRUCTION
+    assert "elapsed" in MOVEMENT_INSTRUCTION
 
 
 def test_movement_instruction_is_absent_for_other_tool_sets():
