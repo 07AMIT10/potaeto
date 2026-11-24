@@ -1,10 +1,16 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
-import { Map as MapLibreMap, addProtocol, type GeoJSONSource } from 'maplibre-gl';
+import {
+  Map as MapLibreMap,
+  addProtocol,
+  type GeoJSONSource,
+  type StyleSpecification,
+} from 'maplibre-gl';
 import { Protocol } from 'pmtiles';
 import 'maplibre-gl/dist/maplibre-gl.css';
 import type { MovementRoute, MovementSample } from '@/lib/movement/types';
+import type { MapStyleSpec } from './mapStyle';
 
 /**
  * PMTiles support is a MapLibre protocol, which is global and must only be
@@ -72,7 +78,8 @@ function cursorCollection(
 
 export interface MovementMapCanvasProps {
   route: MovementRoute | null;
-  styleUrl: string;
+  /** The fetched style, already normalized to absolute core-origin assets. */
+  style: MapStyleSpec;
   samples: MovementSample[];
   cursorIndex: number | null;
   /** Called when WebGL2 or the style is unavailable, so the page can fall back. */
@@ -88,7 +95,7 @@ export interface MovementMapCanvasProps {
  */
 export default function MovementMapCanvas({
   route,
-  styleUrl,
+  style,
   samples,
   cursorIndex,
   onUnavailable,
@@ -116,7 +123,7 @@ export default function MovementMapCanvas({
     try {
       map = new MapLibreMap({
         container,
-        style: styleUrl,
+        style: style as unknown as StyleSpecification,
         center: [0, 0],
         zoom: 2,
         attributionControl: false,
@@ -226,7 +233,7 @@ export default function MovementMapCanvas({
     // The map is created once per style; route data is applied on load and
     // refreshed by the cursor/source effect below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [styleUrl]);
+  }, [style]);
 
   useEffect(() => {
     latestCursorRef.current = { cursorIndex, samples };
