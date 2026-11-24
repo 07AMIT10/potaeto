@@ -31,6 +31,36 @@ def fake_bridge(monkeypatch):
     return install
 
 
+def test_live_is_public_and_never_touches_the_database(client, monkeypatch):
+    """/v1/live answers even when the database is unusable.
+
+    The watchdog's budget is 5 s, and /v1/health probes SQLite. Liveness must
+    not inherit that dependency, or a slow read still looks like "down".
+    """
+    from app.api import health as live_module
+
+    class Bomb:
+        def __getattr__(self, name):
+            raise AssertionError(f"/v1/live touched the database: .{name}")
+
+        def __bool__(self):
+            raise AssertionError("/v1/live touched the database")
+
+    def exploding_fetch(*args, **kwargs):
+        raise AssertionError("/v1/live touched the database")
+
+    monkeypatch.setattr(live_module, "fetch_one", exploding_fetch)
+    client.app.state.db = Bomb()
+
+    res = client.get("/v1/live")
+
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"] == "ok"
+    assert body["version"]
+    assert body["uptime_sec"] >= 0
+
+
 def test_shallow_health_keeps_db_only_shape(client):
     res = client.get("/v1/health")
 
