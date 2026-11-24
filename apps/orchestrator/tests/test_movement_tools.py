@@ -547,7 +547,25 @@ def test_route_returns_a_card_and_never_coordinates(seeded):
     assert card["title"] == "morning loop"
     assert card["href"] == "/movement/session?id=act_route"
     assert "km" in card["subtitle"]
+    assert "moving" in card["subtitle"]
     assert not {"lat", "lon", "points", "samples"} & _keys(result)
+
+
+def test_card_labels_moving_and_elapsed_time(seeded):
+    _seed(seeded, "act_card", moving_s=300, duration_s=540)
+
+    [card] = MovementTools(seeded).movement_route("u1", "act_card")["cards"]
+
+    assert card["subtitle"].endswith("5 min moving · 9 min elapsed")
+
+
+def test_card_omits_elapsed_when_it_matches_moving(seeded):
+    _seed(seeded, "act_card_even", moving_s=300, duration_s=310)
+
+    [card] = MovementTools(seeded).movement_route("u1", "act_card_even")["cards"]
+
+    assert card["subtitle"].endswith("5 min moving")
+    assert "elapsed" not in card["subtitle"]
 
 
 def test_route_rejects_a_foreign_or_pending_id(seeded):

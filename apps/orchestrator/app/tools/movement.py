@@ -275,10 +275,14 @@ def _card(session: Session, place_name: str | None) -> dict[str, Any]:
     """Build the chat card reference for one activity (no map data)."""
     title = place_name or session.route_label or _kind_word(session.kind)
     day = _parse(session.started_at).date().isoformat()
-    subtitle = (
-        f"{day} · {_distance_text(session.distance_m)} · "
-        f"{_duration_text(session.moving_s)}"
-    )
+    parts = [
+        day,
+        _distance_text(session.distance_m),
+        f"{_duration_text(session.moving_s)} moving",
+    ]
+    if round(session.duration_s / 60) > round(session.moving_s / 60):
+        parts.append(f"{_duration_text(session.duration_s)} elapsed")
+    subtitle = " · ".join(parts)
     return {
         "type": "movement_route",
         "activityId": session.id,
