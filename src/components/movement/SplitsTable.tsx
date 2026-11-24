@@ -9,8 +9,8 @@ export interface SplitsTableProps {
 }
 
 /**
- * Derived 1 km splits. Pace is a split average, never a raw per-second value;
- * it is emphasised for runs and secondary for walks.
+ * Derived 1 km splits. Duration and pace are elapsed-time values from the
+ * pipeline's split boundaries; the header carries the moving-time pace.
  */
 export function SplitsTable({ laps, kind }: SplitsTableProps) {
   return (
@@ -33,10 +33,10 @@ export function SplitsTable({ laps, kind }: SplitsTableProps) {
                   Distance
                 </th>
                 <th scope="col" className="py-1.5 pr-2 font-semibold">
-                  Time
+                  Elapsed
                 </th>
                 <th scope="col" className="py-1.5 font-semibold">
-                  Pace
+                  Elapsed pace
                 </th>
               </tr>
             </thead>

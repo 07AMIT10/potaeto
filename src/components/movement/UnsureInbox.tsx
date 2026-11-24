@@ -41,7 +41,7 @@ export function UnsureInbox({
           const title =
             (session.placeId ? placeNames[session.placeId] : null) ||
             session.routeLabel ||
-            'No place label';
+            'Unnamed place';
           const href = `/movement/session?id=${encodeURIComponent(session.id)}`;
           const busy = busyId === session.id;
 

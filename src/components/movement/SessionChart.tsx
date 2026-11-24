@@ -57,8 +57,8 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
       height: CHART_HEIGHT,
       legend: { show: false },
       cursor: {
-        points: { size: 6 },
-        drag: { x: true, y: false },
+        drag: { x: false, y: false },
+        points: { show: true, size: 6 },
       },
       scales: {
         x: { time: false },
@@ -78,7 +78,7 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
           stroke: COLOR_MUTED,
           grid: { stroke: 'rgba(138, 128, 120, 0.18)' },
           ticks: { stroke: 'rgba(138, 128, 120, 0.3)' },
-          size: 48,
+          size: 60,
           values: (_self, values) => values.map((value) => `${value.toFixed(0)} km/h`),
         },
         {
@@ -87,7 +87,7 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
           stroke: COLOR_MUTED,
           grid: { stroke: 'rgba(138, 128, 120, 0.08)' },
           ticks: { stroke: 'rgba(138, 128, 120, 0.3)' },
-          size: 44,
+          size: 56,
           values: (_self, values) => values.map((value) => `${value.toFixed(0)} m`),
         },
       ],
@@ -131,7 +131,27 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
     );
     setPlot(nextPlot);
 
+    // uPlot's cursor is mouse-driven, and a touch drag over a canvas otherwise
+    // scrolls the page without moving the crosshair. Track the finger directly
+    // so a swipe reads out the route; drag-zoom is disabled above.
+    const over = nextPlot.over;
+    const moveToTouch = (event: TouchEvent) => {
+      const touch = event.touches[0] ?? event.changedTouches[0];
+      if (!touch) return;
+      const rect = over.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const left = Math.min(Math.max(touch.clientX - rect.left, 0), rect.width);
+      const top = Math.min(Math.max(touch.clientY - rect.top, 0), rect.height);
+      nextPlot.setCursor({ left, top });
+      event.preventDefault();
+    };
+    over.style.touchAction = 'none';
+    over.addEventListener('touchstart', moveToTouch, { passive: false });
+    over.addEventListener('touchmove', moveToTouch, { passive: false });
+
     return () => {
+      over.removeEventListener('touchstart', moveToTouch);
+      over.removeEventListener('touchmove', moveToTouch);
       nextPlot.destroy();
       setPlot(null);
     };
