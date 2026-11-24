@@ -1,4 +1,7 @@
 import asyncio
+import sqlite3
+
+import pytest
 
 from app.db.connection import connect_db, run_migrations
 
@@ -8,6 +11,44 @@ def test_pragmas(tmp_path):
     assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+
+
+def test_readonly_connection_reads_wal_and_rejects_writes(tmp_path):
+    """Reporting reads get their own handle: WAL-visible, never writable."""
+    from app.db.connection import connect_readonly_db
+
+    path = tmp_path / "readonly.db"
+    writer = connect_db(path)
+    run_migrations(writer)
+    writer.execute(
+        "INSERT INTO serial_events (event_type, payload_json, created_at) "
+        "VALUES ('telemetry', '{}', 1.0)"
+    )
+    writer.commit()
+
+    reader = connect_readonly_db(path)
+    try:
+        assert reader.execute("PRAGMA query_only").fetchone()[0] == 1
+        assert reader.execute("SELECT COUNT(*) FROM serial_events").fetchone()[0] == 1
+
+        with pytest.raises(sqlite3.OperationalError):
+            reader.execute(
+                "INSERT INTO serial_events (event_type, payload_json, created_at) "
+                "VALUES ('telemetry', '{}', 2.0)"
+            )
+
+        # The single writer keeps committing while the reader is open, and the
+        # reader's next statement sees the new snapshot.
+        writer.execute(
+            "INSERT INTO serial_events (event_type, payload_json, created_at) "
+            "VALUES ('telemetry', '{}', 3.0)"
+        )
+        writer.commit()
+        assert reader.execute("SELECT COUNT(*) FROM serial_events").fetchone()[0] == 2
+    finally:
+        reader.close()
+        writer.close()
+
 
 def test_migrations_are_idempotent(db):
     run_migrations(db)
