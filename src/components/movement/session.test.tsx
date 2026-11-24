@@ -23,8 +23,9 @@ vi.mock('@/components/providers/CoreProvider', () => ({ useCore: vi.fn() }));
 // wrapper is a separate client-only chunk, but a style still loads it, so the
 // module itself is mocked. No MapLibre internals are asserted beyond the style
 // object handed to the constructor.
-const { mapInstances } = vi.hoisted(() => ({
+const { mapInstances, setWorkerUrl } = vi.hoisted(() => ({
   mapInstances: [] as Array<Record<string, any>>,
+  setWorkerUrl: vi.fn(),
 }));
 
 vi.mock('maplibre-gl', () => {
@@ -44,10 +45,11 @@ vi.mock('maplibre-gl', () => {
   const AttributionControl = vi.fn();
   const addProtocol = vi.fn();
   return {
-    default: { Map, AttributionControl, addProtocol },
+    default: { Map, AttributionControl, addProtocol, setWorkerUrl },
     Map,
     AttributionControl,
     addProtocol,
+    setWorkerUrl,
   };
 });
 vi.mock('pmtiles', () => ({ Protocol: vi.fn(() => ({ tile: vi.fn() })) }));
@@ -498,6 +500,7 @@ describe('MovementMap', () => {
     );
 
     await waitFor(() => expect(MapLibreMap).toHaveBeenCalled());
+    expect(setWorkerUrl).toHaveBeenCalledWith('/maplibre/maplibre-gl-worker.js');
     expect(fetchMock.mock.calls[0][0]).toBe(`${CORE}/map/style.json`);
 
     const mapMock = MapLibreMap as unknown as ReturnType<typeof vi.fn>;
