@@ -84,6 +84,10 @@ export function CoreProvider({ children }: { children: ReactNode }) {
       // cached conversation even if flush/pull below fails.
       await db.saveAgent(agent);
       await db.saveConversationId(conversation.id);
+      // The shell only needs the agent + conversation. Render it now; the
+      // flush/pull reconciliation can take two more WAN round trips and must
+      // not hold the chat behind a spinner.
+      setBooted(true);
       await sync.flush();
       await sync.pull();
       setSyncVersion((v) => v + 1);

@@ -123,6 +123,31 @@ describe('CoreProvider', () => {
     cached.close();
   });
 
+  it('boots the UI before the sync flush/pull round trips finish', async () => {
+    let releasePush: (value: unknown) => void = () => {};
+    const pushGate = new Promise<unknown>((resolve) => {
+      releasePush = resolve;
+    });
+    mocks.getPrimaryAgent.mockResolvedValue(AGENT);
+    mocks.getConversation.mockResolvedValue({ id: 'c1', entityId: 'e_potaeto' });
+    mocks.push.mockReturnValue(pushGate);
+    mocks.sync.mockResolvedValue({ changes: [], nextSeq: 0, hasMore: false });
+
+    render(
+      <CoreProvider>
+        <Probe />
+      </CoreProvider>,
+    );
+
+    // The agent + conversation are already persisted, so the shell must render
+    // without waiting for two more WAN round trips (flush + pull).
+    await waitFor(() => expect(screen.getByTestId('booted')).toHaveTextContent('yes'));
+    expect(screen.getByTestId('conversation')).toHaveTextContent('c1');
+
+    releasePush([]);
+    await waitFor(() => expect(mocks.sync).toHaveBeenCalled());
+  });
+
   it('hydrates the cached agent and conversation when boot fails offline', async () => {
     const seed = new LocalDb('potaeto');
     await seed.saveAgent(AGENT);
