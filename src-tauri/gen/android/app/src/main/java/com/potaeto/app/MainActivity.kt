@@ -20,6 +20,9 @@ class MainActivity : TauriActivity() {
    */
   private var pendingStop: Runnable? = null
 
+  /** Pending relaunch-recovery check posted by [onResume]. */
+  private var pendingWebviewCheck: Runnable? = null
+
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
     RendererRecovery.attach(this)
@@ -44,6 +47,7 @@ class MainActivity : TauriActivity() {
     // onCreate/startForeground, and stopping it then re-arms the platform's
     // ForegroundServiceDidNotStartInTimeException. onPause cancels this.
     scheduleStop()
+    scheduleWebviewCheck()
   }
 
   override fun onPause() {
@@ -73,6 +77,7 @@ class MainActivity : TauriActivity() {
 
   override fun onDestroy() {
     cancelPendingStop()
+    cancelWebviewCheck()
     val recreating = isChangingConfigurations
     super.onDestroy() // Wry/Tao hooks run here; state is kept while recreating
     if (!recreating) RendererRecovery.onActivityDestroyed()
@@ -94,8 +99,44 @@ class MainActivity : TauriActivity() {
     pendingStop = null
   }
 
+  /**
+   * Recovers from a surviving-process relaunch (tauri-apps/tauri#15671).
+   *
+   * Swiping the task away destroys the Activity while the movement foreground
+   * service keeps the process alive. The relaunched Activity gets a new
+   * `WindowId` that Wry knows nothing about, so tao's per-window resume event
+   * is dropped before it can reach `RunEvent::Resumed`; the app-level event
+   * only fires from a `StartCause::Poll` that never happens here. The resumed
+   * Activity therefore has an empty content view and the Rust-side rebuild
+   * cannot fire on its own, so ask Rust for it over JNI.
+   *
+   * The check is delayed and skipped once a WebView is attached: a cold start
+   * reaches [onResume] before Wry has added its WebView, and Rust also ignores
+   * the request while any window exists.
+   */
+  private fun scheduleWebviewCheck() {
+    cancelWebviewCheck()
+    if (webView != null) return
+    val check = Runnable {
+      pendingWebviewCheck = null
+      if (webView == null && !isFinishing && !isDestroyed) {
+        WebviewRecoveryBridge.nativeEnsureWebview()
+      }
+    }
+    pendingWebviewCheck = check
+    mainHandler.postDelayed(check, WEBVIEW_CHECK_DELAY_MS)
+  }
+
+  private fun cancelWebviewCheck() {
+    pendingWebviewCheck?.let { mainHandler.removeCallbacks(it) }
+    pendingWebviewCheck = null
+  }
+
   private companion object {
     /** Long enough for a just-requested service start to reach `onCreate`. */
     const val STOP_DELAY_MS = 1_000L
+
+    /** Long enough for Wry to attach its WebView during a normal cold start. */
+    const val WEBVIEW_CHECK_DELAY_MS = 1_500L
   }
 }
