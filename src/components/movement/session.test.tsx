@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { Map as MapLibreMap } from 'maplibre-gl';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CoreError } from '@/lib/core/client';
 import type {
@@ -19,18 +20,36 @@ vi.mock('@/lib/movement/api', () => ({ MovementApi: vi.fn() }));
 vi.mock('@/components/providers/CoreProvider', () => ({ useCore: vi.fn() }));
 
 // MapLibre GL v6 is ESM-only and needs WebGL2; jsdom can do neither. The map
-// wrapper is a separate client-only chunk, but a style URL still loads it, so
-// the module itself is mocked. No MapLibre internals are asserted.
-vi.mock('maplibre-gl', () => ({
-  default: {
-    Map: vi.fn(),
-    AttributionControl: vi.fn(),
-    addProtocol: vi.fn(),
-  },
-  Map: vi.fn(),
-  AttributionControl: vi.fn(),
-  addProtocol: vi.fn(),
+// wrapper is a separate client-only chunk, but a style still loads it, so the
+// module itself is mocked. No MapLibre internals are asserted beyond the style
+// object handed to the constructor.
+const { mapInstances } = vi.hoisted(() => ({
+  mapInstances: [] as Array<Record<string, any>>,
 }));
+
+vi.mock('maplibre-gl', () => {
+  const Map = vi.fn(function (this: unknown, options: unknown) {
+    const instance = {
+      options,
+      on: vi.fn(),
+      addSource: vi.fn(),
+      addLayer: vi.fn(),
+      getSource: vi.fn(),
+      fitBounds: vi.fn(),
+      remove: vi.fn(),
+    };
+    mapInstances.push(instance);
+    return instance;
+  });
+  const AttributionControl = vi.fn();
+  const addProtocol = vi.fn();
+  return {
+    default: { Map, AttributionControl, addProtocol },
+    Map,
+    AttributionControl,
+    addProtocol,
+  };
+});
 vi.mock('pmtiles', () => ({ Protocol: vi.fn(() => ({ tile: vi.fn() })) }));
 
 // uPlot draws to canvas; keep the constructor and expose the opts so the test
@@ -159,6 +178,7 @@ const api = {
 
 beforeEach(() => {
   uplotInstances.length = 0;
+  mapInstances.length = 0;
   Object.values(api).forEach((mock) => mock.mockReset());
 
   api.getSession.mockResolvedValue(detail());
@@ -188,7 +208,10 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   vi.clearAllMocks();
+  localStorage.clear();
 });
 
 describe('SessionDetail', () => {
@@ -405,6 +428,44 @@ describe('SessionChart', () => {
 });
 
 describe('MovementMap', () => {
+  const CORE = 'http://192.0.2.10:8010';
+
+  const coreStyle = () => ({
+    version: 8,
+    glyphs: '/map/glyphs/{fontstack}/{range}.pbf',
+    sprite: '/map/sprites/light',
+    sources: {
+      movement: {
+        type: 'vector',
+        url: 'pmtiles:///map/region-20261123.pmtiles',
+      },
+    },
+    layers: [{ id: 'background', type: 'background' }],
+  });
+
+  function styleResponse(
+    body: string,
+    init: { status?: number; contentType?: string } = {},
+  ) {
+    const status = init.status ?? 200;
+    const contentType = init.contentType ?? 'application/json';
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      headers: {
+        get: (name: string) => (name === 'content-type' ? contentType : null),
+      },
+      text: async () => body,
+    } as unknown as Response;
+  }
+
+  function enableWebGL2() {
+    vi.stubGlobal('WebGL2RenderingContext', class WebGL2RenderingContext {});
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+      {} as never,
+    );
+  }
+
   it('never leaves a blank card when the route is missing', () => {
     render(
       <MovementMap
@@ -417,5 +478,106 @@ describe('MovementMap', () => {
 
     expect(screen.getByTestId('route-fallback')).toBeInTheDocument();
     expect(screen.getByText(/route unavailable/i)).toBeInTheDocument();
+  });
+
+  it('fetches the style from the core origin and passes absolute assets to MapLibre', async () => {
+    enableWebGL2();
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(styleResponse(JSON.stringify(coreStyle())));
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MovementMap
+        route={route()}
+        styleUrl="/map/style.json"
+        coreBaseUrl={CORE}
+        samples={samples()}
+        cursorIndex={null}
+      />,
+    );
+
+    await waitFor(() => expect(MapLibreMap).toHaveBeenCalled());
+    expect(fetchMock.mock.calls[0][0]).toBe(`${CORE}/map/style.json`);
+
+    const mapMock = MapLibreMap as unknown as ReturnType<typeof vi.fn>;
+    const options = mapMock.mock.calls.at(-1)?.[0] as {
+      style: {
+        glyphs: string;
+        sprite: string;
+        sources: Record<string, { url: string }>;
+      };
+    };
+    expect(options.style.sources.movement.url).toBe(
+      `pmtiles://${CORE}/map/region-20261123.pmtiles`,
+    );
+    expect(options.style.glyphs).toBe(
+      `${CORE}/map/glyphs/{fontstack}/{range}.pbf`,
+    );
+    expect(options.style.sprite).toBe(`${CORE}/map/sprites/light`);
+    expect(screen.queryByTestId('route-fallback')).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ['a 404', styleResponse('<html>missing</html>', { status: 404, contentType: 'text/html' })],
+    ['an HTML SPA fallback', styleResponse('<html>app</html>', { contentType: 'text/html' })],
+    ['invalid JSON', styleResponse('not json')],
+  ])('keeps the plain-grid fallback when the style is %s', async (_label, response) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response));
+
+    render(
+      <MovementMap
+        route={route()}
+        styleUrl="/map/style.json"
+        coreBaseUrl={CORE}
+        samples={samples()}
+        cursorIndex={null}
+      />,
+    );
+
+    expect(await screen.findByTestId('route-fallback')).toBeInTheDocument();
+    expect(screen.getByText(/basemap unavailable/i)).toBeInTheDocument();
+    expect(screen.getByTestId('route-line')).toBeInTheDocument();
+  });
+
+  it('uses whatever core origin it is given, with no host baked in', async () => {
+    const other = 'http://198.51.100.7:9000';
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(styleResponse(JSON.stringify(coreStyle())));
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MovementMap
+        route={route()}
+        styleUrl="/map/style.json"
+        coreBaseUrl={other}
+        samples={samples()}
+        cursorIndex={null}
+      />,
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(fetchMock.mock.calls[0][0]).toBe(`${other}/map/style.json`);
+  });
+
+  it('resolves through the persisted core URL when no base is passed', async () => {
+    localStorage.setItem('potaeto_core_url', `${CORE}/`);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValue(styleResponse(JSON.stringify(coreStyle())));
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(
+      <MovementMap
+        route={route()}
+        styleUrl="/map/style.json"
+        samples={samples()}
+        cursorIndex={null}
+      />,
+    );
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(fetchMock.mock.calls[0][0]).toBe(`${CORE}/map/style.json`);
   });
 });

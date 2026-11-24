@@ -136,7 +136,7 @@ export interface SessionDetailProps {
  * place, kind, status).
  */
 export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
-  const { client } = useCore();
+  const { client, serverUrl } = useCore();
   const api = useMemo(() => new MovementApi(client), [client]);
   const styleUrl = mapStyleUrl ?? DEFAULT_MAP_STYLE_URL;
 
@@ -536,6 +536,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
       <MovementMap
         route={route}
         styleUrl={styleUrl}
+        coreBaseUrl={serverUrl}
         samples={samples}
         cursorIndex={cursorIndex}
       />

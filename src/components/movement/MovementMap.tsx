@@ -1,14 +1,17 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { useMemo, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { resolveCoreBaseUrl } from '@/lib/core/config';
 import type { MovementRoute, MovementSample } from '@/lib/movement/types';
+import { loadMapStyle, type MapStyleSpec } from './mapStyle';
 
 /**
- * The style is self-hosted: a local JSON with local glyphs/sprites and a
+ * The style is self-hosted by the core: a JSON with local glyphs/sprites and a
  * PMTiles source. No `NEXT_PUBLIC_*` value may leak a bounding box or a
- * third-party tile host, so this only ever names a same-origin path.
+ * third-party tile host, so this only ever names a core-relative path. It is
+ * resolved against the core origin at load time (`loadMapStyle`), which is what
+ * makes it work inside Tauri, where the document origin is `tauri.localhost`.
  */
 export const DEFAULT_MAP_STYLE_URL =
   process.env.NEXT_PUBLIC_MOVEMENT_MAP_STYLE?.trim() || '/map/style.json';
@@ -156,6 +159,12 @@ export interface MovementMapProps {
   styleUrl: string;
   samples: MovementSample[];
   cursorIndex: number | null;
+  /**
+   * The core base URL the app client is using. Omitted falls back to the same
+   * resolver (`resolveCoreBaseUrl`) the client uses, including the Tauri
+   * default, so the style is never fetched from the bundle origin by mistake.
+   */
+  coreBaseUrl?: string;
 }
 
 /**
@@ -168,14 +177,41 @@ export function MovementMap({
   styleUrl,
   samples,
   cursorIndex,
+  coreBaseUrl,
 }: MovementMapProps) {
-  // Remember which style failed, so a new style URL starts fresh without an
+  const origin = useMemo(() => coreOrigin(coreBaseUrl), [coreBaseUrl]);
+  // Keyed by URL + origin so a new core or style starts fresh without an
   // effect that resets state.
-  const [failedStyle, setFailedStyle] = useState<string | null>(null);
-  const failed = failedStyle === styleUrl;
+  const styleKey = `${origin ?? ''}\n${styleUrl}`;
+
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    style: MapStyleSpec;
+  } | null>(null);
+  const [failedKey, setFailedKey] = useState<string | null>(null);
 
   const hasStyle = Boolean(styleUrl);
+  const failed = failedKey === styleKey;
+  const ready = hasStyle && loaded?.key === styleKey;
   const showFallback = !hasStyle || failed;
+
+  useEffect(() => {
+    if (!styleUrl) return;
+    let cancelled = false;
+    void loadMapStyle(styleUrl, origin)
+      .then((result) => {
+        if (!cancelled) setLoaded({ key: styleKey, style: result.style });
+      })
+      .catch(() => {
+        // A 404, an HTML SPA fallback, or bad JSON all mean "no basemap"; the
+        // grid and the note below stay the honest result.
+        if (!cancelled) setFailedKey(styleKey);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [styleUrl, origin, styleKey]);
+
   const cursorSample =
     cursorIndex !== null && cursorIndex >= 0 ? samples[cursorIndex] : undefined;
   const projected = useMemo(
@@ -192,85 +228,88 @@ export function MovementMap({
       ? 'Basemap unavailable — showing the route on a plain grid.'
       : null;
 
+  // Shown while the style loads and when it fails, so the card is never empty.
+  const routeArtwork = projected.points ? (
+    <svg
+      viewBox="0 0 100 100"
+      preserveAspectRatio="xMidYMid meet"
+      className="absolute inset-0 h-full w-full"
+      role="img"
+      aria-label="Route overview"
+    >
+      <polyline
+        data-testid="route-line"
+        points={projected.points}
+        fill="none"
+        stroke="#ed751a"
+        strokeWidth={1.8}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        vectorEffect="non-scaling-stroke"
+      />
+      {projected.start && (
+        <circle
+          cx={projected.start[0]}
+          cy={projected.start[1]}
+          r={2.2}
+          fill="#2f8f83"
+          stroke="#ffffff"
+          strokeWidth={0.8}
+        />
+      )}
+      {projected.end && (
+        <circle
+          cx={projected.end[0]}
+          cy={projected.end[1]}
+          r={2.2}
+          fill="#b91c1c"
+          stroke="#ffffff"
+          strokeWidth={0.8}
+        />
+      )}
+      {projected.cursor && (
+        <circle
+          data-testid="map-cursor"
+          cx={projected.cursor[0]}
+          cy={projected.cursor[1]}
+          r={1.8}
+          fill="#1f2937"
+          stroke="#ffffff"
+          strokeWidth={0.8}
+        />
+      )}
+    </svg>
+  ) : (
+    <p className="absolute inset-0 flex items-center justify-center px-4 text-center text-xs text-[var(--muted)]">
+      No route points were recorded for this walk.
+    </p>
+  );
+
   return (
     <section className="card min-w-0 overflow-hidden" aria-label="Route map">
       <div
         className="relative h-52 w-full bg-[var(--card)] sm:h-72"
         style={GRID_STYLE}
       >
-        {showFallback && (
+        {(!ready || showFallback) && (
           <div
-            data-testid="route-fallback"
-            data-basemap="fallback"
+            data-testid={showFallback ? 'route-fallback' : 'route-loading'}
+            data-basemap={showFallback ? 'fallback' : 'loading'}
             className="absolute inset-0 bg-[var(--card)]"
             style={GRID_STYLE}
           >
-            {projected.points ? (
-              <svg
-                viewBox="0 0 100 100"
-                preserveAspectRatio="xMidYMid meet"
-                className="absolute inset-0 h-full w-full"
-                role="img"
-                aria-label="Route overview"
-              >
-                <polyline
-                  data-testid="route-line"
-                  points={projected.points}
-                  fill="none"
-                  stroke="#ed751a"
-                  strokeWidth={1.8}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  vectorEffect="non-scaling-stroke"
-                />
-                {projected.start && (
-                  <circle
-                    cx={projected.start[0]}
-                    cy={projected.start[1]}
-                    r={2.2}
-                    fill="#2f8f83"
-                    stroke="#ffffff"
-                    strokeWidth={0.8}
-                  />
-                )}
-                {projected.end && (
-                  <circle
-                    cx={projected.end[0]}
-                    cy={projected.end[1]}
-                    r={2.2}
-                    fill="#b91c1c"
-                    stroke="#ffffff"
-                    strokeWidth={0.8}
-                  />
-                )}
-                {projected.cursor && (
-                  <circle
-                    data-testid="map-cursor"
-                    cx={projected.cursor[0]}
-                    cy={projected.cursor[1]}
-                    r={1.8}
-                    fill="#1f2937"
-                    stroke="#ffffff"
-                    strokeWidth={0.8}
-                  />
-                )}
-              </svg>
-            ) : (
-              <p className="absolute inset-0 flex items-center justify-center px-4 text-center text-xs text-[var(--muted)]">
-                No route points were recorded for this walk.
-              </p>
-            )}
+            {routeArtwork}
           </div>
         )}
 
-        {!showFallback && (
+        {ready && !showFallback && loaded && (
           <>
             <MapCanvas
               route={route}
-              styleUrl={styleUrl}
+              style={loaded.style}
               samples={samples}
               cursorIndex={cursorIndex}
-              onUnavailable={() => setFailedStyle(styleUrl)}
+              onUnavailable={() => setFailedKey(styleKey)}
             />
             <a
               href="https://www.openstreetmap.org/copyright"
