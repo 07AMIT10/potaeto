@@ -19,6 +19,12 @@ router = APIRouter(prefix="/v1", tags=["health"])
 TELEMETRY_STALE_AFTER_SEC = 180.0
 
 
+class LiveResponse(BaseModel):
+    status: str
+    version: str
+    uptime_sec: float
+
+
 class HealthResponse(BaseModel):
     status: str
     version: str
@@ -40,6 +46,24 @@ def _hardware_check() -> dict[str, Any]:
     if last_telemetry_at is not None:
         age = round(max(0.0, time.time() - last_telemetry_at), 1)
     return {"connected": connected, "last_telemetry_age_s": age}
+
+
+@router.get("/live", response_model=LiveResponse)
+async def live(request: Request) -> LiveResponse:
+    """Report liveness without touching SQLite.
+
+    The watchdog restarts the core when ``/v1/health`` misses its budget, and a
+    health probe executes ``SELECT 1`` on the shared connection. A long
+    telemetry aggregation must not turn a busy database into a false "down":
+    this endpoint only proves that the event loop is still scheduling requests.
+    Readiness stays on ``/v1/health`` (including its ``?deep=1`` checks).
+    """
+    settings = request.app.state.settings
+    return LiveResponse(
+        status="ok",
+        version=settings.version,
+        uptime_sec=round(time.monotonic() - request.app.state.started_at, 3),
+    )
 
 
 @router.get("/health", response_model=HealthResponse)
