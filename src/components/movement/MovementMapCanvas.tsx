@@ -4,6 +4,7 @@ import { useEffect, useRef } from 'react';
 import {
   Map as MapLibreMap,
   addProtocol,
+  setWorkerUrl,
   type GeoJSONSource,
   type StyleSpecification,
 } from 'maplibre-gl';
@@ -13,10 +14,36 @@ import type { MovementRoute, MovementSample } from '@/lib/movement/types';
 import type { MapStyleSpec } from './mapStyle';
 
 /**
+ * The worker bundled into `public/`, served by both the web static export and
+ * the Tauri asset server.
+ *
+ * MapLibre v6 ships a self-contained ESM worker instead of the v3/v4
+ * `maplibre-gl-csp-worker.js`. Its default `import.meta.url` lookup assumes the
+ * worker sits next to the package module, which Turbopack rewrites to a hashed
+ * `/_next/static/media/*` name that does not exist; the Tauri asset server then
+ * answers with index.html and the module worker is rejected on MIME type. A
+ * pinned local copy avoids hashing and CDN use entirely.
+ */
+export const MAP_WORKER_URL = '/maplibre/maplibre-gl-worker.js';
+
+/**
  * PMTiles support is a MapLibre protocol, which is global and must only be
  * registered once per page lifetime (React Strict Mode mounts twice in dev).
  */
 let pmtilesRegistered = false;
+
+/**
+ * Point MapLibre at the bundled worker. `setWorkerUrl` writes global config, so
+ * a page-lifetime flag keeps repeated renderer mounts (Strict Mode, HMR) from
+ * doing redundant work.
+ */
+let workerConfigured = false;
+
+function configureWorker(): void {
+  if (workerConfigured || typeof window === 'undefined') return;
+  setWorkerUrl(MAP_WORKER_URL);
+  workerConfigured = true;
+}
 
 function registerPmtiles(): void {
   if (pmtilesRegistered || typeof window === 'undefined') return;
@@ -117,6 +144,8 @@ export default function MovementMapCanvas({
       unavailableRef.current();
       return;
     }
+
+    configureWorker();
 
     const coordinates = lineCoordinates(route);
     let map: MapLibreMap;
