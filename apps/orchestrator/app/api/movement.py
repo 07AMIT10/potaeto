@@ -70,6 +70,10 @@ MAX_SAMPLE_POINTS = 10_000
 ACTIVE_DAY_MOVING_S = 300
 #: `/trend` never builds more than two years of buckets.
 MAX_TREND_WEEKS = 104
+#: Samples may not carry an instant outside the epoch through 2100-01-01
+#: (epoch milliseconds). The GPX exporter clamps legacy rows into the same
+#: range instead of failing the export.
+MAX_POINT_T_MS = 4_102_444_800_000
 #: A pending import older than this is a crash leftover, not a live upload.
 STALE_IMPORT_AFTER = timedelta(minutes=10)
 
@@ -389,7 +393,8 @@ def _summary_bounds(
 class PointIn(BaseModel):
     """One raw fix in an upload chunk."""
 
-    t_ms: int
+    #: Bounded so a client bug can never overflow the pipeline or the export.
+    t_ms: int = Field(ge=0, le=MAX_POINT_T_MS)
     lat: float = Field(ge=-90.0, le=90.0)
     lon: float = Field(ge=-180.0, le=180.0)
     ele_m: float | None = None
@@ -1602,12 +1607,16 @@ def export_gpx(
     segment = gpxpy.gpx.GPXTrackSegment()
     track.segments.append(segment)
     for point in points:
+        # A row stored before the ingest bound (or written directly) must not
+        # turn the export into a 500; clamp into the same range the wire
+        # enforces now.
+        t_ms = min(max(point.t_ms, 0), MAX_POINT_T_MS)
         segment.points.append(
             gpxpy.gpx.GPXTrackPoint(
                 latitude=point.lat,
                 longitude=point.lon,
                 elevation=point.ele_m,
-                time=datetime.fromtimestamp(point.t_ms / 1000, tz=UTC),
+                time=datetime.fromtimestamp(t_ms / 1000, tz=UTC),
             )
         )
 

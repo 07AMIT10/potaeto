@@ -213,6 +213,7 @@ def test_create_is_idempotent_and_pending_is_hidden(client, auth_headers):
 
 
 def test_point_upload_is_idempotent(client, auth_headers):
+
     session_id = "act_points1"
     _create(client, auth_headers, id=session_id)
     points = _track(2)
@@ -227,6 +228,25 @@ def test_point_upload_is_idempotent(client, auth_headers):
 
     detail = client.get(f"{PREFIX}/sessions/{session_id}", headers=auth_headers).json()
     assert detail["point_count"] == 3
+
+
+def test_point_upload_rejects_an_out_of_range_t_ms(client, auth_headers):
+    session_id = "act_tmsbound"
+    _create(client, auth_headers, id=session_id)
+    points = _track(2)
+
+    far_future = [dict(point) for point in points]
+    far_future[0]["t_ms"] = 10**20
+    assert _upload(client, auth_headers, session_id, far_future).status_code == 422
+
+    before_epoch = [dict(point) for point in points]
+    before_epoch[0]["t_ms"] = -1
+    assert _upload(client, auth_headers, session_id, before_epoch).status_code == 422
+
+    # The epoch-through-2100 range itself is accepted.
+    boundary = [dict(point) for point in points]
+    boundary[0]["t_ms"] = 4_102_444_800_000
+    assert _upload(client, auth_headers, session_id, boundary).status_code == 200
 
 
 def test_event_upload_is_idempotent(client, auth_headers):

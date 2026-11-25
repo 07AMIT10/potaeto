@@ -677,6 +677,39 @@ def test_export_gpx_is_privacy_safe(client, api_db, auth_headers):
     assert exported[-1].longitude == pytest.approx(points[-1].lon)
 
 
+def test_export_gpx_clamps_a_legacy_out_of_range_sample(
+    client, api_db, auth_headers
+):
+    """A row written before the ingest bound must not 500 the export."""
+    _seed(api_db, "act_legacy", started=datetime(2024, 1, 1, tzinfo=UTC))
+    # The largest instant SQLite can store (2**63 - 1 ms): far outside the
+    # ingest bound, and fatal for datetime.fromtimestamp without the clamp.
+    legacy = SessionRepo(api_db).add_points(
+        "auth-user",
+        "act_legacy",
+        [
+            Point(
+                t_ms=2**63 - 1,
+                lat=0.0,
+                lon=0.0,
+                ele_m=10.0,
+                accuracy_m=4.0,
+            )
+        ],
+    )
+    assert legacy == 0
+
+    response = client.get(
+        f"{PREFIX}/sessions/act_legacy/export.gpx", headers=auth_headers
+    )
+
+    assert response.status_code == 200
+    document = gpxpy.parse(response.text)
+    assert document.tracks[0].segments[0].points[0].time == datetime(
+        2100, 1, 1, tzinfo=UTC
+    )
+
+
 def test_import_creates_a_recorded_session_and_replays_are_idempotent(
     client, api_db, auth_headers, monkeypatch, tmp_path
 ):
