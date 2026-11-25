@@ -1,6 +1,6 @@
 # Potaeto – Project Context
 
-**Last updated:** 2026-11-26 — **Movement** archive is live end-to-end: tap capture plus auto-detect (beta) on Android, GPX/TCX import, the `/v1/movement` API, read-only agent tools, the `/movement` UI, and a self-hosted map. Production is on schema 18; PR #7 (`pr/movement-review`) is the canonical PR and carries migration 0019. Auto-detect stays beta until the 60-minute on-device spike runs.
+**Last updated:** 2026-11-26 — **Movement** archive is live end-to-end: tap capture plus auto-detect (beta) on Android, GPX/TCX import, the `/v1/movement` API, read-only agent tools, the `/movement` UI, and a self-hosted map. PR #7 is **merged into `main`** (`04397f1`); production is still on schema 18, so migration `0019` applies on the next core restart/deploy. Auto-detect stays beta until the 60-minute on-device spike runs.
 
 **Design docs:** **RESEARCH_AND_DESIGN.md** — skills pipeline, streaming, proactive messaging, admin, UI roadmap. **docs/superpowers/specs/2026-04-05-expression-system-design.md** — expression architecture (parser, fusion, templates). Keep context.md in sync when making structural or feature changes so other agents can navigate.
 
@@ -175,9 +175,9 @@ Private walks/runs: the phone captures a track, the core derives metrics and kee
 
 ### Deployment and verification
 
-- **Production is on schema 18.** PR #7 adds migration `0019_movement_audit.sql`; it is additive and applies automatically on the next core restart after merge/deploy (no data rewrite).
-- **PR #7 (`pr/movement-review`) is the canonical PR**; #6 was closed as superseded.
-- **Verified on the branch:** backend 1394 passed / 1 skipped (1383 before the review fixes; skip is the pre-existing env-dependent Sherpa model absence); web 953 tests across 102 files (938 before); `tsc --noEmit`, production build (19/19 static pages), and static export clean; PII scan clean; migrations 0001–0019 apply from zero. On-device: one walk uploaded (814 points / 882 s elapsed / 699 s moving / 832.6 m), map renders, blank-WebView recovery confirmed twice; auto-detect only a 5-minute smoke.
+- **Production is on schema 18.** PR #7 is merged into `main` (`04397f1`) and adds migration `0019_movement_audit.sql`; it is additive and applies automatically on the next core restart/deploy (no data rewrite).
+- **PR #7 (`pr/movement-review`) is merged**; #6 was closed as superseded.
+- **Verified before merge:** backend 1394 passed / 1 skipped (1383 before the review fixes; skip is the pre-existing env-dependent Sherpa model absence); web 953 tests across 102 files (938 before); `tsc --noEmit`, production build (19/19 static pages), and static export clean; PII scan clean; migrations 0001–0019 apply from zero. On-device: one walk uploaded (814 points / 882 s elapsed / 699 s moving / 832.6 m), map renders, blank-WebView recovery confirmed twice; auto-detect only a 5-minute smoke.
 - **Pending:** the 60-minute auto-detect spike (recall, start latency, battery); the 5 existing walks show “Unnamed place” until named or backfilled; the web MapLibre worker asset sits behind Access, which is fine after login.
 
 ### Configuration (Movement)
@@ -307,7 +307,7 @@ All tunable values are centralized:
 - Hardened `/v1/movement`: per-device rate limits on import/complete/recompute, DTD rejection, event/payload and point caps, bounded sample timestamps, replay-safe place deletes.
 - Archive gained debounced search and offset paging; the detail page labels moving vs elapsed pace, syncs the chart cursor with touch, and offers “Name this place” (places remain user-named only).
 - Android: MapLibre worker pinned as a same-origin asset, blank-WebView relaunch fixed via native `onResume` recovery, uploader ack watermark, local data deleted only after `complete` is acked.
-- Ops: regional PMTiles + Caddy `/map` handlers, documented temporary Access bypass on `/map/*` with delete-the-policy rollback; PR #7 is canonical (#6 superseded); 60-minute auto-detect spike still pending.
+- Ops: regional PMTiles + Caddy `/map` handlers, documented temporary Access bypass on `/map/*` with delete-the-policy rollback; PR #7 merged (#6 superseded); 60-minute auto-detect spike still pending.
 
 ### 2026-04-05 — Expressions, public try-chat, avatar templates
 
