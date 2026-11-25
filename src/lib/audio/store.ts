@@ -504,12 +504,16 @@ export class PlayerStore {
       rate: clampRate(request.rate),
       startPositionMs,
     };
+    this.chapterIndexOverride = this.resolveInitialChapterIndex(normalized);
+    // Stamp the chapter for the native background progress reporter when it is
+    // stable for this whole native session (see `nativeChapterId`).
+    const nativeChapterId = this.nativeChapterId(normalized, this.chapterIndexOverride);
+    if (nativeChapterId) normalized.chapterId = nativeChapterId;
 
     this.request = normalized;
     lastKnownRequest = normalized;
     this.persistRequest(normalized);
     this.loadEpoch += 1;
-    this.chapterIndexOverride = this.resolveInitialChapterIndex(normalized);
     this.lastPersistedPosition = startPositionMs;
     this.lastLocalSaveAt = this.now();
     this.lastServerSaveAt = this.now();
@@ -837,6 +841,26 @@ export class PlayerStore {
   }
 
   /**
+   * Chapter id for the native background progress reporter.
+   *
+   * Stamped only when it is stable for the whole native session: chapter-per-
+   * asset books (every native `play` is exactly one chapter) and single-
+   * chapter books. Books whose chapters live inside one asset can change
+   * chapter without a new native `play`, so the reporter omits it and the
+   * core keeps whatever chapter a foreground write stored.
+   */
+  private nativeChapterId(
+    request: PlayRequest,
+    index: number | null,
+  ): string | undefined {
+    const chapters = request.chapters;
+    if (chapters.length === 1) return chapters[0]?.id || undefined;
+    if (index === null) return undefined;
+    if (!this.usesChapterAssets(chapters)) return undefined;
+    return chapters[index]?.id || undefined;
+  }
+
+  /**
    * Initial chapter cursor after `load`. Multi-asset books resolve the chapter
    * from the requested asset id (every chapter starts at 0 ms); everything
    * else keeps the position-derived index.
@@ -893,6 +917,11 @@ export class PlayerStore {
           assetId,
           startPositionMs: 0,
           durationMs,
+          // Chapter-per-file books: this load IS the chapter, so the native
+          // reporter can name it for the whole asset.
+          ...(this.usesChapterAssets(chapters) && chapter.id
+            ? { chapterId: chapter.id }
+            : {}),
         };
 
         this.request = nextRequest;

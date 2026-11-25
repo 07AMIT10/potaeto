@@ -665,3 +665,34 @@ describe('adopting a native session that is already playing', () => {
     expect(store.getPosition()).toBe(0);
   });
 });
+
+describe('native chapter stamping', () => {
+  it('stamps the chapter id for chapter-per-file books', async () => {
+    const { engine, store } = setup();
+    const request = chapterRequest();
+    request.chapters = request.chapters.map((chapter, index) => ({
+      ...chapter,
+      id: `ch-${index + 1}`,
+    }));
+    await store.load(request);
+    // a1 is chapter 1: the native reporter names it for the whole asset.
+    expect(engine.loadCalls[0]?.chapterId).toBe('ch-1');
+  });
+
+  it('stamps the single chapter of a one-chapter book', async () => {
+    const { engine, store } = setup();
+    await store.load(
+      makeRequest({
+        chapters: [{ id: 'only', title: 'Whole book', startMs: 0 }],
+      }),
+    );
+    expect(engine.loadCalls[0]?.chapterId).toBe('only');
+  });
+
+  it('omits the chapter for single-file multi-chapter books', async () => {
+    const { engine, store } = setup();
+    // makeRequest: two chapters inside one asset, no core ids.
+    await store.load(makeRequest());
+    expect(engine.loadCalls[0]?.chapterId).toBeUndefined();
+  });
+});
