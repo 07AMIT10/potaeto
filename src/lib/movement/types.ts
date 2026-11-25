@@ -19,7 +19,6 @@ export type MovementEventKind =
   | 'auto_start'
   | 'auto_end';
 export type MovementSummaryPeriod = 'week' | 'month' | 'year' | 'all';
-export type MovementTrendMetric = 'minutes' | 'distance' | 'active_days';
 
 /** One session row from `/v1/movement/sessions`. */
 export interface MovementSession {
@@ -224,8 +223,6 @@ export interface SummaryParams {
 /** Options for `MovementApi.trend`. */
 export interface TrendParams {
   weeks?: number;
-  /** Accepted for parity with the core; values are timezone-independent. */
-  metric?: MovementTrendMetric;
   tz?: string;
 }
 

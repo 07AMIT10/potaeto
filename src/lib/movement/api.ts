@@ -422,7 +422,6 @@ export class MovementApi {
   async trend(params: TrendParams = {}): Promise<MovementTrend> {
     const suffix = query({
       weeks: params.weeks,
-      metric: params.metric,
       tz: params.tz,
     });
     return normalizeMovementTrend(
