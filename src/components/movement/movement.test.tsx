@@ -254,6 +254,65 @@ describe('MovementShell', () => {
     expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
   });
 
+  it('commits the search box after a pause and composes it with the filter', async () => {
+    render(<MovementShell />);
+    await screen.findByText('90 min');
+
+    const input = screen.getByLabelText('Search sessions');
+    fireEvent.change(input, { target: { value: 'ri' } });
+    fireEvent.change(input, { target: { value: 'riverside' } });
+
+    await waitFor(
+      () => {
+        expect(api.listSessions).toHaveBeenCalledWith(
+          expect.objectContaining({ q: 'riverside', status: 'recorded' }),
+        );
+      },
+      { timeout: 2_000 },
+    );
+    // One committed query, not one request per keystroke.
+    expect(api.listSessions).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('button', { name: 'Clear search' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Clear search' }));
+    expect(input).toHaveValue('');
+    await waitFor(() => {
+      expect(api.listSessions).toHaveBeenLastCalledWith({ status: 'recorded', limit: 100 });
+    });
+  });
+
+  it('replaces the list from offset 0 when a search commits', async () => {
+    const pageOne = Array.from({ length: 100 }, (_, index) =>
+      session({ id: `act_${index}` }),
+    );
+    api.listSessions.mockImplementation(async (params: ListSessionsParams = {}) => {
+      if (params.offset) return [session({ id: 'act_old', placeId: null })];
+      if (params.q) {
+        return [session({ id: 'act_found', placeId: null, routeLabel: 'River loop' })];
+      }
+      return pageOne;
+    });
+
+    render(<MovementShell />);
+    expect(await screen.findByText(/newest 100 shown/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+    expect(await screen.findByText('101 sessions in this view')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Search sessions'), {
+      target: { value: 'river' },
+    });
+
+    expect(await screen.findByText('River loop')).toBeInTheDocument();
+    // The search restarts paging: no offset, a fresh one-row view.
+    expect(api.listSessions).toHaveBeenLastCalledWith({
+      status: 'recorded',
+      q: 'river',
+      limit: 100,
+    });
+    expect(screen.getByText('1 session in this view')).toBeInTheDocument();
+  });
+
   it('ignores an older filter response that resolves after the newer one', async () => {
     let resolveAll!: (rows: MovementSession[]) => void;
     api.listSessions.mockImplementation((params: ListSessionsParams = {}) => {

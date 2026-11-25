@@ -130,6 +130,10 @@ export function MovementShell() {
   const api = useMemo(() => new MovementApi(client), [client]);
 
   const [filter, setFilter] = useState<Filter>('all');
+  const [searchInput, setSearchInput] = useState('');
+  // What the search box commits to after a short pause. Keeps typing from
+  // firing a core request on every keystroke.
+  const [search, setSearch] = useState('');
   const [sessions, setSessions] = useState<MovementSession[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -148,6 +152,16 @@ export function MovementShell() {
   // A failed "Load more" page keeps the loaded list and offers a retry; it
   // must not blank the archive like a failed first page does.
   const [moreError, setMoreError] = useState<string | null>(null);
+
+  // Commit the search box 300 ms after the last keystroke. Clearing the field
+  // commits immediately through the clear button's handler.
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      const next = searchInput.trim();
+      setSearch((current) => (current === next ? current : next));
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
 
   const [summary, setSummary] = useState<MovementSummary | null>(null);
   const [trend, setTrend] = useState<MovementTrend | null>(null);
@@ -173,6 +187,7 @@ export function MovementShell() {
         const offset = mode === 'append' ? loadedRef.current : 0;
         const rows = await api.listSessions({
           ...FILTER_PARAMS[filter],
+          ...(search ? { q: search } : {}),
           limit: PAGE_SIZE,
           ...(offset > 0 ? { offset } : {}),
         });
@@ -212,7 +227,7 @@ export function MovementShell() {
         }
       }
     },
-    [api, filter],
+    [api, filter, search],
   );
 
   const loadOverview = useCallback(async () => {
@@ -344,6 +359,39 @@ export function MovementShell() {
       {summary && summary.sessions > 0 && <SummaryCard summary={summary} />}
 
       <WeekStrip weeks={trend?.weeks ?? []} loading={overviewLoading && trend === null} />
+
+      <form
+        className="flex w-full gap-2"
+        role="search"
+        aria-label="Search your walks"
+        onSubmit={(event) => event.preventDefault()}
+      >
+        <label htmlFor="movement-search" className="sr-only">
+          Search sessions
+        </label>
+        <input
+          id="movement-search"
+          type="search"
+          value={searchInput}
+          onChange={(event) => setSearchInput(event.target.value)}
+          placeholder="Search note, route, or place"
+          className="input-field min-w-0 flex-1"
+          autoComplete="off"
+        />
+        {searchInput && (
+          <button
+            type="button"
+            className="btn-secondary min-h-11 px-3 py-2 text-xs"
+            aria-label="Clear search"
+            onClick={() => {
+              setSearchInput('');
+              setSearch('');
+            }}
+          >
+            ✕
+          </button>
+        )}
+      </form>
 
       <div
         className="flex flex-wrap gap-2"
@@ -498,22 +546,26 @@ export function MovementShell() {
       {!error && !loading && sessions.length === 0 && !archiveEmpty && (
         <div className="card p-6 text-center">
           <h2 className="text-sm font-semibold text-[var(--foreground)]">
-            {filter === 'runs'
-              ? 'No runs yet.'
-              : filter === 'unsure'
-                ? 'Nothing is unsure.'
-                : filter === 'dismissed'
-                  ? 'Nothing dismissed.'
-                  : 'No walks in this view.'}
+            {search
+              ? 'Nothing matches your search.'
+              : filter === 'runs'
+                ? 'No runs yet.'
+                : filter === 'unsure'
+                  ? 'Nothing is unsure.'
+                  : filter === 'dismissed'
+                    ? 'Nothing dismissed.'
+                    : 'No walks in this view.'}
           </h2>
           <p className="mx-auto mt-1 max-w-sm text-xs text-[var(--muted)]">
-            {filter === 'runs'
-              ? 'Po files a run here when the cadence and speed say you were running.'
-              : filter === 'unsure'
-                ? 'Every automatic detection passed the confidence check, so there is nothing to review.'
-                : filter === 'dismissed'
-                  ? 'Dismissed sessions stay out of totals; restore one to count it again.'
-                  : 'Try another filter, or record a walk with tap-to-start.'}
+            {search
+              ? 'Try different words, or clear the search.'
+              : filter === 'runs'
+                ? 'Po files a run here when the cadence and speed say you were running.'
+                : filter === 'unsure'
+                  ? 'Every automatic detection passed the confidence check, so there is nothing to review.'
+                  : filter === 'dismissed'
+                    ? 'Dismissed sessions stay out of totals; restore one to count it again.'
+                    : 'Try another filter, or record a walk with tap-to-start.'}
           </p>
         </div>
       )}
