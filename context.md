@@ -1,6 +1,6 @@
 # Potaeto – Project Context
 
-**Last updated:** 2026-11-23 — **Movement** archive: automatic and tap capture on Android, GPX/TCX import, SQLite metrics pipeline, read-only agent tools, `/movement` UI, and a self-hosted map. On-device capture spike remains pending (no phone attached).
+**Last updated:** 2026-11-26 — **Movement** archive is live end-to-end: tap capture plus auto-detect (beta) on Android, GPX/TCX import, the `/v1/movement` API, read-only agent tools, the `/movement` UI, and a self-hosted map. Production is on schema 18; PR #7 (`pr/movement-review`) is the canonical PR and carries migration 0019. Auto-detect stays beta until the 60-minute on-device spike runs.
 
 **Design docs:** **RESEARCH_AND_DESIGN.md** — skills pipeline, streaming, proactive messaging, admin, UI roadmap. **docs/superpowers/specs/2026-04-05-expression-system-design.md** — expression architecture (parser, fusion, templates). Keep context.md in sync when making structural or feature changes so other agents can navigate.
 
@@ -113,8 +113,11 @@ src/
 - **movement_events**: (session_id, seq) PK, t_ms, kind (`start`/`pause`/`resume`/`stop`/`gps_gap`/`auto_start`/`auto_end`), payload_json.
 - **movement_laps**: (session_id, idx) PK, derived splits; rebuilt on recompute.
 - **movement_places**: id (`plc_…`), user_id, name, lat_e7/lon_e7, radius_m (default 150), kind (`place`/`home`/`park`/`trail`/`other`).
+- **0019_movement_audit.sql**: composite index `idx_audit_events_kind_actor_subject` on `audit_events(kind, actor, subject)`. The movement delete route probes that triple to make a replay idempotent; without the index every miss scanned the whole audit table.
 
 Movement rows cascade: samples, events, and laps are deleted with the session; `place_id` is `ON DELETE SET NULL`. Imported originals live at `<db parent>/movement/raw/<sha256>.<ext>` (mode 0600, git-ignored, backed up by `scripts/backup.sh`), outside the git tree.
+
+Timezones and local-day windows are shared, not duplicated: `app/movement/analytics.py` is the single owner of zone resolution, active-day windows, summaries, and record queries for both the HTTP API and the agent tools. Everything compares real `ZoneInfo` local days (DST-safe), never fixed offsets; `ACTIVE_DAY_MOVING_S = 300` and trend history is bounded to 104 weeks.
 
 Storage buckets: `avatars`, `content` (public URLs for shareable content).
 
@@ -124,38 +127,58 @@ Private walks/runs: the phone captures a track, the core derives metrics and kee
 
 ### Backend
 
-- **Migration:** `apps/orchestrator/app/db/migrations/0018_movement.sql` (additive; five tables listed under Data Model). IDs use `act_` / `plc_`; `mv` was already taken by media variants.
+- **Migrations:** `0018_movement.sql` (additive; five tables listed under Data Model) and `0019_movement_audit.sql` (audit delete index). IDs use `act_` / `plc_`; `mv` was already taken by media variants.
 - **Pipeline:** `app/movement/pipeline.py` — pinned constants in `app/movement/settings.py` (`PIPELINE_VERSION = "1"`): 21 s centred smoothing, 12 m/s implied-speed gate, 30 s gap break, 30 m accuracy cutoff, 0.5/1.0 m/s moving hysteresis, 10 m elevation hysteresis, 1 km splits, walk/run classification, auto discard/candidate rules, explicit-intent (`tap`/`manual`/`import`) recording rules. Recompute from raw reproduces the same derived values.
 - **Storage:** `app/db/repositories/movement.py` (`SessionRepo`, `PlaceRepo`). `lat_e7`/`lon_e7` integers; SI units everywhere; points insert idempotently by `(session_id, seq)`; hard delete removes samples/events/laps and the content-addressed raw file.
-- **Routes:** `app/api/movement.py`, prefix `/v1/movement`, device-bearer auth:
+- **Routes:** `app/api/movement.py`, prefix `/v1/movement`, **every route** behind `require_device` device-bearer auth and `ctx.user_id` (never a body-supplied user id). 20 route operations:
   - capture: `POST /sessions`, `POST /sessions/{id}/points`, `POST /sessions/{id}/events`, `POST /sessions/{id}/complete`
   - CRUD: `GET /sessions`, `GET|PATCH|DELETE /sessions/{id}`, `POST /sessions/{id}/recompute`
   - analytics: `GET /summary` (`period=week|month|year|all`, optional `from`/`to`/`tz`), `GET /trend`, `GET /records`
   - data export: `GET /sessions/{id}/route.geojson`, `GET /sessions/{id}/samples`, `GET /sessions/{id}/export.gpx`
   - places: `GET|POST /places`, `PATCH|DELETE /places/{id}`
   - import: `POST /import` (multipart GPX/TCX, ≤ 5 MB; content-addressed `raw_sha256` dedupe and overlap precedence `tap/manual > import > auto`)
+- **Limits and hardening:** per-device token buckets on the CPU-heavy routes — import 6/min, complete 10/min, recompute 10/min, point ingest 60/min. DTD/ENTITY-bearing GPX/TCX is rejected before parsing (entity-expansion defence); one points chunk ≤ 1000; one events batch ≤ 1000 with a ≤ 4 KB serialized payload; sample `t_ms` is bounded at the wire so a bad row cannot crash `export.gpx` (legacy rows are clamped on export); place deletes are replay-safe — missing and foreign ids both return 204, and the audit row makes a replay idempotent without leaking existence.
+- **Archive search and paging:** `GET /sessions` accepts `q` (matches note, route label, and place name) plus `limit`/`offset`; the UI appends offset pages with “Load more” instead of silently capping at 100.
 - **Status semantics:** only `recorded` rows count in totals. `candidate` is the “Unsure” list and is reported as `candidate_count`; `pending` rows are invisible; `dismissed` stays queryable and restorable but never counts. Delete is hard; dismiss is a status change.
-- **Zone precedence:** `tz` query → `POTAETO_MOVEMENT_TZ` → server zone. Active day = a local date with `moving_s >= 300`.
+- **Zone precedence:** `tz` query → `POTAETO_MOVEMENT_TZ` → server zone. Active day = a local date with `moving_s >= 300`. The windowing itself lives only in `app/movement/analytics.py`, shared by the API and agent tools.
 
 ### Agent tools and the silent archive
 
-- `app/tools/movement.py` — read-only `MovementTools`: `movement_list`, `movement_get`, `movement_summary`, `movement_compare`, `movement_trend`, `movement_records`, `movement_places`, `movement_route`. Outputs are compact (list cap 20, note cap 400 chars, splits cap 20); a route is a card reference, never coordinates; errors are returned as `{ok: false}`.
-- **Silent-archive rule:** movement data reaches a reply only when the owner asks and the agent calls a movement tool. `build_tool_registry(include_movement=False)` is the fail-closed default; only interactive chat turns pass `True`, so scheduled/proactive/background work never gets movement tools. `app/agent/prompts.py` appends `MOVEMENT_INSTRUCTION` only when the sentinel `movement_route` tool is registered. The system prompt never carries a walk, distance, or route.
-- Successful `movement_route` results carry `result.cards` (`type: "movement_route"`, five display keys); `app/agent/loop.py` persists them on the assistant message only when `ok: true`, and the chat UI renders a tappable route card.
+- `app/tools/movement.py` — 8 read-only `MovementTools`: `movement_list`, `movement_get`, `movement_summary`, `movement_compare`, `movement_trend`, `movement_records`, `movement_places`, `movement_route`. Outputs are compact (list cap 20, note cap 400 chars, splits cap 20); a route is a card reference, never coordinates; errors are returned as `{ok: false}`.
+- **Live-verified:** `movement_summary` returns 5 sessions, 3.35 km, and 1 active day for the owner's archive; the latest walk renders as a route card in chat.
+- **Silent-archive rule:** movement data reaches a reply only when the owner asks and the agent calls a movement tool. `build_tool_registry(include_movement=False)` is the fail-closed default; only interactive chat turns pass `True`, so scheduled/proactive/background work never gets movement tools. `app/agent/prompts.py` appends `MOVEMENT_INSTRUCTION` only when the sentinel `movement_route` tool is registered. The system prompt never carries a walk, distance, or route, and the agent never mentions movement unprompted.
+- Successful `movement_route` results carry `result.cards` (`type: "movement_route"`, five display keys); `app/agent/loop.py` persists them durably on the assistant message only when `ok: true`, and the chat UI renders a tappable route card. The card shows moving time beside elapsed time and never prints the raw href as visible text.
 
-### Frontend
+### UI (`/movement`)
 
-- Pages: `src/app/movement/page.tsx` (list/filters/summary, Dismissed + restore) and `src/app/movement/session/page.tsx` (`?id=` detail: stats, splits, chart, map, note, dismiss/delete).
-- Client: `src/lib/movement/api.ts` (typed wrapper over `CoreClient`; every request uses the core base URL and the paired-device cookie/bearer), `types.ts`, `format.ts`.
-- Components: `src/components/movement/MovementShell.tsx`, `SessionDetail.tsx`, `MovementMap.tsx`/`MovementMapCanvas.tsx`, `MovementRouteCard.tsx`; chat renders cards in `src/app/(app)/chat/[entityId]/ChatUI.tsx` via the assistant message `cards` field.
-- Capture UI/native bridge: `src/lib/native/movement.ts` and the on-device panel (`CaptureSetup`), which drives tap start/stop and auto-detection arm/disarm. Android plugin/service lives in `src-tauri/gen/android/.../com/potaeto/movement/` (Task 13/14).
+- List: `src/app/movement/page.tsx` + `MovementShell.tsx` — debounced search over note/route label/place, kind/status filters, summary and week strip, offset paging with “Load more”, plus the **Unsure** inbox (keep/dismiss) and a **Dismissed** view with restore.
+- Detail: `src/app/movement/session/page.tsx` + `SessionDetail.tsx` (`?id=`) — stats, splits, MapLibre map with the route line, and a chart whose cursor follows touch. Pace is explicitly labeled **Moving pace**, with moving time and elapsed shown as separate stats.
+- Places are user-named only (no geocoder, no address lookup): an unnamed session falls back to **“Unnamed place”** with a **“Name this place”** CTA. All text/select inputs use the `input-field` utility.
+- Client/types: `src/lib/movement/api.ts` (typed `CoreClient` wrapper; every request uses the core base URL and the paired-device cookie/bearer), `types.ts`, `format.ts` (unit-tested km rollover/zero/em-dash cases).
+- Chat cards: `MovementRouteCard.tsx`, rendered from the assistant message `cards` field in `src/app/(app)/chat/[entityId]/ChatUI.tsx`.
 
 ### Capture model (Android)
 
 - **Tap:** user starts/stops a walk; explicit intent keeps a session ≥ 60 s even if it is short.
-- **Auto:** when armed, one foreground service (`WalkRecorderService`, manifest type `health|location`) listens for significant motion, then batched step counter + step detector. Candidate (30 s) → confirm (60 s) → automatic session (`source=auto`); 120 s stationary or > 3 m/s without steps ends it; 180 s classification keeps outdoor routes, keeps indoor steps without GPS, and ends vehicle false positives.
+- **Auto (beta):** when armed, one foreground service (`WalkRecorderService`, manifest type `health|location`) listens for significant motion, then batched step counter + step detector. Candidate (30 s) → confirm (60 s) → automatic session (`source=auto`); 120 s stationary or > 3 m/s without steps ends it; 180 s classification keeps outdoor routes, keeps indoor steps without GPS, and ends vehicle false positives.
 - **Foreground service types:** `health` while armed; upgraded to `health|location` only when recording starts. Without background location it records steps and asks for the permission instead of failing silently; boot/time-change receivers re-arm; a 15-minute watchdog survives idle; tap and auto cannot double-record.
-- **On-device spike: PENDING.** Code and host builds are green, but no phone was attached (`adb devices` empty), so battery, recall, Freecess, and relaunch numbers are unmeasured. Procedure and exact commands: `docs/MOVEMENT_CAPTURE.md` and `scripts/movement-spike.sh` (`idle|walk|reboot`).
+- **WebView/upload reliability:** the MapLibre worker is pinned as a same-origin asset (`/maplibre/maplibre-gl-worker.js`), not a blob/third-party worker, so the CSP and offline shell stay intact. A blank WebView after relaunch is recovered natively from `onResume` (`RendererRecovery`) — verified twice on-device.
+- **Uploader:** keeps an ack watermark across retries; local samples are deleted only after `complete` is acknowledged, so an interrupted upload can resume without data loss.
+- **On-device spike: PENDING for the 60-minute run.** A short walk is verified (814 points, 882 s elapsed, 699 s moving, 832.6 m uploaded); battery, recall, Freecess, and long-idle relaunch numbers still need the full spike. Procedure: `docs/MOVEMENT_CAPTURE.md` and `scripts/movement-spike.sh` (`idle|walk|reboot`); auto-detection has had only a 5-minute smoke so far.
+- Capture UI/native bridge: `src/lib/native/movement.ts` and the `CaptureSetup` panel drive tap start/stop and auto arm/disarm; the Kotlin plugin/service lives under `src-tauri/gen/android/.../com/potaeto/movement/`.
+
+### Map and operations
+
+- Regional Protomaps PMTiles extract (zoom 0–15 by default) plus `deploy/map/style.json`, served by Caddy from `/opt/potaeto/maps` — tiles by range request, style/glyphs/sprites same-origin under `/map/*`. No third-party tile, font, or sprite host (privacy rule in `docs/MOVEMENT_MAP.md`).
+- Caddy has two `/map` handlers before the SPA catch-all: `/map/*.pmtiles` (range, immutable cache, `application/vnd.pmtiles`) and `/map/*` (style/glyphs/sprites), both stripping the `/map` prefix.
+- **Temporary Cloudflare Access bypass on `/map/*`** makes the basemap publicly readable so the PWA can load tiles; every `/v1/movement` route remains device-token-protected behind Access. Rollback is deleting the `/map/*` Access application/policy. The Tailscale-only map path (no bypass, phone on the tailnet) is the private alternative; Caddy still refuses to serve outside the configured roots.
+
+### Deployment and verification
+
+- **Production is on schema 18.** PR #7 adds migration `0019_movement_audit.sql`; it is additive and applies automatically on the next core restart after merge/deploy (no data rewrite).
+- **PR #7 (`pr/movement-review`) is the canonical PR**; #6 was closed as superseded.
+- **Verified on the branch:** backend 1394 passed / 1 skipped (1383 before the review fixes; skip is the pre-existing env-dependent Sherpa model absence); web 953 tests across 102 files (938 before); `tsc --noEmit`, production build (19/19 static pages), and static export clean; PII scan clean; migrations 0001–0019 apply from zero. On-device: one walk uploaded (814 points / 882 s elapsed / 699 s moving / 832.6 m), map renders, blank-WebView recovery confirmed twice; auto-detect only a 5-minute smoke.
+- **Pending:** the 60-minute auto-detect spike (recall, start latency, battery); the 5 existing walks show “Unnamed place” until named or backfilled; the web MapLibre worker asset sits behind Access, which is fine after login.
 
 ### Configuration (Movement)
 
@@ -277,6 +300,14 @@ All tunable values are centralized:
 - **Dynamic route naming:** All routes under `/api/entities/` use `[entityId]` consistently (not `[id]`).
 
 ## Recent Changes (this iteration)
+
+### 2026-11-26 — Movement review close-out
+
+- Added `0019_movement_audit.sql` (composite audit index for delete-replay probes) and extracted shared `app/movement/analytics.py` (one timezone/local-day implementation for API + agent tools).
+- Hardened `/v1/movement`: per-device rate limits on import/complete/recompute, DTD rejection, event/payload and point caps, bounded sample timestamps, replay-safe place deletes.
+- Archive gained debounced search and offset paging; the detail page labels moving vs elapsed pace, syncs the chart cursor with touch, and offers “Name this place” (places remain user-named only).
+- Android: MapLibre worker pinned as a same-origin asset, blank-WebView relaunch fixed via native `onResume` recovery, uploader ack watermark, local data deleted only after `complete` is acked.
+- Ops: regional PMTiles + Caddy `/map` handlers, documented temporary Access bypass on `/map/*` with delete-the-policy rollback; PR #7 is canonical (#6 superseded); 60-minute auto-detect spike still pending.
 
 ### 2026-04-05 — Expressions, public try-chat, avatar templates
 
