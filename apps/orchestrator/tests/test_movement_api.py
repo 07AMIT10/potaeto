@@ -665,7 +665,6 @@ def test_list_filters_by_date_kind_and_status(client, api_db, auth_headers):
         f"{PREFIX}/sessions?status=candidate", headers=auth_headers
     ).json()
     assert [session["id"] for session in candidates["sessions"]] == ["act_l4"]
-
     everything = client.get(
         f"{PREFIX}/sessions?status=all", headers=auth_headers
     ).json()
@@ -684,6 +683,35 @@ def test_list_filters_by_date_kind_and_status(client, api_db, auth_headers):
         ).status_code
         == 422
     )
+
+
+def test_list_searches_notes_labels_and_place_names(client, api_db, auth_headers):
+    """The archive's ``q`` filter reaches the note, label, and place name."""
+    _seed(api_db, "act_q1", started=BASE)
+    SessionRepo(api_db).update("auth-user", "act_q1", note="Riverside loop")
+    _seed(api_db, "act_q2", started=BASE + timedelta(days=1))
+    SessionRepo(api_db).update("auth-user", "act_q2", route_label="Hill start")
+    place = PlaceRepo(api_db).create(
+        "auth-user", name="Home trail", lat=0.001, lon=0.001
+    )
+    SessionRepo(api_db).update("auth-user", "act_q2", place_id=place.id)
+    # A third session with no note, label, or place never matches anything.
+    _seed(api_db, "act_q3", started=BASE + timedelta(days=2))
+
+    def search(term: str) -> list[str]:
+        body = client.get(
+            f"{PREFIX}/sessions", params={"q": term}, headers=auth_headers
+        ).json()
+        return [session["id"] for session in body["sessions"]]
+
+    # SQLite LIKE is case-insensitive for ASCII.
+    assert search("riverside") == ["act_q1"]
+    assert search("hill") == ["act_q2"]
+    assert search("home trail") == ["act_q2"]
+
+    # SQL wildcards stay literal, and ids are not searchable text.
+    assert search("%") == []
+    assert search("act_q") == []
 
 
 def test_patch_updates_fields_clears_place_and_restores(client, api_db, auth_headers):

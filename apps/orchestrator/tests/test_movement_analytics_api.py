@@ -865,6 +865,34 @@ def test_import_rejects_a_dtd_and_cleans_the_raw_file(
     assert _count_sessions(api_db) == 0
 
 
+def test_import_rejects_zero_timed_points_and_cleans_the_raw_file(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    """A well-formed GPX with no timed track points is a 400, not a session.
+
+    The parse failure path must also unlink the raw bytes it just stored.
+    """
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    untimed = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<gpx version="1.1" creator="fixture" '
+        b'xmlns="http://www.topografix.com/GPX/1/1"><trk><name>no time</name>'
+        b"<trkseg><trkpt lat=\"0.000000000\" lon=\"0.000000000\">"
+        b"<ele>10.00</ele></trkpt></trkseg></trk></gpx>"
+    )
+
+    response = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("untimed.gpx", untimed, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 400
+    assert "timed track points" in response.json()["error"]["message"]
+    assert list(raw_dir.iterdir()) == []
+    assert _count_sessions(api_db) == 0
+
+
 def test_import_is_rate_limited_per_device(
     client, api_db, auth_headers, monkeypatch, tmp_path
 ):
