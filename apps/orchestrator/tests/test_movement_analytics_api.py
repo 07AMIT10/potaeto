@@ -19,6 +19,7 @@ import pytest
 from app.auth.pairing import PairingService
 from app.db.repositories.movement import SessionRepo
 from app.db.repositories.users import UserRepo
+from app.movement import analytics
 from app.movement.settings import movement_settings
 from app.movement.types import Derived, Point
 
@@ -275,6 +276,56 @@ def test_summary_places_late_utc_session_on_the_next_local_day(
     assert next_day.json()["sessions"] == 1
     assert next_day.json()["from_date"] == "2026-06-08"
     assert previous_day.json()["sessions"] == 0
+
+
+def test_summary_groups_by_local_days_across_a_dst_change(
+    client, api_db, auth_headers
+):
+    """A spring-forward day must keep real local-midnight windows.
+
+    Europe/Berlin 2026-03-29 springs from UTC+1 to UTC+2. Both sessions below
+    start on the same UTC date (2026-03-29), but they belong to two different
+    local days (23:30 on the 29th and 00:30 on the 30th), so a fixed offset
+    would put them in one bucket while the zone-aware window must not.
+    """
+    # Berlin's local midnights around the transition are not 24 h apart.
+    assert analytics.local_midnight_utc(
+        date(2026, 3, 29), BERLIN
+    ) == datetime(2026, 3, 28, 23, 0, tzinfo=UTC)
+    assert analytics.local_midnight_utc(
+        date(2026, 3, 30), BERLIN
+    ) == datetime(2026, 3, 29, 22, 0, tzinfo=UTC)
+
+    _seed(
+        api_db,
+        "act_dst_sunday",
+        started=_local(date(2026, 3, 29), 23, 30),
+        moving_s=1200,
+        distance_m=1600.0,
+    )
+    _seed(
+        api_db,
+        "act_dst_monday",
+        started=_local(date(2026, 3, 30), 0, 30),
+        moving_s=1200,
+        distance_m=1600.0,
+    )
+
+    sunday = client.get(
+        f"{PREFIX}/summary",
+        params={"from": "2026-03-29", "to": "2026-03-29", "tz": "Europe/Berlin"},
+        headers=auth_headers,
+    )
+    monday = client.get(
+        f"{PREFIX}/summary",
+        params={"from": "2026-03-30", "to": "2026-03-30", "tz": "Europe/Berlin"},
+        headers=auth_headers,
+    )
+
+    assert sunday.status_code == 200
+    assert sunday.json()["sessions"] == 1
+    assert monday.status_code == 200
+    assert monday.json()["sessions"] == 1
 
 
 def test_summary_timezone_precedence_query_then_env_then_server(

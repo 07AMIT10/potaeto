@@ -14,14 +14,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
-from datetime import time as dt_time
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import gpxpy
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
@@ -32,12 +29,14 @@ from pydantic import BaseModel, Field, model_validator
 from app.api.rate_limit import enforce_rate_limit
 from app.audit import audit_safely
 from app.auth.dependencies import AuthContext, get_db, require_device
-from app.db.repositories.base import dump_json, fetch_all, fetch_one
+from app.db.repositories.base import dump_json, fetch_one
 from app.db.repositories.movement import (
     MAX_LIST_LIMIT,
     PlaceRepo,
     SessionRepo,
 )
+from app.movement import analytics
+from app.movement.analytics import MAX_TREND_WEEKS
 from app.movement.importers import detect_format, parse_gpx, parse_tcx, store_raw
 from app.movement.pipeline import compute, smooth_series
 from app.movement.settings import MAX_ACCURACY_M, movement_settings
@@ -70,10 +69,6 @@ MAX_IMPORT_BYTES = 5 * 1024 * 1024
 #: Chart samples default to this many points and can never exceed the cap.
 DEFAULT_SAMPLE_POINTS = 3_000
 MAX_SAMPLE_POINTS = 10_000
-#: A local day only counts as active at this much moving time.
-ACTIVE_DAY_MOVING_S = 300
-#: `/trend` never builds more than two years of buckets.
-MAX_TREND_WEEKS = 104
 #: Samples may not carry an instant outside the epoch through 2100-01-01
 #: (epoch milliseconds). The GPX exporter clamps legacy rows into the same
 #: range instead of failing the export.
@@ -143,71 +138,16 @@ def _place_not_found() -> HTTPException:
     )
 
 
-def _server_zone() -> tzinfo:
-    """The host's local zone, preferring ``TZ`` then ``/etc/localtime``.
-
-    ``datetime.now().astimezone().tzinfo`` collapses to a fixed offset, which
-    would group historical sessions on the wrong local day across a DST change.
-    Reading the real zone keeps date grouping stable for any date.
-    """
-    candidate = os.getenv("TZ", "").strip().lstrip(":")
-    if candidate:
-        try:
-            return ZoneInfo(candidate)
-        except (ZoneInfoNotFoundError, ValueError):
-            pass
-    try:
-        with open("/etc/localtime", "rb") as handle:
-            return ZoneInfo.from_file(handle)
-    except (OSError, ValueError):
-        return datetime.now().astimezone().tzinfo or UTC
-
-
 def _resolve_zone(tz_name: str | None) -> tzinfo:
-    """Resolve the grouping zone: query ``tz`` -> ``POTAETO_MOVEMENT_TZ`` -> host."""
-    candidate = (tz_name or "").strip() or movement_settings().timezone.strip()
-    if not candidate:
-        return _server_zone()
+    """Resolve the grouping zone: query ``tz`` -> ``POTAETO_MOVEMENT_TZ`` -> host.
+
+    The shared analytics module raises ``ValueError``; the HTTP layer answers
+    an unknown zone with a 400.
+    """
     try:
-        return ZoneInfo(candidate)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise HTTPException(
-            status_code=http_status.HTTP_400_BAD_REQUEST,
-            detail=f"unknown timezone: {candidate}",
-        ) from exc
-
-
-def _local_date(value: datetime, zone: tzinfo) -> date:
-    """The UTC instant's calendar date in the grouping zone."""
-    return _utc(value).astimezone(zone).date()
-
-
-def _local_midnight_utc(day: date, zone: tzinfo) -> datetime:
-    """The UTC instant at which ``day`` starts in the grouping zone."""
-    return datetime.combine(day, dt_time.min, tzinfo=zone).astimezone(UTC)
-
-
-def _recorded_between(
-    db: sqlite3.Connection,
-    user_id: str,
-    status: str,
-    start: date,
-    end: date,
-    zone: tzinfo,
-) -> list[Session]:
-    """Load sessions of one status whose local start date is within ``start..end``."""
-    start_utc = _local_midnight_utc(start, zone)
-    end_utc = _local_midnight_utc(end + timedelta(days=1), zone)
-    rows = fetch_all(
-        db,
-        """
-        SELECT * FROM movement_sessions
-        WHERE user_id = ? AND status = ? AND started_at >= ? AND started_at < ?
-        ORDER BY started_at, id
-        """,
-        (user_id, status, _iso(start_utc), _iso(end_utc)),
-    )
-    return [Session.from_row(row) for row in rows]
+        return analytics.resolve_zone(tz_name)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
 
 
 def _session_by_raw_sha(
@@ -364,34 +304,21 @@ def _summary_bounds(
     to_date: date | None,
     zone: tzinfo,
 ) -> tuple[date, date]:
-    """Resolve an explicit range, else the period's range in ``zone``."""
-    today = datetime.now(UTC).astimezone(zone).date()
-    if from_date is not None or to_date is not None:
-        start = from_date or to_date or today
-        end = to_date or from_date or today
-        if start > end:
-            raise _bad_request(ValueError("from must not be after to"))
-        return start, end
-    if period == "week":
-        start = today - timedelta(days=today.weekday())
-        return start, start + timedelta(days=6)
-    if period == "month":
-        start = today.replace(day=1)
-        next_month = (start + timedelta(days=32)).replace(day=1)
-        return start, next_month - timedelta(days=1)
-    if period == "year":
-        return today.replace(month=1, day=1), today.replace(month=12, day=31)
-    # "all": from the first recorded or candidate session, through today.
-    row = fetch_one(
-        db,
-        "SELECT MIN(started_at) FROM movement_sessions "
-        "WHERE user_id = ? AND status IN ('recorded', 'candidate')",
-        (user_id,),
-    )
-    earliest = None if row is None else row[0]
-    if earliest is None:
-        return today, today
-    return min(_local_date(_parse(earliest), zone), today), today
+    """Resolve an explicit range, else the period's range in ``zone``.
+
+    A backwards explicit range is the HTTP layer's 400, as before.
+    """
+    try:
+        return analytics.summary_bounds(
+            db,
+            user_id,
+            period,
+            zone,
+            from_date=from_date,
+            to_date=to_date,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
 
 
 class PointIn(BaseModel):
@@ -1370,36 +1297,18 @@ def get_summary(
     """
     zone = _resolve_zone(tz)
     start, end = _summary_bounds(db, ctx.user_id, period, from_date, to_date, zone)
-    sessions = _recorded_between(db, ctx.user_id, "recorded", start, end, zone)
-    candidates = _recorded_between(db, ctx.user_id, "candidate", start, end, zone)
-
-    active_days = {
-        _local_date(_parse(session.started_at), zone)
-        for session in sessions
-        if session.moving_s >= ACTIVE_DAY_MOVING_S
-    }
-    longest = (
-        max(sessions, key=lambda session: (session.moving_s, session.distance_m))
-        if sessions
-        else None
-    )
+    block = analytics.summary_block(db, ctx.user_id, start, end, zone)
+    longest = block["longest"]
 
     return SummaryResponse(
-        from_date=start.isoformat(),
-        to_date=end.isoformat(),
-        sessions=len(sessions),
-        active_days=len(active_days),
-        moving_s=sum(session.moving_s for session in sessions),
-        distance_m=sum(session.distance_m for session in sessions),
-        longest=None
-        if longest is None
-        else LongestSummary(
-            activity_id=longest.id,
-            started_at=longest.started_at,
-            moving_s=longest.moving_s,
-            distance_m=longest.distance_m,
-        ),
-        candidate_count=len(candidates),
+        from_date=block["from_date"],
+        to_date=block["to_date"],
+        sessions=block["sessions"],
+        active_days=block["active_days"],
+        moving_s=block["moving_s"],
+        distance_m=block["distance_m"],
+        longest=None if longest is None else LongestSummary(**longest),
+        candidate_count=block["candidate_count"],
     )
 
 
@@ -1412,36 +1321,8 @@ def get_trend(
 ) -> TrendResponse:
     """Monday-anchored weekly buckets, oldest first, with empty weeks included."""
     zone = _resolve_zone(tz)
-    today = datetime.now(UTC).astimezone(zone).date()
-    current_monday = today - timedelta(days=today.weekday())
-    starts = [
-        current_monday - timedelta(days=7 * (weeks - 1 - index))
-        for index in range(weeks)
-    ]
-    sessions = _recorded_between(
-        db, ctx.user_id, "recorded", starts[0], starts[-1] + timedelta(days=6), zone
-    )
-
-    buckets = {
-        start: {
-            "sessions": 0,
-            "moving_s": 0,
-            "distance_m": 0.0,
-            "active_days": set(),
-        }
-        for start in starts
-    }
-    for session in sessions:
-        local = _local_date(_parse(session.started_at), zone)
-        start = local - timedelta(days=local.weekday())
-        bucket = buckets.get(start)
-        if bucket is None:
-            continue
-        bucket["sessions"] += 1
-        bucket["moving_s"] += session.moving_s
-        bucket["distance_m"] += session.distance_m
-        if session.moving_s >= ACTIVE_DAY_MOVING_S:
-            bucket["active_days"].add(local)
+    starts = analytics.week_starts(zone, weeks)
+    buckets = analytics.weekly_buckets(db, ctx.user_id, starts, zone)
 
     return TrendResponse(
         weeks=[
@@ -1467,55 +1348,12 @@ def get_records(
     # ``tz`` is accepted for parity with the other analytics routes and to
     # reject an unknown zone; record values are timezone-independent.
     _resolve_zone(tz)
-    rows = fetch_all(
-        db,
-        "SELECT * FROM movement_sessions WHERE user_id = ? AND status = 'recorded' "
-        "ORDER BY started_at, id",
-        (ctx.user_id,),
-    )
-    sessions = [Session.from_row(row) for row in rows]
-    records: list[RecordEntry] = []
-
-    if sessions:
-        longest_time = max(sessions, key=lambda session: session.duration_s)
-        records.append(
-            RecordEntry(
-                name="longest_duration",
-                value=float(longest_time.duration_s),
-                unit="s",
-                activity_id=longest_time.id,
-                started_at=longest_time.started_at,
-            )
-        )
-        longest_distance = max(sessions, key=lambda session: session.distance_m)
-        records.append(
-            RecordEntry(
-                name="longest_distance",
-                value=float(longest_distance.distance_m),
-                unit="m",
-                activity_id=longest_distance.id,
-                started_at=longest_distance.started_at,
-            )
-        )
-        runs = [
-            session
-            for session in sessions
-            if session.kind == "run"
-            and session.distance_m >= 1_000.0
-            and session.avg_pace_s_km is not None
+    return RecordsResponse(
+        records=[
+            RecordEntry(**entry)
+            for entry in analytics.personal_records(db, ctx.user_id)
         ]
-        if runs:
-            fastest = min(runs, key=lambda session: session.avg_pace_s_km or 0.0)
-            records.append(
-                RecordEntry(
-                    name="fastest_run_pace",
-                    value=float(fastest.avg_pace_s_km or 0.0),
-                    unit="s/km",
-                    activity_id=fastest.id,
-                    started_at=fastest.started_at,
-                )
-            )
-    return RecordsResponse(records=records)
+    )
 
 
 @router.get("/sessions/{session_id}/route.geojson")
