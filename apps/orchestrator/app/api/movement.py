@@ -1135,9 +1135,9 @@ def complete_session(
 def list_sessions(
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
-    from_date: date | None = Query(default=None, alias="from"),
-    to_date: date | None = Query(default=None, alias="to"),
-    kind: SessionKind | None = Query(default=None),
+    from_date: date | None = Query(default=None, alias="from"),  # noqa: B008 - FastAPI query idiom
+    to_date: date | None = Query(default=None, alias="to"),  # noqa: B008 - FastAPI query idiom
+    kind: SessionKind | None = Query(default=None),  # noqa: B008 - FastAPI query idiom
     status_filter: Literal[
         "pending", "recorded", "candidate", "dismissed", "all"
     ] | None = Query(default=None, alias="status"),
@@ -1317,9 +1317,9 @@ def recompute_session(
 def get_summary(
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
-    period: SummaryPeriod = Query(default="week"),
-    from_date: date | None = Query(default=None, alias="from"),
-    to_date: date | None = Query(default=None, alias="to"),
+    period: SummaryPeriod = Query(default="week"),  # noqa: B008 - FastAPI query idiom
+    from_date: date | None = Query(default=None, alias="from"),  # noqa: B008 - FastAPI query idiom
+    to_date: date | None = Query(default=None, alias="to"),  # noqa: B008 - FastAPI query idiom
     tz: str | None = Query(default=None),
 ) -> SummaryResponse:
     """Totals over recorded sessions, grouped by the owner's local dates.

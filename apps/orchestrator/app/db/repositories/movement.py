@@ -79,7 +79,9 @@ def _choice(value: str, allowed: tuple[str, ...], field: str) -> str:
 def _text(value: str, field: str, cap: int) -> str:
     """Require a non-blank string capped at ``cap`` characters."""
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be text")
+        # ValueError, not TypeError: every validation failure in this module is
+        # a ValueError so the HTTP layer maps it to one 400 path.
+        raise ValueError(f"{field} must be text")  # noqa: TRY004
     cleaned = value.strip()
     if not cleaned:
         raise ValueError(f"{field} must not be empty")
@@ -111,7 +113,9 @@ def _timestamp(value: str, field: str) -> str:
 def _finite(value: Any, field: str) -> float:
     """Coerce a finite number, rejecting bools and NaN/inf."""
     if isinstance(value, bool):
-        raise ValueError(f"{field} must be a number")
+        # ValueError, not TypeError: every validation failure in this module is
+        # a ValueError so the HTTP layer maps it to one 400 path.
+        raise ValueError(f"{field} must be a number")  # noqa: TRY004
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
@@ -137,7 +141,9 @@ def _longitude(value: Any) -> float:
 
 def _radius(value: Any) -> int:
     if isinstance(value, bool):
-        raise ValueError("radius_m must be a positive integer")
+        # ValueError, not TypeError: every validation failure in this module is
+        # a ValueError so the HTTP layer maps it to one 400 path.
+        raise ValueError("radius_m must be a positive integer")  # noqa: TRY004
     try:
         number = int(value)
     except (TypeError, ValueError) as exc:
