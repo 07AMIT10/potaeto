@@ -197,6 +197,63 @@ describe('MovementShell', () => {
     });
   });
 
+  it('appends the next page on Load more until a short page ends the list', async () => {
+    const pageOne = Array.from({ length: 100 }, (_, index) =>
+      session({ id: `act_${index}` }),
+    );
+    api.listSessions.mockImplementation(async (params: ListSessionsParams = {}) =>
+      params.offset ? [session({ id: 'act_old', placeId: null })] : pageOne,
+    );
+
+    render(<MovementShell />);
+
+    expect(await screen.findByText(/newest 100 shown/i)).toBeInTheDocument();
+    expect(api.listSessions).toHaveBeenCalledWith(
+      expect.objectContaining({ limit: 100 }),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+
+    expect(await screen.findByText('101 sessions in this view')).toBeInTheDocument();
+    expect(api.listSessions).toHaveBeenLastCalledWith(
+      expect.objectContaining({ limit: 100, offset: 100 }),
+    );
+    // A page shorter than the page size means everything is loaded.
+    expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the loaded rows and retries when a Load more page fails', async () => {
+    const pageOne = Array.from({ length: 100 }, (_, index) =>
+      session({ id: `act_${index}` }),
+    );
+    let calls = 0;
+    api.listSessions.mockImplementation(async (params: ListSessionsParams = {}) => {
+      calls += 1;
+      if (params.offset) {
+        if (calls === 2) throw new Error('page 2 failed');
+        return [session({ id: 'act_old', placeId: null })];
+      }
+      return pageOne;
+    });
+
+    render(<MovementShell />);
+
+    expect(await screen.findByText(/newest 100 shown/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(within(alert).getByText(/could not load older walks/i)).toBeInTheDocument();
+    expect(within(alert).getByText(/page 2 failed/i)).toBeInTheDocument();
+    // The first page stays on screen; only the extra page is missing.
+    expect(screen.getByText(/newest 100 shown/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
+
+    expect(await screen.findByText('101 sessions in this view')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Load more' })).not.toBeInTheDocument();
+  });
+
   it('ignores an older filter response that resolves after the newer one', async () => {
     let resolveAll!: (rows: MovementSession[]) => void;
     api.listSessions.mockImplementation((params: ListSessionsParams = {}) => {

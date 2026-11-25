@@ -27,6 +27,12 @@ const FILTERS: Array<{ id: Filter; label: string }> = [
   { id: 'dismissed', label: 'Dismissed' },
 ];
 
+/**
+ * One page of the archive list. The core caps `limit` at 100 and supports
+ * `offset`, so older walks stay reachable by appending pages.
+ */
+const PAGE_SIZE = 100;
+
 const FILTER_PARAMS: Record<Filter, ListSessionsParams> = {
   all: { status: 'recorded' },
   walks: { status: 'recorded', kind: 'walk' },
@@ -132,6 +138,16 @@ export function MovementShell() {
   // Filters are switched faster than a slow core answers. Only the newest
   // request may write state; an older reply arriving last is discarded.
   const listRequestRef = useRef(0);
+  // Server rows fetched for the current view (before the defensive client
+  // filter), i.e. the offset the next "Load more" page starts at.
+  const loadedRef = useRef(0);
+  // True while the last page returned a full `PAGE_SIZE`, so another page may
+  // exist. The core reports only the page length, not a real total.
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  // A failed "Load more" page keeps the loaded list and offers a retry; it
+  // must not blank the archive like a failed first page does.
+  const [moreError, setMoreError] = useState<string | null>(null);
 
   const [summary, setSummary] = useState<MovementSummary | null>(null);
   const [trend, setTrend] = useState<MovementTrend | null>(null);
@@ -139,30 +155,65 @@ export function MovementShell() {
   const [overviewLoading, setOverviewLoading] = useState(true);
   const [overviewError, setOverviewError] = useState<string | null>(null);
 
-  const loadSessions = useCallback(async () => {
-    const requestId = listRequestRef.current + 1;
-    listRequestRef.current = requestId;
-    setLoading(true);
-    setError(null);
-    setActionError(null);
-    setSessions([]);
-    try {
-      const rows = await api.listSessions({ ...FILTER_PARAMS[filter], limit: 100 });
-      if (requestId !== listRequestRef.current) return;
-      const status = statusFor(filter);
-      const kind = kindFor(filter);
-      // The core already filters; drop anything that belongs to another view so
-      // candidate and dismissed rows can never leak into the archive totals.
-      setSessions(
-        rows.filter((row) => row.status === status && (kind === null || row.kind === kind)),
-      );
-    } catch (err) {
-      if (requestId !== listRequestRef.current) return;
-      setError(err instanceof Error ? err.message : 'Could not load your walks.');
-    } finally {
-      if (requestId === listRequestRef.current) setLoading(false);
-    }
-  }, [api, filter]);
+  const loadSessions = useCallback(
+    async (mode: 'replace' | 'append' = 'replace') => {
+      const requestId = listRequestRef.current + 1;
+      listRequestRef.current = requestId;
+      if (mode === 'append') {
+        setLoadingMore(true);
+        setMoreError(null);
+      } else {
+        setLoading(true);
+        setError(null);
+        setActionError(null);
+        setMoreError(null);
+        setSessions([]);
+      }
+      try {
+        const offset = mode === 'append' ? loadedRef.current : 0;
+        const rows = await api.listSessions({
+          ...FILTER_PARAMS[filter],
+          limit: PAGE_SIZE,
+          ...(offset > 0 ? { offset } : {}),
+        });
+        if (requestId !== listRequestRef.current) return;
+        const status = statusFor(filter);
+        const kind = kindFor(filter);
+        // The core already filters; drop anything that belongs to another view
+        // so candidate and dismissed rows can never leak into the totals.
+        const view = rows.filter(
+          (row) => row.status === status && (kind === null || row.kind === kind),
+        );
+        loadedRef.current = offset + rows.length;
+        // A short page means the core returned everything that matches; the
+        // list response carries no total, so this is the honest end signal.
+        setHasMore(rows.length >= PAGE_SIZE);
+        if (mode === 'append') {
+          setSessions((previous) => {
+            const known = new Set(previous.map((row) => row.id));
+            return [...previous, ...view.filter((row) => !known.has(row.id))];
+          });
+        } else {
+          setSessions(view);
+        }
+      } catch (err) {
+        if (requestId !== listRequestRef.current) return;
+        if (mode === 'append') {
+          setMoreError(
+            err instanceof Error ? err.message : 'Could not load older walks.',
+          );
+        } else {
+          setError(err instanceof Error ? err.message : 'Could not load your walks.');
+        }
+      } finally {
+        if (requestId === listRequestRef.current) {
+          if (mode === 'append') setLoadingMore(false);
+          else setLoading(false);
+        }
+      }
+    },
+    [api, filter],
+  );
 
   const loadOverview = useCallback(async () => {
     setOverviewLoading(true);
@@ -406,6 +457,28 @@ export function MovementShell() {
 
       {!error && loading && <ListSkeleton />}
 
+      {!loading && !error && moreError && (
+        <div className="card p-3 text-center" role="alert">
+          <p className="text-sm font-semibold text-[var(--foreground)]">
+            Could not load older walks
+          </p>
+          <p className="mt-1 break-words text-xs text-[var(--muted)]">{moreError}</p>
+        </div>
+      )}
+
+      {!error && !loading && hasMore && (
+        <div className="flex flex-col items-center gap-2">
+          <button
+            type="button"
+            className="btn-secondary min-h-11 px-4 py-2 text-xs"
+            disabled={loadingMore}
+            onClick={() => void loadSessions('append')}
+          >
+            {loadingMore ? 'Loading…' : 'Load more'}
+          </button>
+        </div>
+      )}
+
       {archiveEmpty && (
         <div className="card p-8 text-center">
           <p className="text-3xl" aria-hidden>
@@ -447,7 +520,9 @@ export function MovementShell() {
 
       {!loading && !error && sessions.length > 0 && (
         <p className="text-center text-[11px] text-[var(--muted)]">
-          {sessions.length} {sessions.length === 1 ? 'session' : 'sessions'} in this view
+          {hasMore
+            ? `Newest ${sessions.length} shown — older walks available below`
+            : `${sessions.length} ${sessions.length === 1 ? 'session' : 'sessions'} in this view`}
         </p>
       )}
     </section>
