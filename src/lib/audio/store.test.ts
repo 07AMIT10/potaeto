@@ -5,9 +5,11 @@ import {
   PlayerStore,
   quantizePosition,
   readResumePosition,
+  readStoredRequest,
+  resetLastKnownRequestForTests,
 } from './store';
 import type { ProgressSink } from './progress';
-import type { PlayRequest } from './types';
+import { idlePlayerState, type PlayRequest } from './types';
 import { FakeEngine, makeRequest, memoryStorage } from './fake-engine.test-helper';
 
 const NOW_START = 1_000_000;
@@ -417,5 +419,249 @@ describe('PlayerStore', () => {
     expect(engine.loadCalls).toHaveLength(2);
     expect(engine.loadCalls[1]).toMatchObject({ mediaId: 'a3', assetId: 'a3' });
     expect(store.getChapterIndex()).toBe(2);
+  });
+});
+
+describe('stored playback request (reload / restart reconnect)', () => {
+  it('round-trips the request through storage with the safe fields', async () => {
+    const { storage, store } = setup();
+    await store.start(
+      makeRequest({
+        workId: 'w1',
+        chapterId: 'c2',
+        assetId: 'asset-1',
+        chapters: [
+          { id: 'c1', title: 'One', startMs: 0, assetId: 'asset-1' },
+          { id: 'c2', title: 'Two', startMs: 60_000 },
+        ],
+      }),
+    );
+
+    const restored = readStoredRequest(storage, NOW_START + 1000);
+    expect(restored).toMatchObject({
+      url: '/v1/library/media/asset-1?t=ticket',
+      mediaId: 'asset-1',
+      assetId: 'asset-1',
+      workId: 'w1',
+      chapterId: 'c2',
+      title: 'Test Book',
+      artist: 'Test Author',
+      durationMs: 600_000,
+      isHls: false,
+    });
+    expect(restored?.chapters[0]).toMatchObject({ id: 'c1', title: 'One', startMs: 0 });
+    expect(restored?.chapters[1]?.id).toBe('c2');
+    // The restored request hydrates a fresh store after a simulated reload.
+    resetLastKnownRequestForTests();
+    const second = new PlayerStore({
+      engine: new FakeEngine(),
+      storage,
+      now: () => NOW_START + 1000,
+    });
+    stores.push(second);
+    expect(second.getRequest()).toMatchObject({ mediaId: 'asset-1', title: 'Test Book' });
+    expect(second.getBook()).toMatchObject({ id: 'asset-1', author: 'Test Author' });
+  });
+
+  it('discards stored requests that are stale or malformed', () => {
+    const storage = memoryStorage();
+    const week = 7 * 24 * 60 * 60 * 1000;
+
+    storage.setItem(
+      'potaeto.audiobook.request',
+      JSON.stringify({ version: 99, savedAt: NOW_START, request: makeRequest() }),
+    );
+    expect(readStoredRequest(storage, NOW_START)).toBeNull();
+
+    storage.setItem(
+      'potaeto.audiobook.request',
+      JSON.stringify({
+        version: 1,
+        savedAt: NOW_START - week - 1,
+        request: makeRequest(),
+      }),
+    );
+    expect(readStoredRequest(storage, NOW_START)).toBeNull();
+
+    storage.setItem('potaeto.audiobook.request', 'not json at all');
+    expect(readStoredRequest(storage, NOW_START)).toBeNull();
+
+    storage.setItem(
+      'potaeto.audiobook.request',
+      JSON.stringify({ version: 1, savedAt: NOW_START, request: { mediaId: 'x' } }),
+    );
+    expect(readStoredRequest(storage, NOW_START)).toBeNull();
+
+    // Unknown key: null, not a throw.
+    expect(readStoredRequest(memoryStorage(), NOW_START)).toBeNull();
+  });
+});
+
+describe('adopting a native session that is already playing', () => {
+  it('restores the request and adopts the playing position after a reload', async () => {
+    const storage = memoryStorage();
+    const first = new PlayerStore({
+      engine: new FakeEngine(),
+      progress: { save: vi.fn(async () => true) },
+      storage,
+      now: () => NOW_START,
+    });
+    stores.push(first);
+    await first.start(makeRequest({ startPositionMs: 0 }));
+
+    // Simulate a WebView reload: the module cache is gone, storage survives.
+    resetLastKnownRequestForTests();
+
+    const sink: ProgressSink = { save: vi.fn(async () => true) };
+    const engine = new FakeEngine();
+    // The native service kept playing for an hour while the WebView was frozen.
+    engine.state = {
+      ...idlePlayerState(),
+      status: 'playing',
+      isPlaying: true,
+      positionMs: 3_600_000,
+      durationMs: 7_200_000,
+      mediaId: 'asset-1',
+    };
+    const second = new PlayerStore({
+      engine,
+      progress: sink,
+      storage,
+      now: () => NOW_START + 1000,
+    });
+    stores.push(second);
+
+    await vi.waitFor(() => expect(second.getSnapshot().status).toBe('playing'));
+    expect(second.getRequest()).toMatchObject({ mediaId: 'asset-1', title: 'Test Book' });
+    expect(second.getPosition()).toBe(3_600_000);
+    // The progress writer resumes with the true position, not the stale one.
+    expect(sink.save).toHaveBeenCalledWith(
+      expect.objectContaining({ assetId: 'asset-1', positionMs: 3_600_000 }),
+    );
+  });
+
+  it('adopts again when the app becomes visible after the WebView froze', async () => {
+    const storage = memoryStorage();
+    const first = new PlayerStore({
+      engine: new FakeEngine(),
+      progress: { save: vi.fn(async () => true) },
+      storage,
+      now: () => NOW_START,
+    });
+    stores.push(first);
+    await first.start(makeRequest({ startPositionMs: 0 }));
+    resetLastKnownRequestForTests();
+
+    const sink: ProgressSink = { save: vi.fn(async () => true) };
+    const engine = new FakeEngine();
+    const second = new PlayerStore({
+      engine,
+      progress: sink,
+      storage,
+      now: () => NOW_START + 1000,
+    });
+    stores.push(second);
+    // The stored request restores the mini player's metadata immediately; the
+    // native position/status only arrive on the next sync.
+    expect(second.getRequest()).toMatchObject({ mediaId: 'asset-1' });
+    expect(second.getSnapshot().status).toBe('idle');
+
+    // While backgrounded the native service advanced; the store is only told
+    // on the next foreground (visibilitychange), via sync().
+    engine.state = {
+      ...idlePlayerState(),
+      status: 'playing',
+      isPlaying: true,
+      positionMs: 2_500_000,
+      durationMs: 7_200_000,
+      mediaId: 'asset-1',
+    };
+    document.dispatchEvent(new Event('visibilitychange'));
+
+    await vi.waitFor(() => expect(second.getPosition()).toBe(2_500_000));
+    expect(second.getSnapshot()).toMatchObject({ status: 'playing', mediaId: 'asset-1' });
+    expect(sink.save).toHaveBeenCalledWith(
+      expect.objectContaining({ assetId: 'asset-1', positionMs: 2_500_000 }),
+    );
+  });
+
+  it('leaves the store untouched when the native session is a different book', async () => {
+    const { engine, sink, store } = setup();
+    await store.start(makeRequest({ startPositionMs: 0 }));
+    vi.mocked(sink.save).mockClear();
+
+    engine.state = {
+      ...idlePlayerState(),
+      status: 'playing',
+      isPlaying: true,
+      positionMs: 9_000_000,
+      durationMs: 7_200_000,
+      mediaId: 'asset-99',
+    };
+    await store.sync();
+
+    expect(store.getRequest()?.mediaId).toBe('asset-1');
+    expect(store.getSnapshot().mediaId).toBe('asset-1');
+    expect(store.getPosition()).toBe(0);
+    expect(sink.save).not.toHaveBeenCalled();
+  });
+
+  it('does not resurrect the mini player from a stored request of another book', async () => {
+    const storage = memoryStorage();
+    const first = new PlayerStore({
+      engine: new FakeEngine(),
+      progress: { save: vi.fn(async () => true) },
+      storage,
+      now: () => NOW_START,
+    });
+    stores.push(first);
+    await first.start(makeRequest({ startPositionMs: 0 }));
+    resetLastKnownRequestForTests();
+
+    const engine = new FakeEngine();
+    engine.state = {
+      ...idlePlayerState(),
+      status: 'playing',
+      isPlaying: true,
+      positionMs: 4_000_000,
+      durationMs: 7_200_000,
+      mediaId: 'asset-99',
+    };
+    const second = new PlayerStore({
+      engine,
+      progress: { save: vi.fn(async () => true) },
+      storage,
+      now: () => NOW_START + 1000,
+    });
+    stores.push(second);
+    await vi.waitFor(() => expect(second.getRequest()).not.toBeNull());
+
+    // The stored request is for asset-1; the native session is asset-99, so
+    // the store must not adopt the foreign metadata or position.
+    expect(second.getRequest()?.mediaId).toBe('asset-1');
+    expect(second.getBook()?.id).toBe('asset-1');
+    expect(second.getPosition()).toBe(0);
+  });
+
+  it('ignores a stale in-flight sync snapshot after a new load starts', async () => {
+    const { engine, store } = setup();
+    // The engine reports the previous session until load() swaps sources.
+    engine.state = {
+      ...idlePlayerState(),
+      status: 'playing',
+      isPlaying: true,
+      positionMs: 111,
+      durationMs: 7_200_000,
+      mediaId: 'asset-0',
+    };
+
+    const syncing = store.sync();
+    await store.start(makeRequest({ startPositionMs: 0 }));
+    await syncing;
+
+    // The late snapshot (asset-0) must not roll the store back to asset-0.
+    expect(store.getRequest()?.mediaId).toBe('asset-1');
+    expect(store.getSnapshot().mediaId).toBe('asset-1');
+    expect(store.getPosition()).toBe(0);
   });
 });

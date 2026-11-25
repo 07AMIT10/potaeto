@@ -36,6 +36,11 @@ const CHAPTER_END_EPSILON_MS = 250;
 const RESUME_SAVE_MIN_DELTA_MS = 1000;
 const MAX_RESUME_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const ENDED_GRACE_MS = 3000;
+/** Storage key for the cross-route/cross-reload playback request. */
+const REQUEST_STORAGE_KEY = 'potaeto.audiobook.request';
+const REQUEST_STORAGE_VERSION = 1;
+/** A stored request older than this is treated as stale and discarded. */
+const MAX_REQUEST_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface StorageLike {
   getItem(key: string): string | null;
@@ -163,7 +168,9 @@ export function quantizePosition(positionMs: number): number {
 
 /**
  * The current request survives route changes because the engine (native
- * service or the `<audio>` element) keeps playing when a page unmounts.
+ * service or the `<audio>` element) keeps playing when a page unmounts. It is
+ * also mirrored into storage so a reloaded WebView / restarted app can
+ * reconnect to a native session that kept playing (see `readStoredRequest`).
  */
 let lastKnownRequest: PlayRequest | null = null;
 
@@ -174,6 +181,119 @@ export function getLastKnownRequest(): PlayRequest | null {
 /** Test hook: forget the cross-route request cache. */
 export function resetLastKnownRequestForTests(): void {
   lastKnownRequest = null;
+}
+
+/** Serialize only the fields a restored request needs; unknown extras are dropped. */
+function storedRequestPayload(request: PlayRequest, savedAt: number): string {
+  return JSON.stringify({
+    version: REQUEST_STORAGE_VERSION,
+    savedAt,
+    request: {
+      url: request.url,
+      mediaId: request.mediaId,
+      ...(request.assetId != null ? { assetId: request.assetId } : {}),
+      ...(request.workId ? { workId: request.workId } : {}),
+      title: request.title,
+      artist: request.artist,
+      ...(request.artworkUrl ? { artworkUrl: request.artworkUrl } : {}),
+      durationMs: request.durationMs,
+      startPositionMs: request.startPositionMs,
+      rate: request.rate,
+      isHls: request.isHls,
+      ...(request.chapterId ? { chapterId: request.chapterId } : {}),
+      chapters: request.chapters.map((chapter) => ({
+        ...(chapter.id ? { id: chapter.id } : {}),
+        title: chapter.title,
+        startMs: chapter.startMs,
+        ...(chapter.endMs !== undefined ? { endMs: chapter.endMs } : {}),
+        ...(chapter.assetId !== undefined ? { assetId: chapter.assetId } : {}),
+      })),
+    },
+  });
+}
+
+/**
+ * Read a persisted request back. Tolerant by design: unknown versions, a
+ * missing/invalid shape, or an entry older than `MAX_REQUEST_AGE_MS` all
+ * return `null` so a corrupt or stale write can never break start-up.
+ */
+export function readStoredRequest(
+  storage: StorageLike | null,
+  now = Date.now(),
+): PlayRequest | null {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(REQUEST_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as {
+      version?: unknown;
+      savedAt?: unknown;
+      request?: unknown;
+    };
+    if (parsed.version !== REQUEST_STORAGE_VERSION) return null;
+    if (typeof parsed.savedAt !== 'number' || !Number.isFinite(parsed.savedAt)) {
+      return null;
+    }
+    if (now - parsed.savedAt > MAX_REQUEST_AGE_MS || parsed.savedAt > now) {
+      return null;
+    }
+    const request = parsed.request as Partial<PlayRequest> | null;
+    if (
+      !request ||
+      typeof request !== 'object' ||
+      typeof request.url !== 'string' ||
+      !request.url ||
+      typeof request.mediaId !== 'string' ||
+      !request.mediaId ||
+      typeof request.title !== 'string' ||
+      !request.title ||
+      typeof request.artist !== 'string' ||
+      !Number.isFinite(Number(request.durationMs)) ||
+      !Number.isFinite(Number(request.startPositionMs)) ||
+      !Number.isFinite(Number(request.rate)) ||
+      typeof request.isHls !== 'boolean' ||
+      !Array.isArray(request.chapters)
+    ) {
+      return null;
+    }
+    const chapters = request.chapters.map((chapter) => {
+      const item = (chapter ?? {}) as Partial<Chapter>;
+      const startMs = Number(item.startMs);
+      return {
+        ...(typeof item.id === 'string' && item.id ? { id: item.id } : {}),
+        title: typeof item.title === 'string' ? item.title : '',
+        startMs: Number.isFinite(startMs) ? startMs : 0,
+        ...(item.endMs !== undefined && Number.isFinite(Number(item.endMs))
+          ? { endMs: Number(item.endMs) }
+          : {}),
+        ...(item.assetId === null || typeof item.assetId === 'string'
+          ? { assetId: item.assetId }
+          : {}),
+      } satisfies Chapter;
+    });
+    return {
+      url: request.url,
+      mediaId: request.mediaId,
+      ...(request.assetId != null ? { assetId: request.assetId } : {}),
+      ...(typeof request.workId === 'string' ? { workId: request.workId } : {}),
+      title: request.title,
+      artist:
+        typeof request.artist === 'string' ? request.artist : 'Unknown author',
+      ...(typeof request.artworkUrl === 'string' && request.artworkUrl
+        ? { artworkUrl: request.artworkUrl }
+        : {}),
+      durationMs: Math.max(0, Math.round(Number(request.durationMs))),
+      startPositionMs: Math.max(0, Math.round(Number(request.startPositionMs))),
+      rate: clampRate(Number(request.rate)),
+      isHls: request.isHls,
+      ...(typeof request.chapterId === 'string' && request.chapterId
+        ? { chapterId: request.chapterId }
+        : {}),
+      chapters,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export class PlayerStore {
@@ -192,6 +312,12 @@ export class PlayerStore {
   private coarseSnapshot: PlayerState = idlePlayerState();
   private positionSnapshot = 0;
   private request: PlayRequest | null = lastKnownRequest;
+  /**
+   * Bumped whenever the store itself initiates a load. An in-flight `sync()`
+   * snapshot that finishes after a `load()` started is stale and must not be
+   * applied (the engine may briefly report the pre-load session).
+   */
+  private loadEpoch = 0;
   /**
    * Explicit chapter cursor for chapter-per-file books. Position-based lookup
    * fails there because every chapter starts at 0 ms, so the store tracks the
@@ -216,8 +342,15 @@ export class PlayerStore {
     void this.flush({ keepalive: true });
   };
   private readonly onVisibilityChange = () => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    if (typeof document === 'undefined') return;
+    if (document.visibilityState === 'hidden') {
       void this.flush({ keepalive: true });
+      return;
+    }
+    // Foreground again: the WebView may have been frozen while the native
+    // service kept playing, so reconnect before the next progress write.
+    if (document.visibilityState === 'visible') {
+      void this.sync();
     }
   };
 
@@ -243,11 +376,16 @@ export class PlayerStore {
     this.engineUnsub = this.engine
       ? this.engine.onState((state) => this.applyEngineState(state))
       : null;
+    this.restoreStoredRequest();
     if (this.request) {
       this.chapterIndexOverride = this.resolveInitialChapterIndex(this.request);
       this.loadBookmarksFromStorage(this.request.mediaId);
     }
     this.bindLifecycle();
+    // A native session may already be playing before this store existed
+    // (WebView reload, app restart). Never during server prerender: the store
+    // has no window there and `sync` would create an HTML engine.
+    if (typeof window !== 'undefined') void this.sync();
   }
 
   /** Create the engine on first client use (never during server prerender). */
@@ -369,6 +507,8 @@ export class PlayerStore {
 
     this.request = normalized;
     lastKnownRequest = normalized;
+    this.persistRequest(normalized);
+    this.loadEpoch += 1;
     this.chapterIndexOverride = this.resolveInitialChapterIndex(normalized);
     this.lastPersistedPosition = startPositionMs;
     this.lastLocalSaveAt = this.now();
@@ -574,13 +714,75 @@ export class PlayerStore {
 
   /**
    * Re-attach to an engine that kept playing while the provider was unmounted.
+   *
+   * Also the reconnect path for a native session that outlived this WebView:
+   * the stored request is restored first (metadata for the mini player and the
+   * progress writer), then the engine state is fetched and adopted.
    */
   async sync(): Promise<void> {
     try {
-      this.applyEngineState(await this.ensureEngine().getState());
+      let restored = false;
+      if (!this.request) restored = this.restoreStoredRequest();
+      if (restored && this.request) {
+        this.chapterIndexOverride = this.resolveInitialChapterIndex(this.request);
+        this.loadBookmarksFromStorage(this.request.mediaId);
+      }
+      const epoch = this.loadEpoch;
+      const native = await this.ensureEngine().getState();
+      // A load()/chapter switch that started while the snapshot was in flight
+      // supersedes it; applying it would roll the UI back to the old session.
+      if (epoch !== this.loadEpoch) return;
+      this.adoptNativeState(native);
     } catch {
       // Leave the last known state untouched.
     }
+  }
+
+  /**
+   * Adopt a native session that is already playing without touching playback.
+   *
+   * The Media3 service may have kept playing while the WebView was frozen; the
+   * store must reconnect (metadata, position, progress writer) with the true
+   * position instead of reloading the book. `load`/`play` are never called
+   * here. A native `mediaId` that does not match the store's request is left
+   * untouched: the store never claims a session for a different book.
+   */
+  private adoptNativeState(native: PlayerState): void {
+    if (!native || this.disposed) return;
+    const nativeMediaId = native.mediaId;
+    const liveStatus =
+      native.status === 'playing' ||
+      native.status === 'paused' ||
+      native.status === 'buffering';
+    const hasLiveSession = Boolean(nativeMediaId) && liveStatus;
+    if (this.request) {
+      // Mismatch: a different book owns the native session.
+      if (nativeMediaId && nativeMediaId !== this.request.mediaId) return;
+      this.applyEngineState(native);
+      return;
+    }
+    if (hasLiveSession) {
+      // Playing session but no metadata to show it with (nothing stored that
+      // matches). Mirror the raw state so at least the position is not lost;
+      // the mini player stays hidden until a book is opened normally.
+      this.applyEngineState(native);
+      return;
+    }
+    // Idle/error native state with no local request: nothing to adopt.
+  }
+
+  /**
+   * Restore the persisted cross-reload request when this store has none. Only
+   * the module cache and `this.request` are set; chapter cursor and bookmarks
+   * are hydrated by the callers.
+   */
+  private restoreStoredRequest(): boolean {
+    if (this.request || this.disposed) return false;
+    const restored = readStoredRequest(this.storage, this.now());
+    if (!restored) return false;
+    lastKnownRequest = restored;
+    this.request = restored;
+    return true;
   }
 
   dispose(options: { disposeEngine?: boolean } = {}): void {
@@ -695,6 +897,8 @@ export class PlayerStore {
 
         this.request = nextRequest;
         lastKnownRequest = nextRequest;
+        this.persistRequest(nextRequest);
+        this.loadEpoch += 1;
         this.chapterIndexOverride = index;
         this.lastPersistedPosition = 0;
         this.lastLocalSaveAt = this.now();
@@ -844,6 +1048,19 @@ export class PlayerStore {
       // Pause, end of book, or the native sleep timer fired: persist the exact
       // stopping point regardless of the throttle windows.
       void this.flush();
+    }
+  }
+
+  /** Mirror the current request into storage for the reload/restart path. */
+  private persistRequest(request: PlayRequest): void {
+    if (!this.storage) return;
+    try {
+      this.storage.setItem(
+        REQUEST_STORAGE_KEY,
+        storedRequestPayload(request, this.now()),
+      );
+    } catch {
+      // Storage full / private mode: the in-memory cache still works.
     }
   }
 
