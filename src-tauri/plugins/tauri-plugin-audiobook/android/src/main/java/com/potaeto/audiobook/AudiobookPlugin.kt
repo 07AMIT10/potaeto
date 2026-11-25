@@ -20,6 +20,15 @@ import app.tauri.plugin.Plugin
 class AudiobookPlugin(private val activity: Activity) : Plugin(activity) {
 
   companion object {
+    /**
+     * Intent extra set on the launch intent when it came from the media
+     * notification (or a cold start from it): the app should show the player.
+     */
+    const val OPEN_PLAYER_EXTRA = "open_player"
+
+    /** Plugin event pushed to JS when the notification asked to open the player. */
+    const val OPEN_PLAYER_EVENT = "open_player"
+
     @Volatile
     private var instance: AudiobookPlugin? = null
 
@@ -38,6 +47,28 @@ class AudiobookPlugin(private val activity: Activity) : Plugin(activity) {
   override fun load(webView: WebView) {
     instance = this
     super.load(webView)
+    // Cold start from the media notification: no JS listener exists yet, so
+    // only arm the pending flag (no event here); the webview consumes it
+    // through `consume_open_player` once it is attached.
+    if (activity.intent?.getBooleanExtra(OPEN_PLAYER_EXTRA, false) == true) {
+      player().requestOpenPlayer()
+    }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    super.onNewIntent(intent)
+    if (!intent.getBooleanExtra(OPEN_PLAYER_EXTRA, false)) return
+    // Warm resume from the media notification: arm the pending flag for the
+    // webview and push the event to JS listeners that are already attached.
+    // The player singleton exists whenever the notification is up, and a
+    // stray tap must not spin up a whole player just to set a flag.
+    AudiobookPlayer.peek()?.let { player ->
+      player.requestOpenPlayer()
+      triggerObject(
+        OPEN_PLAYER_EVENT,
+        OpenPlayerState(open = true, mediaId = player.snapshot().mediaId),
+      )
+    }
   }
 
   private fun player(): AudiobookPlayer = AudiobookPlayer.getInstance(activity)
@@ -133,5 +164,11 @@ class AudiobookPlugin(private val activity: Activity) : Plugin(activity) {
       activity.stopService(Intent(activity, AudiobookService::class.java))
       invoke.resolve()
     }.onFailure { invoke.reject(it.message ?: it.toString()) }
+  }
+
+  @Command
+  fun consumeOpenPlayer(invoke: Invoke) {
+    runCatching { invoke.resolveObject(player().consumeOpenPlayer()) }
+      .onFailure { invoke.reject(it.message ?: it.toString()) }
   }
 }

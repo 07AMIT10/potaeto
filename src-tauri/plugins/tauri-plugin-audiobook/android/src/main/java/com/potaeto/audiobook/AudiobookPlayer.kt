@@ -2,6 +2,7 @@ package com.potaeto.audiobook
 
 import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -89,6 +90,15 @@ class AudiobookPlayer private constructor(context: Context) {
 
   /** Wall clock of the last scheduled progress write, for the 10 s throttle. */
   private var lastProgressReportMs: Long = 0L
+
+  /**
+   * Set when the user tapped the media notification (or cold-started the app
+   * from it) and the player screen should be shown. Consumed by the webview
+   * through `consume_open_player`. `@Volatile` because the flag is written
+   * from the notification/intent path and read from plugin commands.
+   */
+  @Volatile
+  private var pendingOpenPlayer = false
 
   /** The one ExoPlayer instance. `WAKE_MODE_LOCAL` needs the WAKE_LOCK permission. */
   val player: ExoPlayer = ExoPlayer.Builder(appContext)
@@ -253,6 +263,26 @@ class AudiobookPlayer private constructor(context: Context) {
     instance = null
   }
 
+  // ---------------------------------------------------------------------------
+  // Notification deep link
+  // ---------------------------------------------------------------------------
+
+  /** Flags that the player screen should be shown (media notification tap). */
+  fun requestOpenPlayer() {
+    pendingOpenPlayer = true
+  }
+
+  /**
+   * Returns and clears the pending "open the player" request. `open` reflects
+   * the flag before clearing and `mediaId` is the item the notification was
+   * showing, so the webview can navigate there even if playback moved on.
+   */
+  fun consumeOpenPlayer(): OpenPlayerState =
+    OpenPlayerState(
+      open = pendingOpenPlayer,
+      mediaId = declaredMediaId,
+    ).also { pendingOpenPlayer = false }
+
   /** Current state, safe to call at any time (including when idle). */
   fun snapshot(): AudioState {
     val duration = effectiveDurationMs()
@@ -396,6 +426,11 @@ class AudiobookPlayer private constructor(context: Context) {
   private fun launchPendingIntent(): PendingIntent? {
     val intent = appContext.packageManager.getLaunchIntentForPackage(appContext.packageName)
       ?: return null
+    // The media notification must open the audiobook player, not the home
+    // page: the extra tells the app which screen to route to, and SINGLE_TOP
+    // reuses the existing task instead of stacking a duplicate activity.
+    intent.putExtra(AudiobookPlugin.OPEN_PLAYER_EXTRA, true)
+    intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)
     return PendingIntent.getActivity(
       appContext,
       0,
