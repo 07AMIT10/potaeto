@@ -757,6 +757,30 @@ def test_import_rejects_unsupported_extensions_and_oversized_files(
     assert oversized.status_code == 413
 
 
+def test_import_rejects_a_dtd_and_cleans_the_raw_file(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    # Well-formed GPX whose only sin is a DTD declaration.
+    doctype_gpx = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<!DOCTYPE gpx [<!ENTITY laughs "ha">]>'
+        + CLEAN_GPX.read_bytes().split(b"?>", 1)[1]
+    )
+
+    response = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("dtd.gpx", doctype_gpx, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 400
+    assert "DTD" in response.json()["error"]["message"]
+    # The stored raw bytes never outlive the failed parse.
+    assert list(raw_dir.iterdir()) == []
+    assert _count_sessions(api_db) == 0
+
+
 def test_import_is_rate_limited_per_device(
     client, api_db, auth_headers, monkeypatch, tmp_path
 ):

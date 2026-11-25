@@ -34,6 +34,23 @@ _CONTENT_TYPE_FORMATS = {
     "application/tcx+xml": "tcx",
 }
 
+#: A DTD is the only door to entity-expansion abuse (billion laughs). GPX/TCX
+#: never declare one, so any document carrying these markers is rejected
+#: unread. Matching is case-insensitive because XML's own case rules do not
+#: survive the wild.
+_DTD_MARKERS = (b"<!DOCTYPE", b"<!ENTITY")
+
+
+def _reject_dtd(data: bytes) -> None:
+    """Reject XML that declares a DTD or internal entities.
+
+    Raises:
+        ValueError: so the API layer answers the import with a 400.
+    """
+    upper = data.upper()
+    if any(marker in upper for marker in _DTD_MARKERS):
+        raise ValueError("movement import must not declare a DTD")
+
 
 def _local_name(tag: str) -> str:
     """Return an XML tag without its ``{namespace}`` prefix."""
@@ -92,6 +109,7 @@ def parse_gpx(data: bytes) -> list[Point]:
     Raises:
         ValueError: if the bytes are not a GPX document or contain no points.
     """
+    _reject_dtd(data)
     try:
         document = gpxpy.parse(data.decode("utf-8"))
     except (UnicodeDecodeError, ET.ParseError, ValueError) as exc:
@@ -158,6 +176,7 @@ def parse_tcx(data: bytes) -> list[Point]:
     Raises:
         ValueError: if the bytes are not a TCX document or contain no points.
     """
+    _reject_dtd(data)
     try:
         root = ET.fromstring(data)
     except (ET.ParseError, ValueError) as exc:
