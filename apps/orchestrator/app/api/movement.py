@@ -27,7 +27,7 @@ import gpxpy
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi import status as http_status
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.api.rate_limit import enforce_rate_limit
 from app.audit import audit_safely
@@ -49,11 +49,15 @@ logger = logging.getLogger(__name__)
 
 #: One upload chunk may not exceed this many raw samples (design limit).
 MAX_CHUNK_POINTS = 1000
+#: One event batch may not exceed this many events; points are capped at the
+#: same order of magnitude so no single body can spike the store.
+MAX_EVENTS_PER_BATCH = 1_000
+#: One event's serialized payload may not exceed this size on the wire.
+MAX_EVENT_PAYLOAD_BYTES = 4_096
 #: A completed session may not span more than one day.
 MAX_SESSION_SECONDS = 24 * 60 * 60
 #: Duplicate detection compares sessions that started this close together.
-DEDUPE_START_WINDOW = timedelta(minutes=10)
-#: A duplicate must overlap by more than this fraction of the shorter session.
+DEDUPE_START_WINDOW = timedelta(minutes=10)#: A duplicate must overlap by more than this fraction of the shorter session.
 DEDUPE_MIN_OVERLAP = 0.5
 #: Capture precedence when two sessions describe the same walk.
 SOURCE_PRECEDENCE = {"tap": 3, "manual": 3, "import": 2, "auto": 1}
@@ -427,11 +431,25 @@ class EventIn(BaseModel):
     kind: EventKind
     payload: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _bound_payload(self) -> EventIn:
+        """Reject a payload larger than storage will ever keep.
+
+        The stored ``payload_json`` column keeps exactly what the client sent,
+        so the cap lives here, serialized the same way the insert will.
+        """
+        size = len(dump_json(self.payload or {}).encode("utf-8"))
+        if size > MAX_EVENT_PAYLOAD_BYTES:
+            raise ValueError("event payload exceeds 4 KB")
+        return self
+
 
 class EventsIn(BaseModel):
     """A batch of timeline events."""
 
-    events: list[EventIn] = Field(default_factory=list)
+    events: list[EventIn] = Field(
+        default_factory=list, max_length=MAX_EVENTS_PER_BATCH
+    )
 
 
 class EventsAck(BaseModel):

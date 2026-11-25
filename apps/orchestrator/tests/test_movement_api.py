@@ -282,6 +282,41 @@ def test_event_upload_is_idempotent(client, auth_headers):
     assert bad.status_code == 422
 
 
+def test_event_batch_and_payload_are_capped(client, auth_headers):
+    session_id = "act_eventcap"
+    _create(client, auth_headers, id=session_id)
+
+    too_many = [
+        {"seq": index, "t_ms": BASE_MS, "kind": "start"}
+        for index in range(1_001)
+    ]
+    assert _upload_events(client, auth_headers, session_id, too_many).status_code == 422
+
+    oversized = [
+        {
+            "seq": 0,
+            "t_ms": BASE_MS,
+            "kind": "start",
+            "payload": {"blob": "x" * 5_000},
+        }
+    ]
+    assert (
+        _upload_events(client, auth_headers, session_id, oversized).status_code == 422
+    )
+
+    # A batch at the cap with payloads at the cap is accepted.
+    at_cap = [
+        {
+            "seq": index,
+            "t_ms": BASE_MS,
+            "kind": "start",
+            "payload": {"blob": "x" * 4_080},
+        }
+        for index in range(1_000)
+    ]
+    assert _upload_events(client, auth_headers, session_id, at_cap).status_code == 200
+
+
 def test_complete_computes_metrics_and_is_idempotent(client, auth_headers):
     session_id = "act_complete1"
     points = _track(120)
