@@ -1691,14 +1691,10 @@ def delete_place(
 ) -> Response:
     """Hard-delete a place; linked sessions keep history with a NULL place.
 
-    A repeat delete stays a 204, while an id that belongs to another user is a
-    404 so one owner can never confirm or clear another owner's place.
+    Repeats stay a 204, and a foreign id is indistinguishable from a missing
+    one: :meth:`PlaceRepo.delete` only ever touches the caller's own rows, so
+    one owner can neither confirm nor clear another owner's place.
     """
-    row = fetch_one(
-        db, "SELECT user_id FROM movement_places WHERE id = ?", (place_id,)
-    )
-    if row is not None and row["user_id"] != ctx.user_id:
-        raise _place_not_found()
     PlaceRepo(db).delete(ctx.user_id, place_id)
     return Response(status_code=http_status.HTTP_204_NO_CONTENT)
 
