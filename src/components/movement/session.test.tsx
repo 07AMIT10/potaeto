@@ -344,8 +344,16 @@ describe('SessionDetail', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /delete this walk/i }));
     expect(api.deleteSession).not.toHaveBeenCalled();
-    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toBeInTheDocument();
+    // Focus moves into the dialog when it opens…
+    expect(dialog).toHaveFocus();
 
+    fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
+    // …and returns to the trigger when it closes.
+    expect(screen.getByRole('button', { name: /delete this walk/i })).toHaveFocus();
+
+    fireEvent.click(screen.getByRole('button', { name: /delete this walk/i }));
     fireEvent.click(screen.getByRole('button', { name: /delete permanently/i }));
     await waitFor(() => {
       expect(api.deleteSession).toHaveBeenCalledWith('act_1');

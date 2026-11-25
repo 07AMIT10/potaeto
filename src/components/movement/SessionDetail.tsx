@@ -162,6 +162,8 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
   const cursorFrameRef = useRef(0);
   const placePickerRef = useRef<HTMLDivElement | null>(null);
   const placeNameRef = useRef<HTMLInputElement | null>(null);
+  const deleteDialogRef = useRef<HTMLDivElement | null>(null);
+  const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
 
   const focusPlacePicker = useCallback(() => {
     const picker = placePickerRef.current;
@@ -186,6 +188,21 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
       if (cursorFrameRef.current) cancelAnimationFrame(cursorFrameRef.current);
     };
   }, []);
+
+  // The delete confirmation is an alertdialog: focus must land inside it when
+  // it opens, and return to its trigger when it closes, or keyboard users can
+  // Tab straight past the warning. Successful deletion unmounts the page, so
+  // restoring onto a detached trigger there is a harmless no-op.
+  const deleteWasOpenRef = useRef(false);
+  useEffect(() => {
+    if (confirmDelete) {
+      deleteWasOpenRef.current = true;
+      deleteDialogRef.current?.focus();
+    } else if (deleteWasOpenRef.current) {
+      deleteWasOpenRef.current = false;
+      deleteTriggerRef.current?.focus();
+    }
+  }, [confirmDelete]);
 
   const load = useCallback(async () => {
     if (!sessionId) {
@@ -652,8 +669,10 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
 
       {confirmDelete ? (
         <div
+          ref={deleteDialogRef}
           role="alertdialog"
           aria-labelledby="delete-session-title"
+          tabIndex={-1}
           className="card border-red-500/30 p-4"
         >
           <h2
@@ -703,6 +722,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
           </button>
           <button
             type="button"
+            ref={deleteTriggerRef}
             className="btn-secondary min-h-11 px-4 py-2 text-xs text-red-700"
             disabled={busy}
             onClick={() => setConfirmDelete(true)}
