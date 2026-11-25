@@ -1020,10 +1020,16 @@ def upload_events(
 def complete_session(
     session_id: str,
     payload: CompleteIn,
+    request: Request,
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> CompleteResponse:
     """Run the pipeline, dedupe, and promote (or delete) the pending session."""
+    enforce_rate_limit(
+        request,
+        f"movement:complete:{ctx.device_id}",
+        request.app.state.settings.rate_limit_movement_complete_per_min,
+    )
     repo = SessionRepo(db)
     try:
         session = repo.get(ctx.user_id, session_id)
@@ -1279,10 +1285,20 @@ def delete_session(
 )
 def recompute_session(
     session_id: str,
+    request: Request,
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> SessionResponse:
-    """Rebuild derived numbers and laps from the immutable raw samples."""
+    """Rebuild derived numbers and laps from the immutable raw samples.
+
+    Like completion, this loads every stored sample and reruns the pipeline,
+    so the per-device budget keeps one client from pinning the core's CPU.
+    """
+    enforce_rate_limit(
+        request,
+        f"movement:recompute:{ctx.device_id}",
+        request.app.state.settings.rate_limit_movement_recompute_per_min,
+    )
     repo = SessionRepo(db)
     try:
         session = repo.get(ctx.user_id, session_id)
@@ -1690,6 +1706,7 @@ def delete_place(
 @router.post("/import", response_model=SessionResponse)
 async def import_track(
     file: Annotated[UploadFile, File(...)],
+    request: Request,
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> SessionResponse | JSONResponse:
@@ -1699,7 +1716,15 @@ async def import_track(
     different file that describes an already-recorded walk is resolved by the
     same overlap rule as completion; the surviving session is returned either
     way.
+
+    Rate limited per device: one import can be 5 MB of untrusted XML plus a
+    full pipeline run, so a repeat caller waits for the next window.
     """
+    enforce_rate_limit(
+        request,
+        f"movement:import:{ctx.device_id}",
+        request.app.state.settings.rate_limit_movement_import_per_min,
+    )
     filename = file.filename or ""
     try:
         raw_format = detect_format(filename, file.content_type)

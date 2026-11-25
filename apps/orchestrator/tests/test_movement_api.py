@@ -92,6 +92,13 @@ def _complete(client, headers, session_id: str, ended_at: datetime, point_count:
     )
 
 
+def _set_rate_limits(client, **overrides) -> None:
+    """Point the test app's settings at tighter movement budgets."""
+    from dataclasses import replace
+
+    client.app.state.settings = replace(client.app.state.settings, **overrides)
+
+
 def _seed(db, session_id: str, *, started: datetime, kind="walk", status="recorded"):
     SessionRepo(db).create(
         "auth-user",
@@ -297,6 +304,52 @@ def test_complete_validates_point_count(client, auth_headers):
         client, auth_headers, session_id, BASE + timedelta(seconds=2), 99
     )
     assert response.status_code == 400
+
+
+def test_complete_is_rate_limited_per_device(client, auth_headers):
+    _set_rate_limits(client, rate_limit_movement_complete_per_min=2)
+    session_id = "act_rlcomplete"
+    points = _track(120)
+    _create(client, auth_headers, id=session_id)
+    _upload(client, auth_headers, session_id, points)
+
+    ended_at = BASE + timedelta(seconds=120)
+    # Completion is idempotent, so the honest replay stays inside the budget.
+    assert (
+        _complete(client, auth_headers, session_id, ended_at, len(points)).status_code
+        == 200
+    )
+    assert (
+        _complete(client, auth_headers, session_id, ended_at, len(points)).status_code
+        == 200
+    )
+
+    exceeded = _complete(client, auth_headers, session_id, ended_at, len(points))
+    assert exceeded.status_code == 429
+    assert exceeded.headers["retry-after"] == "60"
+    body = exceeded.json()
+    assert body["error"]["code"] == "rate_limited"
+    assert body["error"]["message"]
+
+
+def test_recompute_is_rate_limited_per_device(client, auth_headers):
+    _set_rate_limits(client, rate_limit_movement_recompute_per_min=2)
+    session_id = "act_rlrecompute"
+    points = _track(120)
+    _create(client, auth_headers, id=session_id)
+    _upload(client, auth_headers, session_id, points)
+    _complete(
+        client, auth_headers, session_id, BASE + timedelta(seconds=120), len(points)
+    )
+
+    url = f"{PREFIX}/sessions/{session_id}/recompute"
+    assert client.post(url, headers=auth_headers).status_code == 200
+    assert client.post(url, headers=auth_headers).status_code == 200
+
+    exceeded = client.post(url, headers=auth_headers)
+    assert exceeded.status_code == 429
+    assert exceeded.headers["retry-after"] == "60"
+    assert exceeded.json()["error"]["code"] == "rate_limited"
 
 
 def test_complete_dedupes_auto_against_tap(client, auth_headers):

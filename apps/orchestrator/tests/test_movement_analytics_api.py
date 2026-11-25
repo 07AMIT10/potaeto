@@ -149,6 +149,13 @@ def _raw_dir(monkeypatch, tmp_path) -> Path:
     return raw
 
 
+def _set_rate_limits(client, **overrides) -> None:
+    """Point the test app's settings at tighter movement budgets."""
+    from dataclasses import replace
+
+    client.app.state.settings = replace(client.app.state.settings, **overrides)
+
+
 def test_analytics_routes_require_device_auth(client):
     assert client.get(f"{PREFIX}/summary").status_code == 401
     assert client.get(f"{PREFIX}/trend").status_code == 401
@@ -748,6 +755,27 @@ def test_import_rejects_unsupported_extensions_and_oversized_files(
 
     assert unsupported.status_code == 400
     assert oversized.status_code == 413
+
+
+def test_import_is_rate_limited_per_device(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    _raw_dir(monkeypatch, tmp_path)
+    _set_rate_limits(client, rate_limit_movement_import_per_min=2)
+    data = CLEAN_GPX.read_bytes()
+    files = {"file": ("clean.gpx", data, "application/gpx+xml")}
+
+    # Identical bytes are a cheap replay, so two honest uploads fit the budget.
+    assert client.post(f"{PREFIX}/import", files=files, headers=auth_headers).status_code == 200
+    assert client.post(f"{PREFIX}/import", files=files, headers=auth_headers).status_code == 200
+
+    exceeded = client.post(f"{PREFIX}/import", files=files, headers=auth_headers)
+    assert exceeded.status_code == 429
+    assert exceeded.headers["retry-after"] == "60"
+    body = exceeded.json()
+    assert body["error"]["code"] == "rate_limited"
+    assert body["error"]["message"]
+    assert _count_sessions(api_db) == 1
 
 
 def test_delete_removes_raw_bytes_only_when_nobody_shares_them(
