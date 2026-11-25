@@ -51,8 +51,13 @@ class ProgressRepo(BaseRepo):
                 return existing
             finished_value = _finished_flag(position, duration, finished)
             if existing is not None:
+                # `chapter_id` is COALESCEd: a write that does not know the
+                # chapter (the native background reporter for books whose
+                # chapters live inside one asset) must never clear the chapter
+                # a foreground write already stored.
                 self.conn.execute(
-                    "UPDATE listening_progress SET work_id = ?, chapter_id = ?, "
+                    "UPDATE listening_progress SET work_id = ?, "
+                    "chapter_id = COALESCE(?, chapter_id), "
                     "position_seconds = ?, duration_seconds = ?, finished = ?, device_id = ?, "
                     "client_updated_at = ?, updated_at = datetime('now') "
                     "WHERE user_id = ? AND asset_id = ?",

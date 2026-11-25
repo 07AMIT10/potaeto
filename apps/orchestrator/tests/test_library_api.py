@@ -441,6 +441,41 @@ def test_progress_roundtrip(db, library_env):
     assert work_progress.json()["position_seconds"] == 12.5
 
 
+def test_progress_without_chapter_preserves_stored_chapter(db, library_env):
+    """The native background reporter may not know the chapter.
+
+    A write that omits ``chapter_id`` (the Kotlin reporter for books whose
+    chapters live inside one asset) must never clear the chapter a foreground
+    write already stored; it stays a position-only update.
+    """
+    work_id, _, chapter_id, asset_id = _seed(db, library_env)
+    client = _client(db)
+    headers = _auth(db)
+    seeded = client.put(
+        f"/v1/library/progress/{asset_id}",
+        json={
+            "position_seconds": 5,
+            "chapter_id": chapter_id,
+            "client_updated_at": "2026-01-01T00:00:00Z",
+        },
+        headers=headers,
+    )
+    assert seeded.status_code == 200
+    assert seeded.json()["chapter_id"] == chapter_id
+
+    updated = client.put(
+        f"/v1/library/progress/{asset_id}",
+        json={
+            "position_seconds": 6,
+            "client_updated_at": "2026-01-01T00:01:00Z",
+        },
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["chapter_id"] == chapter_id
+    assert updated.json()["position_seconds"] == 6
+
+
 def test_bookmarks_crud(db, library_env):
     work_id, _, _, asset_id = _seed(db, library_env)
     client = _client(db)
