@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use tauri::{ipc::Channel, plugin::PluginApi, AppHandle, Runtime};
 
 use crate::{
-    models::{AudioState, PlayRequest},
+    models::{AudioState, ConfigureArgs, OpenPlayerState, PlayRequest},
     Result,
 };
 
@@ -35,6 +35,10 @@ pub struct Audiobook<R: Runtime> {
 
 impl<R: Runtime> Audiobook<R> {
     pub fn initialize(&self) -> Result<AudioState> {
+        Ok(AudioState::idle())
+    }
+
+    pub fn configure(&self, _args: ConfigureArgs) -> Result<AudioState> {
         Ok(AudioState::idle())
     }
 
@@ -72,6 +76,14 @@ impl<R: Runtime> Audiobook<R> {
 
     pub fn dispose(&self) -> Result<()> {
         Ok(())
+    }
+
+    /// No native notification exists on desktop, so nothing is ever pending.
+    pub fn consume_open_player(&self) -> Result<OpenPlayerState> {
+        Ok(OpenPlayerState {
+            open: false,
+            media_id: None,
+        })
     }
 
     pub fn register_listener(

@@ -43,6 +43,13 @@ class AudiobookPlayer private constructor(context: Context) {
     private const val MIN_SPEED = 0.5f
     private const val MAX_SPEED = 3.0f
 
+    /**
+     * Progress writes from the background service are throttled to this
+     * interval; the webview's JS writer covers the fine-grained updates while
+     * it is alive.
+     */
+    private const val PROGRESS_REPORT_INTERVAL_MS = 10_000L
+
     /** Both the lock-screen buttons and `seekBack()`/`seekForward()` use this. */
     const val SEEK_INCREMENT_MS = 30_000L
 
@@ -67,10 +74,21 @@ class AudiobookPlayer private constructor(context: Context) {
 
   private var declaredDurationMs: Long = 0L
   private var declaredMediaId: String? = null
+  /** Chapter the current item was started at; echoed in progress writes. */
+  private var currentChapterId: String? = null
   private var lastError: String? = null
   private var sleepDeadlineMs: Long = 0L
   private var sleepTimerRunnable: Runnable? = null
   private var positionTicker: Runnable? = null
+
+  /**
+   * Progress writer installed by [configure]. `null` disables background
+   * progress reporting; playback works fine without it.
+   */
+  private var reporter: ProgressReporter? = null
+
+  /** Wall clock of the last scheduled progress write, for the 10 s throttle. */
+  private var lastProgressReportMs: Long = 0L
 
   /** The one ExoPlayer instance. `WAKE_MODE_LOCAL` needs the WAKE_LOCK permission. */
   val player: ExoPlayer = ExoPlayer.Builder(appContext)
@@ -97,6 +115,13 @@ class AudiobookPlayer private constructor(context: Context) {
 
   private val playerListener = object : Player.Listener {
     override fun onEvents(player: Player, events: Player.Events) {
+      // End of the book: record `finished` now, before anything tears the
+      // item down (the webview is likely frozen and will never see this).
+      if (events.contains(Player.EVENT_PLAYBACK_STATE_CHANGED) &&
+        player.playbackState == Player.STATE_ENDED
+      ) {
+        reportProgress(finished = true)
+      }
       emitState()
       updatePositionTicker()
     }
@@ -129,6 +154,10 @@ class AudiobookPlayer private constructor(context: Context) {
     lastError = null
     declaredDurationMs = max(0L, request.durationMs)
     declaredMediaId = request.mediaId
+    // Echoed in background progress writes; blank ids are ignored there.
+    currentChapterId = request.chapterId?.takeIf { it.isNotBlank() }
+    // Fresh item: the next eligible tick writes immediately.
+    lastProgressReportMs = 0L
 
     player.setMediaItem(buildMediaItem(request), max(0L, request.startPositionMs))
     player.setPlaybackSpeed(clampSpeed(request.rate))
@@ -139,8 +168,21 @@ class AudiobookPlayer private constructor(context: Context) {
     return snapshot()
   }
 
+  /**
+   * Installs the background progress writer. Called by the webview once it
+   * knows where the core API lives and which token to use; `null` (or blank)
+   * values disable reporting. Resolves with the current snapshot.
+   */
+  fun configure(coreBaseUrl: String?, authToken: String?): AudioState {
+    reporter = ProgressReporter.create(coreBaseUrl, authToken)
+    return snapshot()
+  }
+
   fun pause(): AudioState {
     player.pause()
+    // A background pause may be followed by a frozen webview (or a process
+    // kill), so write the position immediately instead of waiting a tick.
+    reportProgress()
     emitState()
     return snapshot()
   }
@@ -152,10 +194,14 @@ class AudiobookPlayer private constructor(context: Context) {
   }
 
   fun stop(): AudioState {
+    // Capture the position before `stop()` tears the item down; when the
+    // webview is already frozen this is the last write it will ever see.
+    reportProgress()
     player.stop()
     player.clearMediaItems()
     declaredDurationMs = 0L
     declaredMediaId = null
+    currentChapterId = null
     lastError = null
     cancelSleepTimer()
     emitState()
@@ -241,6 +287,56 @@ class AudiobookPlayer private constructor(context: Context) {
   }
 
   // ---------------------------------------------------------------------------
+  // Progress reporting
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Best-effort final progress write, called by [AudiobookService.onDestroy]
+   * before the service tears down: after this the webview is frozen or gone,
+   * so no JS writer can save the last seconds of listening time.
+   *
+   * The write is scheduled asynchronously because network calls must never run
+   * on the main thread; that makes it best-effort by definition, and teardown
+   * never waits for it. A book that reached its end is still marked finished.
+   */
+  fun reportFinal() {
+    reportProgress(finished = if (player.playbackState == Player.STATE_ENDED) true else null)
+  }
+
+  /**
+   * Fire-and-forget progress write to the core API. A no-op unless
+   * [configure] installed a writer, an item is loaded and the position moved;
+   * the HTTP call itself runs on the reporter's worker thread.
+   */
+  private fun reportProgress(finished: Boolean? = null) {
+    val currentReporter = reporter ?: return
+    val mediaId = declaredMediaId?.takeIf { it.isNotBlank() } ?: return
+    val positionMs = player.currentPosition.coerceAtLeast(0L)
+    if (positionMs <= 0L) return
+    currentReporter.report(
+      assetId = mediaId,
+      positionMs = positionMs,
+      durationMs = effectiveDurationMs(),
+      chapterId = currentChapterId,
+      finished = finished,
+    )
+    lastProgressReportMs = System.currentTimeMillis()
+  }
+
+  /**
+   * Throttled progress write from the one-second ticker: the webview's JS
+   * writer is frozen while the app is backgrounded, so the native service
+   * keeps the server informed at most every [PROGRESS_REPORT_INTERVAL_MS].
+   */
+  private fun maybeReportProgress() {
+    val now = System.currentTimeMillis()
+    if (lastProgressReportMs != 0L && now - lastProgressReportMs < PROGRESS_REPORT_INTERVAL_MS) {
+      return
+    }
+    reportProgress()
+  }
+
+  // ---------------------------------------------------------------------------
   // Internals
   // ---------------------------------------------------------------------------
 
@@ -323,6 +419,7 @@ class AudiobookPlayer private constructor(context: Context) {
         val runnable = object : Runnable {
           override fun run() {
             AudiobookPlugin.emitState(snapshot())
+            maybeReportProgress()
             if (player.isPlaying) {
               mainHandler.postDelayed(this, POSITION_TICK_MS)
             } else {
@@ -354,6 +451,9 @@ class AudiobookPlayer private constructor(context: Context) {
       sleepDeadlineMs = 0L
       clearPersistedSleepTimer()
       player.pause()
+      // Background pause (the timer usually fires while the app is frozen):
+      // flush the position now, the JS writer will not run again for a while.
+      reportProgress()
       emitState()
     }
     sleepTimerRunnable = runnable

@@ -59,6 +59,14 @@ class AudiobookPlugin(private val activity: Activity) : Plugin(activity) {
   }
 
   @Command
+  fun configure(invoke: Invoke) {
+    runCatching {
+      val args = invoke.parseArgs(ConfigureArgs::class.java)
+      invoke.resolveObject(player().configure(args.coreBaseUrl, args.authToken))
+    }.onFailure { invoke.reject(it.message ?: it.toString()) }
+  }
+
+  @Command
   fun play(invoke: Invoke) {
     runCatching {
       val request = invoke.parseArgs(PlayRequest::class.java)

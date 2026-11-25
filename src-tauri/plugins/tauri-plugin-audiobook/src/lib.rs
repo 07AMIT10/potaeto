@@ -32,7 +32,7 @@ mod desktop;
 mod mobile;
 
 pub use error::{Error, Result};
-pub use models::{AudioState, Chapter, PlayRequest};
+pub use models::{AudioState, Chapter, ConfigureArgs, OpenPlayerState, PlayRequest};
 
 #[cfg(not(target_os = "android"))]
 pub use desktop::Audiobook;
@@ -44,6 +44,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::<R>::new("audiobook")
         .invoke_handler(tauri::generate_handler![
             commands::initialize,
+            commands::configure,
             commands::play,
             commands::pause,
             commands::resume,
@@ -53,6 +54,7 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             commands::set_sleep_timer,
             commands::get_state,
             commands::dispose,
+            commands::consume_open_player,
             commands::register_listener,
             commands::remove_listener,
         ])

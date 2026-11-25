@@ -295,6 +295,30 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the configure command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-configure",
+          "markdownDescription": "Enables the configure command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the configure command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-configure",
+          "markdownDescription": "Denies the configure command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the consume_open_player command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-consume-open-player",
+          "markdownDescription": "Enables the consume_open_player command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the consume_open_player command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-consume-open-player",
+          "markdownDescription": "Denies the consume_open_player command without any pre-configured scope."
+        },
+        {
           "description": "Enables the dispose command without any pre-configured scope.",
           "type": "string",
           "const": "allow-dispose",
@@ -439,10 +463,10 @@
           "markdownDescription": "Denies the stop command without any pre-configured scope."
         },
         {
-          "description": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player,\nincluding the state event listener used by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-register-listener`\n- `allow-remove-listener`",
+          "description": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player, configure\nbackground listening-progress reporting, and consume the \"open the player\"\nrequest raised by the media notification, including the state event listener\nused by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-configure`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-consume-open-player`\n- `allow-register-listener`\n- `allow-remove-listener`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player,\nincluding the state event listener used by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-register-listener`\n- `allow-remove-listener`"
+          "markdownDescription": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player, configure\nbackground listening-progress reporting, and consume the \"open the player\"\nrequest raised by the media notification, including the state event listener\nused by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-configure`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-consume-open-player`\n- `allow-register-listener`\n- `allow-remove-listener`"
         }
       ]
     }

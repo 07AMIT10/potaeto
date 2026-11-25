@@ -3,6 +3,7 @@
 
 const COMMANDS: &[&str] = &[
     "initialize",
+    "configure",
     "play",
     "pause",
     "resume",
@@ -12,6 +13,7 @@ const COMMANDS: &[&str] = &[
     "set_sleep_timer",
     "get_state",
     "dispose",
+    "consume_open_player",
     "register_listener",
     "remove_listener",
 ];

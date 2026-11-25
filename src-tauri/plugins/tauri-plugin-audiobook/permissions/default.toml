@@ -6,12 +6,15 @@ This permission set configures the audiobook plugin.
 
 #### Granted Permissions
 
-It allows the webview to control the native Android Media3 player,
-including the state event listener used by the player UI.
+It allows the webview to control the native Android Media3 player, configure
+background listening-progress reporting, and consume the "open the player"
+request raised by the media notification, including the state event listener
+used by the player UI.
 """
 
 permissions = [
   "allow-initialize",
+  "allow-configure",
   "allow-play",
   "allow-pause",
   "allow-resume",
@@ -21,6 +24,7 @@ permissions = [
   "allow-set-sleep-timer",
   "allow-get-state",
   "allow-dispose",
+  "allow-consume-open-player",
   "allow-register-listener",
   "allow-remove-listener",
 ]
