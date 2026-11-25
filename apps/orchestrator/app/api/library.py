@@ -382,6 +382,9 @@ def put_progress(
         duration_seconds=body.duration_seconds,
         chapter_id=body.chapter_id,
         finished=body.finished,
+        # The native background reporter has no body field for this; attribute
+        # the write to the device that authenticated the request.
+        device_id=auth.device_id,
         client_updated_at=body.client_updated_at,
     )
     return _progress(row, db)

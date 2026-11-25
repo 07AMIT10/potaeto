@@ -475,6 +475,14 @@ def test_progress_without_chapter_preserves_stored_chapter(db, library_env):
     assert updated.json()["chapter_id"] == chapter_id
     assert updated.json()["position_seconds"] == 6
 
+    # The write is attributed to the authenticated device (the native
+    # background reporter has no body field of its own).
+    row = db.execute(
+        "SELECT device_id FROM listening_progress WHERE user_id='u1' AND asset_id=?",
+        (asset_id,),
+    ).fetchone()
+    assert row is not None and row["device_id"]
+
 
 def test_bookmarks_crud(db, library_env):
     work_id, _, _, asset_id = _seed(db, library_env)
