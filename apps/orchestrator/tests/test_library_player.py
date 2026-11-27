@@ -149,6 +149,51 @@ def test_put_state_upserts_and_mirrors_progress(db):
     assert db.execute("SELECT COUNT(*) FROM playback_state").fetchone()[0] == 1
 
 
+def test_idle_zero_state_does_not_erase_listening_progress(db):
+    """A restored book with an idle player must not zero the real position.
+
+    After an app restart the bridge can publish ``Sapiens / 0 s / idle`` from
+    the restored metadata while the native player is gone. That heartbeat used
+    to overwrite a positive listening position in ``listening_progress``.
+    """
+    work_id, _, chapters, asset_id = _seed_single(db)
+    client = _client(db)
+    headers = _auth(db)
+
+    seeded = client.put(
+        "/v1/library/player",
+        headers=headers,
+        json={
+            "work_id": work_id,
+            "chapter_id": chapters[0],
+            "asset_id": asset_id,
+            "position_seconds": 5090,
+            "status": "playing",
+            "device_id": "d1",
+        },
+    )
+    assert seeded.status_code == 200
+
+    idle = client.put(
+        "/v1/library/player",
+        headers=headers,
+        json={
+            "work_id": work_id,
+            "asset_id": asset_id,
+            "position_seconds": 0,
+            "status": "idle",
+            "device_id": "d1",
+        },
+    )
+    assert idle.status_code == 200
+    progress = db.execute(
+        "SELECT position_seconds FROM listening_progress "
+        "WHERE user_id='u1' AND asset_id=?",
+        (asset_id,),
+    ).fetchone()
+    assert progress["position_seconds"] == 5090
+
+
 def test_put_state_derives_chapter_from_single_file_position(db):
     work_id, _, chapters, asset_id = _seed_single(db)
     client = _client(db)
