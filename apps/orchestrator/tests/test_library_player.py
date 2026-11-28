@@ -193,6 +193,81 @@ def test_idle_zero_state_does_not_erase_listening_progress(db):
     ).fetchone()
     assert progress["position_seconds"] == 5090
 
+    events = db.execute(
+        "SELECT * FROM listening_progress_events WHERE user_id='u1' AND asset_id=?",
+        (asset_id,),
+    ).fetchall()
+    applied = next(event for event in events if event["reason"] == "ok")
+    assert applied["source"] == "player_state"
+    assert applied["applied"] == 1
+    assert applied["new_position_seconds"] == 5090
+    assert applied["new_status"] == "playing"
+    assert applied["endpoint"] == "/v1/library/player"
+
+    guard = next(event for event in events if event["reason"] == "idle_zero_guard")
+    assert guard["applied"] == 0
+    assert guard["old_position_seconds"] == 5090
+    assert guard["new_position_seconds"] == 0
+    assert guard["old_status"] is None
+    assert guard["new_status"] == "idle"
+    assert guard["source"] == "player_state"
+    assert guard["device_id"] == "d1"
+    assert guard["endpoint"] == "/v1/library/player"
+
+
+def test_paused_zero_state_does_not_erase_listening_progress(db):
+    """A restored player can report ``paused / 0 s`` too, not just idle.
+
+    Observed on a real phone: after reinstalling the app, the bridge published
+    ``Sapiens / 0 s / paused`` and erased 3 h 18 m of listening. Only a zero
+    write that would *not* lose a positive position may be mirrored.
+    """
+    work_id, _, chapters, asset_id = _seed_single(db)
+    client = _client(db)
+    headers = _auth(db)
+
+    client.put(
+        "/v1/library/player",
+        headers=headers,
+        json={
+            "work_id": work_id,
+            "chapter_id": chapters[0],
+            "asset_id": asset_id,
+            "position_seconds": 11921.212,
+            "status": "playing",
+            "device_id": "d1",
+        },
+    )
+    paused = client.put(
+        "/v1/library/player",
+        headers=headers,
+        json={
+            "work_id": work_id,
+            "asset_id": asset_id,
+            "position_seconds": 0,
+            "status": "paused",
+            "device_id": "d1",
+        },
+    )
+    assert paused.status_code == 200
+    progress = db.execute(
+        "SELECT position_seconds FROM listening_progress "
+        "WHERE user_id='u1' AND asset_id=?",
+        (asset_id,),
+    ).fetchone()
+    assert progress["position_seconds"] == 11921.212
+
+    guard = db.execute(
+        "SELECT * FROM listening_progress_events "
+        "WHERE user_id='u1' AND asset_id=? AND reason='zero_position_guard'",
+        (asset_id,),
+    ).fetchone()
+    assert guard is not None
+    assert guard["applied"] == 0
+    assert guard["old_position_seconds"] == 11921.212
+    assert guard["new_position_seconds"] == 0
+    assert guard["new_status"] == "paused"
+
 
 def test_put_state_derives_chapter_from_single_file_position(db):
     work_id, _, chapters, asset_id = _seed_single(db)
