@@ -490,7 +490,7 @@ class PlaybackService:
 
     # -- state write ----------------------------------------------------
 
-    def _trace_idle_zero(
+    def _trace_zero_guard(
         self,
         user_id: str,
         *,
@@ -499,10 +499,13 @@ class PlaybackService:
         chapter_id: str | None,
         status: str,
         device_id: str | None,
+        reason: str = "idle_zero_guard",
     ) -> None:
-        """Record that an idle 0 s state deliberately skipped the mirror.
+        """Record that a 0 s player state deliberately skipped the mirror.
 
-        Best-effort: a trace failure must never fail the player request.
+        A restored/stale player can report ``0 s`` with ``idle`` *or*
+        ``paused``; either would erase a real listening position. Best-effort:
+        a trace failure must never fail the player request.
         """
         try:  # noqa: S110 - tracing must never fail a player request
             old = self.progress_repo.get(user_id, asset_id)
@@ -525,8 +528,8 @@ class PlaybackService:
                 ),
                 new_client_updated_at=None,
                 applied=False,
-                reason="idle_zero_guard",
-                raw_json={"source": "player_state", "reason": "idle_zero_guard"},
+                reason=reason,
+                raw_json={"source": "player_state", "reason": reason},
             )
         except Exception:  # noqa: BLE001 - best-effort by contract
             pass  # Auditing is invisible to callers.
@@ -666,17 +669,29 @@ class PlaybackService:
         )
 
         if work is not None and asset is not None:
-            if resolved_position <= 0 and resolved_status == "idle":
-                # A restored book with an idle player reports 0 s; mirroring
-                # that would erase a real listening position. Only a live
-                # session (playing/paused) may write a zero position.
-                self._trace_idle_zero(
+            existing_progress = self.progress_repo.get(user_id, str(asset["id"]))
+            existing_position = (
+                float(existing_progress["position_seconds"] or 0)
+                if existing_progress is not None
+                else 0.0
+            )
+            # A restored/stale player can report 0 s with `idle` OR `paused`.
+            # Any zero write that would erase a positive position is refused;
+            # an explicit reset goes through DELETE /progress/{asset}.
+            if resolved_position <= 0 and existing_position > 0:
+                reason = (
+                    "idle_zero_guard"
+                    if resolved_status == "idle"
+                    else "zero_position_guard"
+                )
+                self._trace_zero_guard(
                     user_id,
                     work_id=str(work["id"]),
                     asset_id=str(asset["id"]),
                     chapter_id=resolved_chapter_id,
                     status=resolved_status,
                     device_id=resolved_device,
+                    reason=reason,
                 )
             else:
                 self.progress_repo.upsert(
