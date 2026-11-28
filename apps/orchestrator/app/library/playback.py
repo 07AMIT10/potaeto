@@ -623,7 +623,12 @@ class PlaybackService:
             device_id=resolved_device,
         )
 
-        if work is not None and asset is not None:
+        if work is not None and asset is not None and not (
+            # A restored book with an idle player reports 0 s; mirroring that
+            # would erase a real listening position. Only a live session
+            # (playing/paused) may write a zero position.
+            resolved_position <= 0 and resolved_status == "idle"
+        ):
             self.progress_repo.upsert(
                 user_id,
                 str(work["id"]),
