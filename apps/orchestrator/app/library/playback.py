@@ -29,6 +29,7 @@ from app.db.repositories.library import (
 )
 from app.db.repositories.listening import ProgressRepo
 from app.db.repositories.playback import PlaybackRepo
+from app.db.repositories.progress_trace import ProgressTraceRepo
 
 #: A client that has not written a heartbeat for this long is treated as gone.
 ACTIVE_HEARTBEAT_SECONDS = 90.0
@@ -489,6 +490,47 @@ class PlaybackService:
 
     # -- state write ----------------------------------------------------
 
+    def _trace_idle_zero(
+        self,
+        user_id: str,
+        *,
+        work_id: str | None,
+        asset_id: str,
+        chapter_id: str | None,
+        status: str,
+        device_id: str | None,
+    ) -> None:
+        """Record that an idle 0 s state deliberately skipped the mirror.
+
+        Best-effort: a trace failure must never fail the player request.
+        """
+        try:  # noqa: S110 - tracing must never fail a player request
+            old = self.progress_repo.get(user_id, asset_id)
+            ProgressTraceRepo(self.conn).record(
+                user_id,
+                asset_id,
+                source="player_state",
+                work_id=work_id,
+                chapter_id=chapter_id,
+                device_id=device_id,
+                endpoint="/v1/library/player",
+                old_position_seconds=(
+                    float(old["position_seconds"]) if old is not None else None
+                ),
+                new_position_seconds=0.0,
+                old_status=None,
+                new_status=status,
+                old_client_updated_at=(
+                    old["client_updated_at"] if old is not None else None
+                ),
+                new_client_updated_at=None,
+                applied=False,
+                reason="idle_zero_guard",
+                raw_json={"source": "player_state", "reason": "idle_zero_guard"},
+            )
+        except Exception:  # noqa: BLE001 - best-effort by contract
+            pass  # Auditing is invisible to callers.
+
     def put_state(
         self,
         user_id: str,
@@ -623,22 +665,33 @@ class PlaybackService:
             device_id=resolved_device,
         )
 
-        if work is not None and asset is not None and not (
-            # A restored book with an idle player reports 0 s; mirroring that
-            # would erase a real listening position. Only a live session
-            # (playing/paused) may write a zero position.
-            resolved_position <= 0 and resolved_status == "idle"
-        ):
-            self.progress_repo.upsert(
-                user_id,
-                str(work["id"]),
-                str(asset["id"]),
-                max(0.0, resolved_position),
-                duration_seconds=float(asset["duration_seconds"] or 0.0),
-                chapter_id=resolved_chapter_id,
-                device_id=resolved_device,
-                client_updated_at=_utc_stamp(),
-            )
+        if work is not None and asset is not None:
+            if resolved_position <= 0 and resolved_status == "idle":
+                # A restored book with an idle player reports 0 s; mirroring
+                # that would erase a real listening position. Only a live
+                # session (playing/paused) may write a zero position.
+                self._trace_idle_zero(
+                    user_id,
+                    work_id=str(work["id"]),
+                    asset_id=str(asset["id"]),
+                    chapter_id=resolved_chapter_id,
+                    status=resolved_status,
+                    device_id=resolved_device,
+                )
+            else:
+                self.progress_repo.upsert(
+                    user_id,
+                    str(work["id"]),
+                    str(asset["id"]),
+                    max(0.0, resolved_position),
+                    duration_seconds=float(asset["duration_seconds"] or 0.0),
+                    chapter_id=resolved_chapter_id,
+                    device_id=resolved_device,
+                    client_updated_at=_utc_stamp(),
+                    source="player_state",
+                    status=resolved_status,
+                    endpoint="/v1/library/player",
+                )
 
         stored = self.playback.get_state(user_id)
         assert stored is not None
