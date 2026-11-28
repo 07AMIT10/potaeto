@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.db.connection import run_migrations
+from app.db.connection import connect_db, run_migrations
 
 EXPECTED_TABLES = {
     "works",
@@ -36,6 +36,56 @@ def test_migration_is_idempotent(db):
         "SELECT COUNT(*) FROM schema_version WHERE version = 13"
     ).fetchone()[0]
     assert count == 1
+
+
+def test_migration_0020_creates_progress_trace_from_empty_db(tmp_path):
+    """All migrations 0001..0020 apply in order to a brand-new database."""
+    conn = connect_db(tmp_path / "fresh.db")
+    try:
+        run_migrations(conn)
+        versions = [
+            row[0]
+            for row in conn.execute(
+                "SELECT version FROM schema_version ORDER BY version"
+            )
+        ]
+        assert versions == list(range(1, 21))
+        columns = {
+            row[1]
+            for row in conn.execute("PRAGMA table_info(listening_progress_events)")
+        }
+        assert {
+            "id",
+            "user_id",
+            "work_id",
+            "asset_id",
+            "chapter_id",
+            "source",
+            "device_id",
+            "endpoint",
+            "old_position_seconds",
+            "new_position_seconds",
+            "old_status",
+            "new_status",
+            "old_client_updated_at",
+            "new_client_updated_at",
+            "applied",
+            "reason",
+            "raw_json",
+            "created_at",
+        } <= columns
+        index = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' "
+            "AND name='idx_listening_progress_events_asset'"
+        ).fetchone()
+        assert index is not None
+        # Re-running is a no-op: rows are neither duplicated nor lost.
+        run_migrations(conn)
+        assert conn.execute(
+            "SELECT COUNT(*) FROM schema_version WHERE version = 20"
+        ).fetchone()[0] == 1
+    finally:
+        conn.close()
 
 
 def test_works_fts_round_trip(db):

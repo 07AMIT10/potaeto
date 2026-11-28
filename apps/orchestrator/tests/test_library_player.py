@@ -193,6 +193,27 @@ def test_idle_zero_state_does_not_erase_listening_progress(db):
     ).fetchone()
     assert progress["position_seconds"] == 5090
 
+    events = db.execute(
+        "SELECT * FROM listening_progress_events WHERE user_id='u1' AND asset_id=?",
+        (asset_id,),
+    ).fetchall()
+    applied = next(event for event in events if event["reason"] == "ok")
+    assert applied["source"] == "player_state"
+    assert applied["applied"] == 1
+    assert applied["new_position_seconds"] == 5090
+    assert applied["new_status"] == "playing"
+    assert applied["endpoint"] == "/v1/library/player"
+
+    guard = next(event for event in events if event["reason"] == "idle_zero_guard")
+    assert guard["applied"] == 0
+    assert guard["old_position_seconds"] == 5090
+    assert guard["new_position_seconds"] == 0
+    assert guard["old_status"] is None
+    assert guard["new_status"] == "idle"
+    assert guard["source"] == "player_state"
+    assert guard["device_id"] == "d1"
+    assert guard["endpoint"] == "/v1/library/player"
+
 
 def test_put_state_derives_chapter_from_single_file_position(db):
     work_id, _, chapters, asset_id = _seed_single(db)
