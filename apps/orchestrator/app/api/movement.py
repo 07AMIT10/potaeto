@@ -2012,6 +2012,12 @@ async def plan_route(
                 "geometries": "geojson",
                 "steps": "true",
             },
+            # The public foot router rejects clients without an identifying
+            # User-Agent (403), even though a bare curl succeeds.
+            headers={
+                "User-Agent": "PotaetoMovement/1.0",
+                "Accept": "application/json",
+            },
             extensions={"timeout": httpx.Timeout(settings.router_timeout_s).as_dict()},
         )
         async with httpx.AsyncHTTPTransport() as transport:

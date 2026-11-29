@@ -370,6 +370,9 @@ def test_plan_proxies_osrm_with_lon_lat_order_and_no_audit(
         f"{ROUTER_URL}/route/v1/foot/20.0,10.0;20.001,10.001;20.002,10.002"
         "?overview=full&geometries=geojson&steps=true"
     )
+    # The public FOSSGIS router answers 403 to an unidentified client.
+    assert request.headers["user-agent"] == "PotaetoMovement/1.0"
+    assert request.headers["accept"] == "application/json"
     assert api_db.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0] == audit_count
     assert "20.0,10.0" not in caplog.text
 
