@@ -15,8 +15,18 @@ vi.mock('@tauri-apps/api/core', () => {
   return { invoke: core.invoke, addPluginListener: core.addPluginListener };
 });
 
+/** Platform detection is controlled per test; no Tauri plugins are loaded. */
+const platform = vi.hoisted(() => ({
+  isTauri: vi.fn(() => false),
+}));
+
+vi.mock('@/lib/native/platform', () => ({
+  isTauri: platform.isTauri,
+}));
+
 import {
   MOVEMENT_COMMANDS,
+  MOVEMENT_POSITION_EVENT,
   MOVEMENT_STATE_EVENT,
   MovementConfigurationError,
   MovementUnavailableError,
@@ -24,9 +34,12 @@ import {
   isMovementNativeAvailable,
   loadMovementBridge,
   normalizeMovementPermissions,
+  normalizeMovementPosition,
   normalizeMovementState,
   readMovementConfig,
+  subscribeMovementPosition,
   subscribeMovementState,
+  type MovementPosition,
   type MovementState,
 } from './movement';
 
@@ -45,13 +58,12 @@ const RECORDED_STATE = {
 };
 
 function enterTauri(userAgent: string): void {
-  (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+  platform.isTauri.mockReturnValue(true);
   vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue(userAgent);
 }
 
 function leaveTauri(): void {
-  delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
-  delete (window as unknown as Record<string, unknown>).__TAURI__;
+  platform.isTauri.mockReturnValue(false);
 }
 
 /** Awaits a rejected promise and returns the reason as the bridge error type. */
@@ -407,5 +419,130 @@ describe('normalization', () => {
       backgroundLocation: true,
       batteryOptimizationsIgnored: false,
     });
+  });
+});
+
+describe('live position events', () => {
+  const validPosition: MovementPosition = {
+    sessionId: 'act_example',
+    seq: 7,
+    tMs: 1_700_000_000_123,
+    lat: 37.7749,
+    lon: -122.4194,
+    eleM: 12.5,
+    speedMps: 1.4,
+    headingDeg: 270.5,
+    accuracyM: 6,
+  };
+
+  it('names the event "position"', () => {
+    expect(MOVEMENT_POSITION_EVENT).toBe('position');
+  });
+
+  it('normalizes a complete payload unchanged', () => {
+    expect(normalizeMovementPosition(validPosition)).toEqual(validPosition);
+  });
+
+  it('accepts exact coordinate bounds and null optionals', () => {
+    expect(
+      normalizeMovementPosition({
+        sessionId: 'act_example',
+        seq: 0,
+        tMs: 0,
+        lat: -90,
+        lon: 180,
+      }),
+    ).toEqual({
+      sessionId: 'act_example',
+      seq: 0,
+      tMs: 0,
+      lat: -90,
+      lon: 180,
+      eleM: null,
+      speedMps: null,
+      headingDeg: null,
+      accuracyM: null,
+    });
+  });
+
+  it('rejects missing or blank session ids', () => {
+    expect(normalizeMovementPosition(undefined)).toBeNull();
+    expect(normalizeMovementPosition(null)).toBeNull();
+    expect(normalizeMovementPosition({ ...validPosition, sessionId: '' })).toBeNull();
+    expect(normalizeMovementPosition({ ...validPosition, sessionId: '  ' })).toBeNull();
+    expect(normalizeMovementPosition({ ...validPosition, sessionId: 42 })).toBeNull();
+  });
+
+  it('rejects non-finite or out-of-range coordinates', () => {
+    expect(normalizeMovementPosition({ ...validPosition, lat: 90.1 })).toBeNull();
+    expect(normalizeMovementPosition({ ...validPosition, lat: -90.1 })).toBeNull();
+    expect(normalizeMovementPosition({ ...validPosition, lat: Number.NaN })).toBeNull();
+    expect(normalizeMovementPosition({ ...validPosition, lon: 180.1 })).toBeNull();
+    expect(normalizeMovementPosition({ ...validPosition, lon: -180.1 })).toBeNull();
+    expect(
+      normalizeMovementPosition({ ...validPosition, lon: Number.POSITIVE_INFINITY }),
+    ).toBeNull();
+  });
+
+  it('rejects non-finite time and negative or non-finite sequence', () => {
+    expect(normalizeMovementPosition({ ...validPosition, tMs: Number.NaN })).toBeNull();
+    expect(normalizeMovementPosition({ ...validPosition, seq: -1 })).toBeNull();
+    expect(normalizeMovementPosition({ ...validPosition, seq: Number.NaN })).toBeNull();
+  });
+
+  it('nulls invalid optional numbers without dropping the fix', () => {
+    expect(
+      normalizeMovementPosition({
+        ...validPosition,
+        eleM: 'high',
+        speedMps: Number.NaN,
+        headingDeg: null,
+        accuracyM: Number.POSITIVE_INFINITY,
+      }),
+    ).toEqual({
+      ...validPosition,
+      eleM: null,
+      speedMps: null,
+      headingDeg: null,
+      accuracyM: null,
+    });
+  });
+
+  it('subscribes to the position event and normalizes delivered fixes', async () => {
+    enterTauri(ANDROID_UA);
+    const unregister = vi.fn();
+    core.addPluginListener.mockResolvedValueOnce({ unregister });
+    const received: MovementPosition[] = [];
+
+    const bridge = await loadMovementBridge();
+    expect(typeof bridge.onPosition).toBe('function');
+
+    const handle = await subscribeMovementPosition((position) => received.push(position));
+
+    expect(core.addPluginListener).toHaveBeenCalledTimes(1);
+    const [plugin, event, listener] = core.addPluginListener.mock.calls[0];
+    expect(plugin).toBe('movement');
+    expect(event).toBe(MOVEMENT_POSITION_EVENT);
+    expect(core.invoke).not.toHaveBeenCalled();
+
+    listener(validPosition);
+    listener({ ...validPosition, sessionId: 'act_bad', lat: 120 });
+    listener({ ...validPosition, seq: -3 });
+    expect(received).toEqual([validPosition]);
+
+    await handle.unregister();
+    expect(unregister).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects position subscriptions outside the Android app', async () => {
+    const web = await rejection(subscribeMovementPosition(() => {}));
+    expect(web).toBeInstanceOf(MovementUnavailableError);
+    expect(web.code).toBe('unavailable');
+
+    enterTauri(DESKTOP_UA);
+    const desktop = await rejection(subscribeMovementPosition(() => {}));
+    expect(desktop).toBeInstanceOf(MovementUnavailableError);
+    expect(desktop.code).toBe('unavailable');
+    expect(core.addPluginListener).not.toHaveBeenCalled();
   });
 });

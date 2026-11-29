@@ -8,6 +8,7 @@
 
 import { CoreClient, CoreError } from '@/lib/core/client';
 import type {
+  CreateRouteInput,
   ListSessionsParams,
   MovementEvent,
   MovementEventKind,
@@ -32,6 +33,12 @@ import type {
   MovementSummaryPeriod,
   MovementTrend,
   MovementTrendWeek,
+  PlannedRoute,
+  PlannedRouteGeometry,
+  PlannedRouteStep,
+  RoutePlanInput,
+  RoutePlanResult,
+  RouteWaypoint,
   RecordsParams,
   SampleParams,
   SummaryParams,
@@ -326,11 +333,136 @@ function placeBody(input: MovementPlaceInput): Wire {
   return body;
 }
 
+function routePosition(raw: unknown): [number, number] | null {
+  if (!Array.isArray(raw) || raw.length < 2) return null;
+  const lon = numOrNull(raw[0]);
+  const lat = numOrNull(raw[1]);
+  if (
+    lon === null || lat === null ||
+    lon < -180 || lon > 180 || lat < -90 || lat > 90
+  ) {
+    return null;
+  }
+  return [lon, lat];
+}
+
+function routeWaypoint(raw: unknown): RouteWaypoint | null {
+  const row = wire(raw);
+  const lat = numOrNull(row.lat);
+  const lon = numOrNull(row.lon);
+  if (
+    lat === null || lon === null ||
+    lat < -90 || lat > 90 || lon < -180 || lon > 180
+  ) {
+    return null;
+  }
+  return { lat, lon };
+}
+
+function normalizePlannedRouteGeometry(raw: unknown): PlannedRouteGeometry {
+  const row = wire(raw);
+  return {
+    type: 'LineString',
+    coordinates: Array.isArray(row.coordinates)
+      ? row.coordinates
+          .map(routePosition)
+          .filter((point): point is [number, number] => point !== null)
+      : [],
+  };
+}
+
+/** Invalid steps are dropped; optional text/maneuver fields degrade safely. */
+export function normalizePlannedRouteStep(raw: unknown): PlannedRouteStep | null {
+  const row = wire(raw);
+  const location = routePosition(row.location);
+  if (!location) return null;
+  return {
+    index: integer(row.index),
+    distanceM: num(row.distanceM ?? row.distance_m),
+    durationS: num(row.durationS ?? row.duration_s),
+    name: text(row.name),
+    type: text(row.type, 'continue'),
+    modifier: str(row.modifier),
+    location,
+  };
+}
+
+export function normalizeRoutePlanResult(raw: unknown): RoutePlanResult {
+  const row = wire(raw);
+  return {
+    geometry: normalizePlannedRouteGeometry(row.geometry),
+    distanceM: num(row.distanceM ?? row.distance_m),
+    durationS: num(row.durationS ?? row.duration_s),
+    steps: rowsOf(row.steps, 'steps')
+      .map(normalizePlannedRouteStep)
+      .filter((step): step is PlannedRouteStep => step !== null),
+    waypoints: rowsOf(row.waypoints, 'waypoints')
+      .map(routePosition)
+      .filter((point): point is [number, number] => point !== null),
+    provider: str(row.provider) ?? 'osrm',
+  };
+}
+
+export function normalizePlannedRoute(raw: unknown): PlannedRoute {
+  const row = wire(raw);
+  const createdAt = str(row.createdAt) ?? '';
+  return {
+    id: str(row.id) ?? '',
+    userId: str(row.userId) ?? '',
+    name: text(row.name),
+    profile: 'foot',
+    waypoints: rowsOf(row.waypoints, 'waypoints')
+      .map(routeWaypoint)
+      .filter((point): point is RouteWaypoint => point !== null),
+    geometry: normalizePlannedRouteGeometry(row.geometry),
+    steps: rowsOf(row.steps, 'steps')
+      .map(normalizePlannedRouteStep)
+      .filter((step): step is PlannedRouteStep => step !== null),
+    distanceM: num(row.distanceM ?? row.distance_m),
+    durationS: num(row.durationS ?? row.duration_s),
+    createdAt,
+    updatedAt: str(row.updatedAt) ?? createdAt,
+  };
+}
+
+function routePlanBody(input: RoutePlanInput): Wire {
+  return {
+    profile: input.profile ?? 'foot',
+    waypoints: input.waypoints.map(({ lat, lon }) => ({ lat, lon })),
+  };
+}
+
+function createRouteBody(input: CreateRouteInput): Wire {
+  return {
+    name: input.name,
+    profile: input.profile ?? 'foot',
+    waypoints: input.waypoints.map(({ lat, lon }) => ({ lat, lon })),
+    geometry: input.geometry,
+    steps: input.steps.map((step) => ({
+      index: step.index,
+      distance_m: step.distanceM,
+      duration_s: step.durationS,
+      name: step.name,
+      type: step.type,
+      modifier: step.modifier,
+      location: step.location,
+    })),
+    distance_m: input.distanceM,
+    duration_s: Math.max(0, Math.round(input.durationS)),
+  };
+}
+
 async function errorMessage(response: Response, fallback: string): Promise<string> {
   try {
     const body = (await response.json()) as { detail?: unknown };
     if (typeof body.detail === 'string' && body.detail.trim()) {
       return body.detail;
+    }
+    if (isRecord(body.detail)) {
+      const message = str(body.detail.message);
+      if (message) return message;
+      const code = str(body.detail.code);
+      if (code) return code;
     }
   } catch {
     // Not JSON: keep the status-based fallback.
@@ -511,5 +643,69 @@ export class MovementApi {
       samples: rowsOf(body.samples, 'samples').map(normalizeMovementSample),
       stride: integer(body.stride, 1),
     };
+  }
+
+  /** Snap 2–25 ordered waypoints to the configured foot router. */
+  async planRoute(
+    input: RoutePlanInput,
+    signal?: AbortSignal,
+  ): Promise<RoutePlanResult> {
+    return normalizeRoutePlanResult(
+      await requestJson<unknown>(this.client, '/v1/movement/routes/plan', {
+        method: 'POST',
+        body: JSON.stringify(routePlanBody(input)),
+        ...(signal ? { signal } : {}),
+      }),
+    );
+  }
+
+  /** The owner's saved routes, newest first. */
+  async listRoutes(): Promise<PlannedRoute[]> {
+    const raw = await requestJson<unknown>(this.client, '/v1/movement/routes');
+    return rowsOf(raw, 'routes').map(normalizePlannedRoute);
+  }
+
+  async getRoute(id: string): Promise<PlannedRoute> {
+    return normalizePlannedRoute(
+      await requestJson<unknown>(
+        this.client,
+        `/v1/movement/routes/${encodeURIComponent(id)}`,
+      ),
+    );
+  }
+
+  /** Save either a snapped route or an honestly labelled direct-line fallback. */
+  async createRoute(input: CreateRouteInput): Promise<PlannedRoute> {
+    return normalizePlannedRoute(
+      await requestJson<unknown>(this.client, '/v1/movement/routes', {
+        method: 'POST',
+        body: JSON.stringify(createRouteBody(input)),
+      }),
+    );
+  }
+
+  async renameRoute(id: string, name: string): Promise<PlannedRoute> {
+    return normalizePlannedRoute(
+      await requestJson<unknown>(
+        this.client,
+        `/v1/movement/routes/${encodeURIComponent(id)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ name }),
+        },
+      ),
+    );
+  }
+
+  /** Hard-delete a route; an already-gone id is treated as success. */
+  async deleteRoute(id: string): Promise<void> {
+    const path = `/v1/movement/routes/${encodeURIComponent(id)}`;
+    const response = await this.client.fetch(path, { method: 'DELETE' });
+    if (!response.ok && response.status !== 404) {
+      throw new CoreError(
+        await errorMessage(response, `delete route failed (${response.status})`),
+        response.status,
+      );
+    }
   }
 }

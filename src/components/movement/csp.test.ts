@@ -18,7 +18,9 @@ describe('movementCsp', () => {
       "connect-src 'self' http://192.0.2.10:8010",
     );
     expect(csp).toContain("worker-src 'self' blob:");
-    expect(cspOf(csp, 'img-src')).toBe("img-src 'self' data: blob:");
+    expect(cspOf(csp, 'img-src')).toBe(
+      "img-src 'self' data: blob: http://192.0.2.10:8010",
+    );
     expect(cspOf(csp, 'default-src')).toBe("default-src 'self'");
     // A host is never a wildcard.
     expect(csp).not.toContain('connect-src *');

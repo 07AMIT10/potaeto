@@ -9,7 +9,7 @@ import type {
 } from '@/lib/movement/types';
 import { MovementApi } from '@/lib/movement/api';
 import { useCore } from '@/components/providers/CoreProvider';
-import { MovementShell } from './MovementShell';
+import { HistoryView } from './HistoryView';
 
 vi.mock('@/lib/movement/api', () => ({ MovementApi: vi.fn() }));
 vi.mock('@/components/providers/CoreProvider', () => ({ useCore: vi.fn() }));
@@ -155,9 +155,9 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-describe('MovementShell', () => {
+describe('HistoryView', () => {
   it('renders moving minutes, distance, and active days from the summary', async () => {
-    render(<MovementShell />);
+    render(<HistoryView />);
 
     expect(await screen.findByText('90 min')).toBeInTheDocument();
     expect(screen.getByText('5.1 km')).toBeInTheDocument();
@@ -165,36 +165,42 @@ describe('MovementShell', () => {
     expect(api.summary).toHaveBeenCalledWith(expect.objectContaining({ period: 'week' }));
   });
 
-  it('asks the API for the right kind and status on each filter', async () => {
-    render(<MovementShell />);
+  it('fetches by status and filters walk/run kinds locally', async () => {
+    api.listSessions.mockImplementation(async (params: ListSessionsParams = {}) => {
+      if (params.status === 'candidate') return [candidate()];
+      if (params.status === 'dismissed') return [dismissed()];
+      return [
+        session(),
+        session({ id: 'act_r', kind: 'run', placeId: null, routeLabel: 'Morning run' }),
+      ];
+    });
+
+    render(<HistoryView />);
     await screen.findByText('90 min');
+    expect(await screen.findByText('Riverside Park')).toBeInTheDocument();
+    expect(await screen.findByText('Morning run')).toBeInTheDocument();
+    expect(api.listSessions).toHaveBeenCalledWith({ status: 'recorded', limit: 100 });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Walks' }));
-    await waitFor(() => {
-      expect(api.listSessions).toHaveBeenCalledWith(
-        expect.objectContaining({ status: 'recorded', kind: 'walk' }),
-      );
-    });
+    fireEvent.click(screen.getByRole('tab', { name: /^Runs/ }));
+    expect(await screen.findByRole('link', { name: /morning run/i })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(screen.queryByText('Riverside Park')).not.toBeInTheDocument(),
+    );
+    expect(api.listSessions).not.toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'run' }),
+    );
 
-    fireEvent.click(screen.getByRole('button', { name: 'Runs' }));
-    await waitFor(() => {
-      expect(api.listSessions).toHaveBeenCalledWith(
-        expect.objectContaining({ status: 'recorded', kind: 'run' }),
-      );
-    });
+    fireEvent.click(screen.getByRole('tab', { name: /^Walks/ }));
+    expect(await screen.findByText('Riverside Park')).toBeInTheDocument();
+    expect(screen.queryByText('Morning run')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Dismissed' }));
-    await waitFor(() => {
-      expect(api.listSessions).toHaveBeenCalledWith(
-        expect.objectContaining({ status: 'dismissed' }),
-      );
-    });
+    fireEvent.click(screen.getByRole('tab', { name: /^Dismissed/ }));
+    expect(await screen.findByText('Old loop')).toBeInTheDocument();
+    expect(api.listSessions).toHaveBeenCalledWith({ status: 'dismissed', limit: 100 });
 
-    api.listSessions.mockClear();
-    fireEvent.click(screen.getByRole('button', { name: 'All' }));
-    await waitFor(() => {
-      expect(api.listSessions).toHaveBeenLastCalledWith({ status: 'recorded', limit: 100 });
-    });
+    fireEvent.click(screen.getByRole('tab', { name: /^All/ }));
+    expect(await screen.findByText('Riverside Park')).toBeInTheDocument();
+    expect(await screen.findByText('Morning run')).toBeInTheDocument();
   });
 
   it('appends the next page on Load more until a short page ends the list', async () => {
@@ -205,7 +211,7 @@ describe('MovementShell', () => {
       params.offset ? [session({ id: 'act_old', placeId: null })] : pageOne,
     );
 
-    render(<MovementShell />);
+    render(<HistoryView />);
 
     expect(await screen.findByText(/newest 100 shown/i)).toBeInTheDocument();
     expect(api.listSessions).toHaveBeenCalledWith(
@@ -236,7 +242,7 @@ describe('MovementShell', () => {
       return pageOne;
     });
 
-    render(<MovementShell />);
+    render(<HistoryView />);
 
     expect(await screen.findByText(/newest 100 shown/i)).toBeInTheDocument();
 
@@ -255,7 +261,7 @@ describe('MovementShell', () => {
   });
 
   it('commits the search box after a pause and composes it with the filter', async () => {
-    render(<MovementShell />);
+    render(<HistoryView />);
     await screen.findByText('90 min');
 
     const input = screen.getByLabelText('Search sessions');
@@ -293,7 +299,7 @@ describe('MovementShell', () => {
       return pageOne;
     });
 
-    render(<MovementShell />);
+    render(<HistoryView />);
     expect(await screen.findByText(/newest 100 shown/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Load more' }));
@@ -303,7 +309,9 @@ describe('MovementShell', () => {
       target: { value: 'river' },
     });
 
-    expect(await screen.findByText('River loop')).toBeInTheDocument();
+    expect(
+      await screen.findByText('River loop', undefined, { timeout: 3_000 }),
+    ).toBeInTheDocument();
     // The search restarts paging: no offset, a fresh one-row view.
     expect(api.listSessions).toHaveBeenLastCalledWith({
       status: 'recorded',
@@ -322,10 +330,10 @@ describe('MovementShell', () => {
       });
     });
 
-    render(<MovementShell />);
+    render(<HistoryView />);
     await screen.findByText('90 min');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Dismissed' }));
+    fireEvent.click(screen.getByRole('tab', { name: /^Dismissed/ }));
     expect(await screen.findByText('Old loop')).toBeInTheDocument();
 
     await act(async () => {
@@ -340,25 +348,26 @@ describe('MovementShell', () => {
   it('shows an action error without hiding the list behind a load error', async () => {
     api.updateSession.mockRejectedValue(new Error('patch rejected'));
 
-    render(<MovementShell />);
+    render(<HistoryView />);
     await screen.findByText('90 min');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Dismissed' }));
+    fireEvent.click(screen.getByRole('tab', { name: /^Dismissed/ }));
     expect(await screen.findByText('Old loop')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Dismissed sessions'));
 
     fireEvent.click(screen.getByRole('button', { name: /restore session act_d/i }));
 
     const alert = await screen.findByRole('alert');
-    expect(within(alert).getByText(/could not update this walk/i)).toBeInTheDocument();
+    expect(within(alert).getByText(/could not update this session/i)).toBeInTheDocument();
     expect(within(alert).getByText(/patch rejected/i)).toBeInTheDocument();
-    expect(screen.queryByText('Could not load your walks')).not.toBeInTheDocument();
+    expect(screen.queryByText('Could not load your movement')).not.toBeInTheDocument();
     expect(screen.getByText('Old loop')).toBeInTheDocument();
   });
 
   it('keeps a successful summary and trend when places fail', async () => {
     api.places.mockRejectedValue(new Error('places unreachable'));
 
-    render(<MovementShell />);
+    render(<HistoryView />);
 
     expect(await screen.findByText('90 min')).toBeInTheDocument();
     expect(screen.getByText('5.1 km')).toBeInTheDocument();
@@ -367,13 +376,13 @@ describe('MovementShell', () => {
   });
 
   it('keeps a candidate in the Unsure inbox and out of the main list', async () => {
-    render(<MovementShell />);
+    render(<HistoryView />);
     await screen.findByText('90 min');
 
     expect(await screen.findByText('Riverside Park')).toBeInTheDocument();
     expect(screen.queryByText('Maybe a walk')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Unsure' }));
+    fireEvent.click(screen.getByRole('tab', { name: /^Unsure/ }));
 
     expect(await screen.findByText('Maybe a walk')).toBeInTheDocument();
     expect(screen.queryByText('Riverside Park')).not.toBeInTheDocument();
@@ -383,20 +392,21 @@ describe('MovementShell', () => {
   });
 
   it('shows a dismissed session only in the Dismissed view and restores it', async () => {
-    render(<MovementShell />);
+    render(<HistoryView />);
     await screen.findByText('90 min');
 
     expect(screen.queryByText('Old loop')).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Dismissed' }));
+    fireEvent.click(screen.getByRole('tab', { name: /^Dismissed/ }));
     expect(await screen.findByText('Old loop')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Dismissed sessions'));
 
     fireEvent.click(screen.getByRole('button', { name: /restore session act_d/i }));
 
     await waitFor(() => {
       expect(api.updateSession).toHaveBeenCalledWith('act_d', { status: 'recorded' });
     });
-    expect(await screen.findByText('Nothing dismissed.')).toBeInTheDocument();
+    expect(await screen.findByText('Nothing dismissed')).toBeInTheDocument();
   });
 
   it('shows an empty archive with a chat link instead of zeros', async () => {
@@ -405,9 +415,11 @@ describe('MovementShell', () => {
     api.trend.mockResolvedValue({ weeks: [] });
     api.places.mockResolvedValue([]);
 
-    render(<MovementShell />);
+    render(<HistoryView />);
 
-    expect(await screen.findByText('No walks yet')).toBeInTheDocument();
+    expect(
+      await screen.findByText('Your archive is ready for its first session'),
+    ).toBeInTheDocument();
     const link = screen.getByRole('link', { name: /talk to po in chat/i });
     expect(link).toHaveAttribute('href', '/chat');
     expect(screen.queryByText(/0 min/)).not.toBeInTheDocument();
@@ -416,16 +428,18 @@ describe('MovementShell', () => {
   it('renders an error banner when the session list fails, not an empty state', async () => {
     api.listSessions.mockRejectedValue(new Error('core unreachable'));
 
-    render(<MovementShell />);
+    render(<HistoryView />);
 
     const alert = await screen.findByRole('alert');
-    expect(within(alert).getByText(/could not load your walks/i)).toBeInTheDocument();
+    expect(within(alert).getByText(/could not load your movement/i)).toBeInTheDocument();
     expect(within(alert).getByText(/core unreachable/i)).toBeInTheDocument();
-    expect(screen.queryByText('No walks yet')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('Your archive is ready for its first session'),
+    ).not.toBeInTheDocument();
   });
 
   it('links each session card to its detail page with date, distance, duration, and place', async () => {
-    render(<MovementShell />);
+    render(<HistoryView />);
 
     const link = await screen.findByRole('link', { name: /riverside park/i });
     expect(link).toHaveAttribute('href', '/movement/session?id=act_1');
@@ -441,7 +455,7 @@ describe('MovementShell', () => {
       session({ id: 'act_u', placeId: null, routeLabel: '' }),
     ]);
 
-    render(<MovementShell />);
+    render(<HistoryView />);
 
     const link = await screen.findByRole('link', { name: /unnamed place/i });
     expect(within(link).getByText('Unnamed place')).toBeInTheDocument();

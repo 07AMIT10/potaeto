@@ -15,21 +15,31 @@ const COLOR_SPEED = '#ed751a';
 const COLOR_ELEVATION = '#2f8f83';
 const COLOR_MUTED = '#8a8078';
 
+export type SessionChartMetric = 'speed' | 'elevation';
+
 export interface SessionChartProps {
   samples: MovementSample[];
   cursorIndex: number | null;
   onCursor: (index: number | null) => void;
+  /** Which recorded series to plot; defaults to speed. */
+  metric?: SessionChartMetric;
 }
 
 /**
- * Smoothed speed and elevation for one session, x in elapsed seconds.
+ * One recorded series (speed or elevation) for a session, x in elapsed
+ * seconds. The toggle in `SessionDetail` chooses which series is plotted.
  *
  * The `/samples` route applies the pipeline's fixed 21 s centred smoother to
- * the stored speeds before serializing, so this chart plots that smoothed
+ * the stored speeds before serializing, so the speed plot uses that smoothed
  * series; raw per-second pace is never plotted. The cursor is 1:1 with the
  * decimated samples so the map marker can use the same index.
  */
-export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartProps) {
+export function SessionChart({
+  samples,
+  cursorIndex,
+  onCursor,
+  metric = 'speed',
+}: SessionChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [plot, setPlot] = useState<uPlot | null>(null);
   const onCursorRef = useRef(onCursor);
@@ -46,10 +56,13 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
     if (!chartable || !target) return;
 
     const xs = points.map((sample) => (sample.tMs - startMs) / 1000);
-    const speed = points.map((sample) =>
-      sample.speedMps === null ? null : sample.speedMps * 3.6,
-    );
-    const elevation = points.map((sample) => sample.eleM);
+    const isElevation = metric === 'elevation';
+    const scale = isElevation ? 'ele' : 'speed';
+    const values = isElevation
+      ? points.map((sample) => sample.eleM)
+      : points.map((sample) =>
+          sample.speedMps === null ? null : sample.speedMps * 3.6,
+        );
 
     const width = target.clientWidth > 0 ? target.clientWidth : FALLBACK_WIDTH;
     const options: uPlot.Options = {
@@ -62,8 +75,7 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
       },
       scales: {
         x: { time: false },
-        speed: { auto: true },
-        ele: { auto: true },
+        ...(isElevation ? { ele: { auto: true } } : { speed: { auto: true } }),
       },
       axes: [
         {
@@ -73,39 +85,25 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
           values: (_self, values) => values.map((value) => duration(value)),
         },
         {
-          scale: 'speed',
-          side: 3,
+          scale,
+          side: isElevation ? 1 : 3,
           stroke: COLOR_MUTED,
           grid: { stroke: 'rgba(138, 128, 120, 0.18)' },
           ticks: { stroke: 'rgba(138, 128, 120, 0.3)' },
-          size: 60,
-          values: (_self, values) => values.map((value) => `${value.toFixed(0)} km/h`),
-        },
-        {
-          scale: 'ele',
-          side: 1,
-          stroke: COLOR_MUTED,
-          grid: { stroke: 'rgba(138, 128, 120, 0.08)' },
-          ticks: { stroke: 'rgba(138, 128, 120, 0.3)' },
-          size: 56,
-          values: (_self, values) => values.map((value) => `${value.toFixed(0)} m`),
+          size: isElevation ? 56 : 60,
+          values: (_self, values) =>
+            values.map((value) =>
+              isElevation ? `${value.toFixed(0)} m` : `${value.toFixed(0)} km/h`,
+            ),
         },
       ],
       series: [
         {},
         {
-          label: 'Speed',
-          scale: 'speed',
-          stroke: COLOR_SPEED,
-          width: 2,
-          spanGaps: true,
-          points: { show: false },
-        },
-        {
-          label: 'Elevation',
-          scale: 'ele',
-          stroke: COLOR_ELEVATION,
-          width: 1.5,
+          label: isElevation ? 'Elevation' : 'Speed',
+          scale,
+          stroke: isElevation ? COLOR_ELEVATION : COLOR_SPEED,
+          width: isElevation ? 1.5 : 2,
           spanGaps: true,
           points: { show: false },
         },
@@ -124,11 +122,7 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
       },
     };
 
-    const nextPlot = new uPlot(
-      options,
-      [xs, speed, elevation] as uPlot.AlignedData,
-      target,
-    );
+    const nextPlot = new uPlot(options, [xs, values] as uPlot.AlignedData, target);
     setPlot(nextPlot);
 
     // uPlot's cursor is mouse-driven, and a touch drag over a canvas otherwise
@@ -155,9 +149,10 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
       nextPlot.destroy();
       setPlot(null);
     };
-    // `points` is derived from `samples`; `startMs` moves with it.
+    // `points` is derived from `samples`; `startMs` moves with it. Changing the
+    // metric rebuilds the single-series plot with its own axis.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [samples]);
+  }, [samples, metric]);
 
   useEffect(() => {
     if (!plot) return;
@@ -186,10 +181,13 @@ export function SessionChart({ samples, cursorIndex, onCursor }: SessionChartPro
       : null;
 
   return (
-    <section className="card min-w-0 overflow-hidden p-4" aria-label="Speed and elevation">
+    <section
+      className="card min-w-0 overflow-hidden p-4"
+      aria-label={metric === 'elevation' ? 'Elevation' : 'Speed'}
+    >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-sm font-semibold text-[var(--foreground)]">
-          Speed and elevation
+          {metric === 'elevation' ? 'Elevation' : 'Speed'}
         </h2>
         <p
           data-testid="chart-cursor"

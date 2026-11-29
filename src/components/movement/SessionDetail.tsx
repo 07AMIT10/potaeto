@@ -6,6 +6,7 @@ import { useCore } from '@/components/providers/CoreProvider';
 import { CoreError } from '@/lib/core/client';
 import { MovementApi } from '@/lib/movement/api';
 import { distance, duration, localDate, pace } from '@/lib/movement/format';
+import { haversineM } from '@/lib/movement/geo';
 import type {
   MovementKind,
   MovementPlace,
@@ -39,6 +40,35 @@ function timeOfDay(iso: string, offsetMinutes: number): string {
 
 function elevation(metres: number): string {
   return `${Math.round(metres)} m`;
+}
+
+/**
+ * Text equivalent of a map/chart sample: elapsed time, distance so far, and
+ * pace. Distances are accumulated over the recorded samples, never estimated.
+ */
+function sampleReadout(samples: MovementSample[], index: number | null): string {
+  const fallback = 'Tap the route or touch the chart to inspect a point.';
+  if (index === null || index < 0) return fallback;
+  const sample = samples[index];
+  const first = samples[0];
+  if (!sample || !first) return fallback;
+  let distanceM = 0;
+  for (let step = 1; step <= index; step += 1) {
+    const previous = samples[step - 1];
+    const current = samples[step];
+    distanceM += haversineM(
+      [previous.lon, previous.lat],
+      [current.lon, current.lat],
+    );
+  }
+  const speed = sample.speedMps;
+  const paceText =
+    typeof speed === 'number' && Number.isFinite(speed) && speed > 0
+      ? pace(1000 / speed)
+      : '--';
+  return `At ${duration(Math.max(0, (sample.tMs - first.tMs) / 1000))} · ${distance(
+    distanceM,
+  )} · ${paceText}`;
 }
 
 function startOfRoute(
@@ -157,6 +187,9 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
   const [note, setNote] = useState('');
   const [routeLabel, setRouteLabel] = useState('');
   const [cursorIndex, setCursorIndex] = useState<number | null>(null);
+  const [metric, setMetric] = useState<'speed' | 'elevation'>('speed');
+  const [playing, setPlaying] = useState(false);
+  const [selectedSplit, setSelectedSplit] = useState<number | null>(null);
 
   const requestRef = useRef(0);
   const cursorFrameRef = useRef(0);
@@ -164,6 +197,10 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
   const placeNameRef = useRef<HTMLInputElement | null>(null);
   const deleteDialogRef = useRef<HTMLDivElement | null>(null);
   const deleteTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const mapSectionRef = useRef<HTMLDivElement | null>(null);
+  const playbackRef = useRef<{ frame: number; startedAt: number | null } | null>(
+    null,
+  );
 
   const focusPlacePicker = useCallback(() => {
     const picker = placePickerRef.current;
@@ -204,6 +241,100 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
     }
   }, [confirmDelete]);
 
+  const stopPlayback = useCallback(() => {
+    const active = playbackRef.current;
+    if (active?.frame) cancelAnimationFrame(active.frame);
+    playbackRef.current = null;
+    setPlaying(false);
+  }, []);
+
+  // A selected split brings the map back into view; reduced-motion users get
+  // an instant jump instead of a smooth scroll.
+  const scrollMapIntoView = useCallback(() => {
+    const target = mapSectionRef.current;
+    if (!target || typeof target.scrollIntoView !== 'function') return;
+    const reduced =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    target.scrollIntoView({
+      behavior: reduced ? 'auto' : 'smooth',
+      block: 'start',
+    });
+  }, []);
+
+  /** Play the recorded points at ~10x, capped at 30 s of wall-clock time. */
+  const togglePlayback = useCallback(() => {
+    if (playbackRef.current) {
+      stopPlayback();
+      return;
+    }
+    if (samples.length < 2) return;
+    const startIndex = Math.min(
+      Math.max(cursorIndex ?? 0, 0),
+      samples.length - 1,
+    );
+    const last = samples[samples.length - 1];
+    const spanMs = Math.max(0, last.tMs - samples[startIndex].tMs);
+    const playbackMs = Math.min(Math.max(spanMs / 10, 1), 30_000);
+    const remaining = samples.length - 1 - startIndex;
+    const state: { frame: number; startedAt: number | null } = {
+      frame: 0,
+      startedAt: null,
+    };
+    playbackRef.current = state;
+    setPlaying(true);
+    const step = (now: number) => {
+      if (playbackRef.current !== state) return;
+      if (state.startedAt === null) state.startedAt = now;
+      const progress = Math.min(
+        1,
+        Math.max(0, (now - state.startedAt) / playbackMs),
+      );
+      const index = Math.min(
+        samples.length - 1,
+        startIndex + Math.round(progress * remaining),
+      );
+      setCursorIndex(index);
+      if (progress >= 1) {
+        playbackRef.current = null;
+        setPlaying(false);
+        return;
+      }
+      state.frame = requestAnimationFrame(step);
+    };
+    state.frame = requestAnimationFrame(step);
+  }, [samples, cursorIndex, stopPlayback]);
+
+  // A tap on the route takes over from playback: the popup, chart cursor, and
+  // text readout all describe the same sample.
+  const handleSampleSelect = useCallback(
+    (index: number) => {
+      stopPlayback();
+      setCursorIndex(index);
+    },
+    [stopPlayback],
+  );
+
+  const handleSplitSelect = useCallback(
+    (idx: number | null) => {
+      setSelectedSplit((previous) => (previous === idx ? null : idx));
+      if (idx !== null) scrollMapIntoView();
+    },
+    [scrollMapIntoView],
+  );
+
+  useEffect(() => {
+    const onVisibility = () => {
+      if (document.hidden) stopPlayback();
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      stopPlayback();
+    };
+  }, [stopPlayback]);
+
   const load = useCallback(async () => {
     if (!sessionId) {
       setLoading(false);
@@ -219,6 +350,8 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
     setActionError(null);
     setStatusMessage(null);
     setCursorIndex(null);
+    setSelectedSplit(null);
+    stopPlayback();
 
     let detail: MovementSessionDetail;
     try {
@@ -262,7 +395,7 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
     setRouteLabel(detail.routeLabel);
     setAncillaryError(failures.length > 0 ? failures.join(' ') : null);
     setLoading(false);
-  }, [api, sessionId]);
+  }, [api, sessionId, stopPlayback]);
 
   useEffect(() => {
     void load();
@@ -273,6 +406,25 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
 
   const start = useMemo(() => startOfRoute(route, samples), [route, samples]);
   const place = session?.place ?? places.find((entry) => entry.id === session?.placeId) ?? null;
+
+  // A split covers the distance from the end of the previous lap to its own
+  // end; the map highlights exactly that slice of the recorded route.
+  const highlightRange = useMemo(() => {
+    const laps = session?.laps ?? [];
+    if (selectedSplit === null || selectedSplit < 0 || selectedSplit >= laps.length) {
+      return null;
+    }
+    let fromM = 0;
+    for (let index = 0; index < selectedSplit; index += 1) {
+      fromM += laps[index].distanceM;
+    }
+    return { fromM, toM: fromM + laps[selectedSplit].distanceM };
+  }, [selectedSplit, session]);
+
+  const readout = useMemo(
+    () => sampleReadout(samples, cursorIndex),
+    [samples, cursorIndex],
+  );
 
   const applyUpdated = useCallback(
     (updated: MovementSession, syncEditableFields = false) => {
@@ -570,21 +722,79 @@ export function SessionDetail({ sessionId, mapStyleUrl }: SessionDetailProps) {
         </div>
       )}
 
-      <MovementMap
-        route={route}
-        styleUrl={styleUrl}
-        coreBaseUrl={serverUrl}
-        samples={samples}
-        cursorIndex={cursorIndex}
-      />
+      <div ref={mapSectionRef} data-testid="map-section" className="min-w-0">
+        <MovementMap
+          route={route}
+          styleUrl={styleUrl}
+          coreBaseUrl={serverUrl}
+          samples={samples}
+          cursorIndex={cursorIndex}
+          chevrons
+          highlightRange={highlightRange}
+          onSampleSelect={handleSampleSelect}
+        />
+        {/* The map popup is supplementary; this line is its text equivalent. */}
+        <p
+          data-testid="sample-readout"
+          aria-live="polite"
+          className="mt-2 px-1 text-[11px] tabular-nums text-[var(--muted)]"
+        >
+          {readout}
+        </p>
+      </div>
+
+      <div className="card min-w-0 p-3">
+        <div
+          className="flex flex-wrap items-center gap-2"
+          role="group"
+          aria-label="Chart controls"
+        >
+          <div className="flex flex-wrap gap-1" role="group" aria-label="Chart metric">
+            <button
+              type="button"
+              aria-pressed={metric === 'speed'}
+              onClick={() => setMetric('speed')}
+              className={`btn-secondary min-h-9 px-3 py-1.5 text-xs ${
+                metric === 'speed' ? 'bg-potato-500/15 text-potato-600' : ''
+              }`}
+            >
+              Speed
+            </button>
+            <button
+              type="button"
+              aria-pressed={metric === 'elevation'}
+              onClick={() => setMetric('elevation')}
+              className={`btn-secondary min-h-9 px-3 py-1.5 text-xs ${
+                metric === 'elevation' ? 'bg-potato-500/15 text-potato-600' : ''
+              }`}
+            >
+              Elevation
+            </button>
+          </div>
+          <button
+            type="button"
+            aria-pressed={playing}
+            onClick={togglePlayback}
+            className="btn-secondary min-h-9 px-3 py-1.5 text-xs"
+          >
+            {playing ? 'Pause' : 'Play'}
+          </button>
+        </div>
+      </div>
 
       <SessionChart
         samples={samples}
         cursorIndex={cursorIndex}
         onCursor={handleCursor}
+        metric={metric}
       />
 
-      <SplitsTable laps={session.laps} kind={session.kind} />
+      <SplitsTable
+        laps={session.laps}
+        kind={session.kind}
+        selectedIdx={selectedSplit}
+        onSelect={handleSplitSelect}
+      />
 
       <section className="card min-w-0 p-4" aria-label="Session details">
         <h2 className="text-sm font-semibold text-[var(--foreground)]">Details</h2>

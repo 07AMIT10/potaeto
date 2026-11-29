@@ -64,6 +64,10 @@ TAP_MIN_S = 60
 MOVEMENT_RAW_DIR = Path("movement") / "raw"
 #: Identifier of the self-hosted map style served by the core.
 MOVEMENT_TILE_STYLE = "movement"
+#: Server-side OSRM-compatible foot router used by the planning proxy.
+MOVEMENT_ROUTER_URL = "https://routing.openstreetmap.de/routed-foot"
+MOVEMENT_ROUTER_TIMEOUT_S = 8
+MOVEMENT_ROUTER_MAX_WAYPOINTS = 25
 
 
 def _default_raw_dir() -> Path:
@@ -85,6 +89,9 @@ class MovementSettings:
     raw_dir: Path = MOVEMENT_RAW_DIR
     tile_style: str = MOVEMENT_TILE_STYLE
     timezone: str = ""
+    router_url: str = MOVEMENT_ROUTER_URL
+    router_timeout_s: float = MOVEMENT_ROUTER_TIMEOUT_S
+    router_max_waypoints: int = MOVEMENT_ROUTER_MAX_WAYPOINTS
 
 
 @lru_cache(maxsize=1)
@@ -96,6 +103,14 @@ def movement_settings() -> MovementSettings:
         raw_dir=raw_dir,
         tile_style=os.getenv("POTAETO_MOVEMENT_TILE_STYLE", MOVEMENT_TILE_STYLE),
         timezone=os.getenv("POTAETO_MOVEMENT_TZ", "").strip(),
+        router_url=os.getenv("POTAETO_MOVEMENT_ROUTER_URL", "").strip()
+        or MOVEMENT_ROUTER_URL,
+        router_timeout_s=float(
+            os.getenv("POTAETO_MOVEMENT_ROUTER_TIMEOUT_S", MOVEMENT_ROUTER_TIMEOUT_S)
+        ),
+        router_max_waypoints=int(
+            os.getenv("POTAETO_MOVEMENT_ROUTER_MAX_WAYPOINTS", MOVEMENT_ROUTER_MAX_WAYPOINTS)
+        ),
     )
 
 
@@ -112,6 +127,9 @@ __all__ = [
     "MAX_JUMP_M",
     "MAX_JUMP_WINDOW_S",
     "MOVEMENT_RAW_DIR",
+    "MOVEMENT_ROUTER_MAX_WAYPOINTS",
+    "MOVEMENT_ROUTER_TIMEOUT_S",
+    "MOVEMENT_ROUTER_URL",
     "MOVEMENT_TILE_STYLE",
     "MOVING_RESUME_MPS",
     "MOVING_RESUME_S",

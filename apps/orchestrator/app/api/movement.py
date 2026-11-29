@@ -13,7 +13,10 @@ only.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import math
+import os
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
@@ -21,10 +24,17 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import gpxpy
+import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi import status as http_status
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from app.api.rate_limit import enforce_rate_limit
 from app.audit import audit_safely
@@ -32,7 +42,12 @@ from app.auth.dependencies import AuthContext, get_db, require_device
 from app.db.repositories.base import dump_json, fetch_one
 from app.db.repositories.movement import (
     MAX_LIST_LIMIT,
+    MAX_ROUTE_GEOMETRY_POINTS,
+    MAX_ROUTE_NAME_CHARS,
+    MAX_ROUTE_STEPS,
+    MAX_ROUTE_WAYPOINTS,
     PlaceRepo,
+    PlannedRouteRepo,
     SessionRepo,
 )
 from app.movement import analytics
@@ -40,7 +55,7 @@ from app.movement.analytics import MAX_TREND_WEEKS
 from app.movement.importers import detect_format, parse_gpx, parse_tcx, store_raw
 from app.movement.pipeline import compute, smooth_series
 from app.movement.settings import MAX_ACCURACY_M, movement_settings
-from app.movement.types import Event, Place, Point, Session
+from app.movement.types import Event, Place, PlannedRoute, Point, Session
 
 router = APIRouter(prefix="/v1/movement", tags=["movement"])
 
@@ -75,6 +90,8 @@ MAX_SAMPLE_POINTS = 10_000
 MAX_POINT_T_MS = 4_102_444_800_000
 #: A pending import older than this is a crash leftover, not a live upload.
 STALE_IMPORT_AFTER = timedelta(minutes=10)
+#: Planning calls a remote router, so each device gets a smaller bucket.
+ROUTE_PLAN_RATE_LIMIT = 30
 
 SummaryPeriod = Literal["week", "month", "year", "all"]
 
@@ -1713,6 +1730,395 @@ async def import_track(
         _remove_raw(db, orphan_path, orphan_sha)
 
     return SessionResponse.from_session(session)
+
+
+RouteProfile = Literal["foot"]
+Longitude = Annotated[
+    float, Field(ge=-180.0, le=180.0, allow_inf_nan=False, strict=True)
+]
+Latitude = Annotated[
+    float, Field(ge=-90.0, le=90.0, allow_inf_nan=False, strict=True)
+]
+RoutePosition = tuple[Longitude, Latitude]
+
+
+class _RouteModel(BaseModel):
+    """New route models accept Python field names and emit camelCase aliases."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class RouteWaypoint(_RouteModel):
+    """One requested planning waypoint in decimal degrees."""
+
+    lat: Latitude
+    lon: Longitude
+
+
+class RouteGeometry(_RouteModel):
+    """A bounded GeoJSON LineString; positions are always ``[lon, lat]``."""
+
+    type: Literal["LineString"]
+    coordinates: list[RoutePosition] = Field(
+        min_length=2, max_length=MAX_ROUTE_GEOMETRY_POINTS
+    )
+
+
+class RouteStep(_RouteModel):
+    """One OSRM maneuver normalized for the movement client."""
+
+    index: int = Field(ge=0)
+    distance_m: float = Field(alias="distanceM", ge=0, allow_inf_nan=False, strict=True)
+    duration_s: float = Field(alias="durationS", ge=0, allow_inf_nan=False, strict=True)
+    name: str = Field(max_length=300)
+    type: str = Field(max_length=80)
+    modifier: str | None = Field(default=None, max_length=80)
+    location: RoutePosition
+
+
+class _SnappedWaypoint(_RouteModel):
+    location: RoutePosition
+
+
+class _NonFiniteJSON(ValueError):
+    """A JSON number that cannot be represented as a finite float."""
+
+
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise _NonFiniteJSON
+    return number
+
+
+def _reject_json_constant(value: str) -> float:
+    raise _NonFiniteJSON
+
+
+async def _reject_non_finite_json(request: Request) -> None:
+    """Reject NaN/Infinity before Pydantic puts them in a 422 response body."""
+    raw = await request.body()
+    if not raw:
+        return
+    try:
+        json.loads(
+            raw,
+            parse_float=_finite_json_float,
+            parse_constant=_reject_json_constant,
+        )
+    except _NonFiniteJSON as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="non-finite numbers are not supported",
+        ) from exc
+    except (TypeError, ValueError):
+        # Ordinary malformed JSON is handled by FastAPI's request parser.
+        return
+
+
+def _validate_waypoint_limit(value: list[RouteWaypoint]) -> list[RouteWaypoint]:
+    """Apply the configured cap without allowing it above the storage contract."""
+    cap = min(MAX_ROUTE_WAYPOINTS, movement_settings().router_max_waypoints)
+    if len(value) > cap:
+        raise ValueError(f"waypoints must contain at most {cap} points")
+    return value
+
+
+class _RouteWaypointsIn(_RouteModel):
+    waypoints: list[RouteWaypoint] = Field(
+        min_length=2, max_length=MAX_ROUTE_WAYPOINTS
+    )
+
+    @field_validator("waypoints")
+    @classmethod
+    def cap_waypoints(cls, value: list[RouteWaypoint]) -> list[RouteWaypoint]:
+        return _validate_waypoint_limit(value)
+
+
+class RoutePlanIn(_RouteWaypointsIn):
+    profile: RouteProfile = "foot"
+
+
+class PlannedRouteCreate(_RouteWaypointsIn):
+    name: str = Field(min_length=1, max_length=MAX_ROUTE_NAME_CHARS)
+    profile: RouteProfile = "foot"
+    geometry: RouteGeometry
+    steps: list[RouteStep] = Field(default_factory=list, max_length=MAX_ROUTE_STEPS)
+    distance_m: float = Field(alias="distanceM", ge=0, allow_inf_nan=False, strict=True)
+    duration_s: int = Field(alias="durationS", ge=0, strict=True)
+
+
+class PlannedRoutePatch(_RouteModel):
+    name: str = Field(min_length=1, max_length=MAX_ROUTE_NAME_CHARS)
+
+
+class RoutePlanResponse(_RouteModel):
+    geometry: RouteGeometry
+    distance_m: float = Field(alias="distanceM", ge=0)
+    duration_s: int = Field(alias="durationS", ge=0)
+    steps: list[RouteStep] = Field(max_length=MAX_ROUTE_STEPS)
+    waypoints: list[RoutePosition] = Field(
+        min_length=2, max_length=MAX_ROUTE_WAYPOINTS
+    )
+    provider: Literal["osrm"]
+
+
+class PlannedRouteResponse(_RouteModel):
+    id: str
+    user_id: str = Field(alias="userId")
+    name: str
+    profile: RouteProfile
+    waypoints: list[RouteWaypoint]
+    geometry: RouteGeometry
+    steps: list[RouteStep]
+    distance_m: float = Field(alias="distanceM")
+    duration_s: int = Field(alias="durationS")
+    created_at: str = Field(alias="createdAt")
+    updated_at: str = Field(alias="updatedAt")
+
+    @classmethod
+    def from_route(cls, route: PlannedRoute) -> PlannedRouteResponse:
+        return cls(
+            id=route.id,
+            user_id=route.user_id,
+            name=route.name,
+            profile=route.profile,
+            waypoints=[RouteWaypoint.model_validate(item) for item in route.waypoints],
+            geometry=RouteGeometry.model_validate(route.geometry),
+            steps=[RouteStep.model_validate(item) for item in route.steps],
+            distance_m=route.distance_m,
+            duration_s=route.duration_s,
+            created_at=route.created_at,
+            updated_at=route.updated_at,
+        )
+
+
+class PlannedRouteListResponse(_RouteModel):
+    routes: list[PlannedRouteResponse]
+    count: int
+
+
+def _planned_route_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=http_status.HTTP_404_NOT_FOUND,
+        detail="planned route not found",
+    )
+
+
+def _router_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=http_status.HTTP_502_BAD_GATEWAY,
+        detail={"code": "router_unavailable", "message": "routing service unavailable"},
+    )
+
+
+def _map_osrm_response(body: Any) -> RoutePlanResponse:
+    """Validate and normalize an OSRM route response without exposing details."""
+    if not isinstance(body, dict) or body.get("code") != "Ok":
+        raise ValueError("invalid router response")
+    routes = body.get("routes")
+    if not isinstance(routes, list) or not routes or not isinstance(routes[0], dict):
+        raise ValueError("missing router route")
+    route = routes[0]
+
+    raw_distance = route["distance"]
+    raw_duration = route["duration"]
+    if (
+        isinstance(raw_distance, bool)
+        or not isinstance(raw_distance, (int, float))
+        or isinstance(raw_duration, bool)
+        or not isinstance(raw_duration, (int, float))
+    ):
+        raise TypeError("invalid router metrics")
+    distance = float(raw_distance)
+    duration = float(raw_duration)
+    if (
+        not math.isfinite(distance)
+        or distance < 0
+        or not math.isfinite(duration)
+        or duration < 0
+    ):
+        raise ValueError("invalid router metrics")
+
+    geometry = RouteGeometry.model_validate(route["geometry"])
+    raw_waypoints = body["waypoints"]
+    if not isinstance(raw_waypoints, list):
+        raise TypeError("invalid snapped waypoints")
+    snapped = [
+        _SnappedWaypoint.model_validate(item).location for item in raw_waypoints
+    ]
+
+    legs = route["legs"]
+    if not isinstance(legs, list):
+        raise TypeError("invalid router legs")
+    steps: list[RouteStep] = []
+    for leg in legs:
+        if not isinstance(leg, dict) or not isinstance(leg.get("steps"), list):
+            raise TypeError("invalid router steps")
+        for step in leg["steps"]:
+            if not isinstance(step, dict) or not isinstance(step.get("maneuver"), dict):
+                raise TypeError("invalid router step")
+            maneuver = step["maneuver"]
+            steps.append(
+                RouteStep(
+                    index=len(steps),
+                    distance_m=step["distance"],
+                    duration_s=step["duration"],
+                    name=step["name"],
+                    type=maneuver["type"],
+                    modifier=maneuver.get("modifier"),
+                    location=maneuver["location"],
+                )
+            )
+
+    return RoutePlanResponse(
+        geometry=geometry,
+        distance_m=distance,
+        duration_s=round(duration),
+        steps=steps,
+        waypoints=snapped,
+        provider="osrm",
+    )
+
+
+@router.post(
+    "/routes/plan",
+    response_model=RoutePlanResponse,
+    dependencies=[Depends(_reject_non_finite_json)],
+)
+async def plan_route(
+    payload: RoutePlanIn,
+    request: Request,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> RoutePlanResponse:
+    """Proxy a foot route through OSRM without auditing or logging coordinates."""
+    enforce_rate_limit(
+        request, f"movement:route-plan:{ctx.device_id}", ROUTE_PLAN_RATE_LIMIT
+    )
+    settings = movement_settings()
+    coordinates = ";".join(
+        f"{waypoint.lon},{waypoint.lat}" for waypoint in payload.waypoints
+    )
+    url = f"{settings.router_url.rstrip('/')}/route/v1/foot/{coordinates}"
+    try:
+        # Use the transport directly: AsyncClient's INFO request log includes the
+        # coordinate-bearing path. The timeout extension keeps the same bound.
+        router_request = httpx.Request(
+            "GET",
+            url,
+            params={
+                "overview": "full",
+                "geometries": "geojson",
+                "steps": "true",
+            },
+            extensions={"timeout": httpx.Timeout(settings.router_timeout_s).as_dict()},
+        )
+        async with httpx.AsyncHTTPTransport() as transport:
+            response = await transport.handle_async_request(router_request)
+            try:
+                await response.aread()
+                if not 200 <= response.status_code < 300:
+                    raise ValueError("router returned a non-success status")
+                return _map_osrm_response(response.json())
+            finally:
+                await response.aclose()
+    except (
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        OverflowError,
+    ) as exc:
+        raise _router_unavailable() from exc
+
+
+@router.post(
+    "/routes",
+    response_model=PlannedRouteResponse,
+    status_code=http_status.HTTP_201_CREATED,
+    dependencies=[Depends(_reject_non_finite_json)],
+)
+def create_planned_route(
+    payload: PlannedRouteCreate,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> PlannedRouteResponse:
+    """Save a planned or client-side fallback route for the current user."""
+    try:
+        route = PlannedRouteRepo(db).create(
+            ctx.user_id,
+            name=payload.name,
+            profile=payload.profile,
+            waypoints=[item.model_dump(mode="json") for item in payload.waypoints],
+            geometry=payload.geometry.model_dump(mode="json"),
+            steps=[item.model_dump(by_alias=True, mode="json") for item in payload.steps],
+            distance_m=payload.distance_m,
+            duration_s=payload.duration_s,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    return PlannedRouteResponse.from_route(route)
+
+
+@router.get("/routes", response_model=PlannedRouteListResponse)
+def list_planned_routes(
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+    limit: int = Query(default=50, ge=1, le=MAX_LIST_LIMIT),
+) -> PlannedRouteListResponse:
+    routes = PlannedRouteRepo(db).list(ctx.user_id, limit=limit)
+    return PlannedRouteListResponse(
+        routes=[PlannedRouteResponse.from_route(route) for route in routes],
+        count=len(routes),
+    )
+
+
+@router.get("/routes/{route_id}", response_model=PlannedRouteResponse)
+def get_planned_route(
+    route_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> PlannedRouteResponse:
+    try:
+        route = PlannedRouteRepo(db).get(ctx.user_id, route_id)
+    except LookupError as exc:
+        raise _planned_route_not_found() from exc
+    return PlannedRouteResponse.from_route(route)
+
+
+@router.patch("/routes/{route_id}", response_model=PlannedRouteResponse)
+def rename_planned_route(
+    route_id: str,
+    payload: PlannedRoutePatch,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> PlannedRouteResponse:
+    try:
+        route = PlannedRouteRepo(db).rename(ctx.user_id, route_id, payload.name)
+    except LookupError as exc:
+        raise _planned_route_not_found() from exc
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    return PlannedRouteResponse.from_route(route)
+
+
+@router.delete("/routes/{route_id}", status_code=http_status.HTTP_204_NO_CONTENT)
+def delete_planned_route(
+    route_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> Response:
+    """Delete idempotently, but never confirm or remove another user's route."""
+    row = fetch_one(
+        db, "SELECT user_id FROM movement_planned_routes WHERE id = ?", (route_id,)
+    )
+    if row is not None and row["user_id"] != ctx.user_id:
+        raise _planned_route_not_found()
+    PlannedRouteRepo(db).delete(ctx.user_id, route_id)
+    return Response(status_code=http_status.HTTP_204_NO_CONTENT)
 
 
 __all__ = ["router"]

@@ -255,3 +255,71 @@ export interface MovementPlaceInput {
   radiusM?: number;
   kind?: MovementPlaceKind;
 }
+
+/** One ordered point in a planned walking route. */
+export interface RouteWaypoint {
+  lat: number;
+  lon: number;
+}
+
+export type RouteProfile = 'foot';
+
+/** A planned LineString uses GeoJSON `[lon, lat]` order. */
+export interface PlannedRouteGeometry {
+  type: 'LineString';
+  coordinates: Array<[number, number]>;
+}
+
+/** One normalized router maneuver. */
+export interface PlannedRouteStep {
+  index: number;
+  distanceM: number;
+  durationS: number;
+  name: string;
+  type: string;
+  modifier: string | null;
+  location: [number, number];
+}
+
+/** Input for the server-side foot-router proxy. */
+export interface RoutePlanInput {
+  profile?: RouteProfile;
+  waypoints: RouteWaypoint[];
+}
+
+/** A snapped route returned by `/v1/movement/routes/plan`. */
+export interface RoutePlanResult {
+  geometry: PlannedRouteGeometry;
+  distanceM: number;
+  durationS: number;
+  steps: PlannedRouteStep[];
+  /** Snapped waypoints in GeoJSON `[lon, lat]` order. */
+  waypoints: Array<[number, number]>;
+  provider: string;
+}
+
+/** A route persisted by the core. Fallback/direct lines use the same shape. */
+export interface PlannedRoute {
+  id: string;
+  userId: string;
+  name: string;
+  profile: RouteProfile;
+  waypoints: RouteWaypoint[];
+  geometry: PlannedRouteGeometry;
+  steps: PlannedRouteStep[];
+  distanceM: number;
+  durationS: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Body for saving a snapped or direct-line route. */
+export interface CreateRouteInput {
+  name: string;
+  profile?: RouteProfile;
+  waypoints: RouteWaypoint[];
+  geometry: PlannedRouteGeometry;
+  steps: PlannedRouteStep[];
+  distanceM: number;
+  durationS: number;
+}

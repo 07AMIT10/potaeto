@@ -39,7 +39,7 @@ def test_migration_is_idempotent(db):
 
 
 def test_migration_0020_creates_progress_trace_from_empty_db(tmp_path):
-    """All migrations 0001..0020 apply in order to a brand-new database."""
+    """All migrations 0001..0021 apply in order to a brand-new database."""
     conn = connect_db(tmp_path / "fresh.db")
     try:
         run_migrations(conn)
@@ -49,7 +49,7 @@ def test_migration_0020_creates_progress_trace_from_empty_db(tmp_path):
                 "SELECT version FROM schema_version ORDER BY version"
             )
         ]
-        assert versions == list(range(1, 21))
+        assert versions == list(range(1, 22))
         columns = {
             row[1]
             for row in conn.execute("PRAGMA table_info(listening_progress_events)")
