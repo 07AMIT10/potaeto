@@ -152,11 +152,15 @@ limitation (on-device Android validation). Do not commit without owner.
 
 ## Verification results (2026-11-29)
 
-- Web: `npx vitest run` — **111 files, 1068 tests passed**.
-- Web: `npm run build` — **passed**, 19/19 static pages; `npx tsc --noEmit` clean.
+- Web: `npx vitest run` — **113 files, 1103 tests passed** (the full suite is
+  green; the unrelated ChatUI retry test is intermittently slow under load and
+  passes on rerun).
+- Web: `NEXT_PUBLIC_CORE_URL= npm run build` — **passed**, 19/19 static pages;
+  `npx tsc --noEmit` clean.
 - ESLint on touched files — **0 errors**, 8 `react-hooks/set-state-in-effect`
   warnings (effects that reset derived UI state).
-- Core: `pytest` movement suite — **121 passed**; new route API file **47 passed**.
+- Core: **1424 passed, 4 skipped** with the optional TTS `numpy` extras
+  excluded; movement suite **126 passed**; new route API file **47 passed**.
 - Core: real OSRM FOSSGIS foot response mapped end-to-end (1.05 km, 6 steps,
   camelCase payload) with the production mapping function.
 - Browser smoke test (headless Chrome + synthetic mock core):
@@ -166,9 +170,10 @@ limitation (on-device Android validation). Do not commit without owner.
   and Play; Now shows idle guidance and Find-me states.
 - PII scan clean; `git diff --check` clean.
 
-Known limitation: Kotlin was not compiled or run on a device (no JDK/Android SDK
-installed). `position` events are covered by JS tests with a mocked native
-payload; on-device verification is the remaining step.
+Branch note: this work is ported onto latest `main`; main's archive
+search/pagination and migrations `0019`/`0020` are retained, and the planned
+routes migration is numbered `0021`. Kotlin was compiled in the Android debug
+build and exercised on-device below.
 
 ## On-device verification (2026-11-30)
 
