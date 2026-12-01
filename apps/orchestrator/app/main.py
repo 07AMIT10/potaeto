@@ -10,6 +10,7 @@ import tempfile
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
 
@@ -51,6 +52,8 @@ from app.api.voice import router as voice_router
 from app.api.workflows import router as workflows_router
 from app.config import Settings, get_settings
 from app.db.connection import connect_db, run_migrations
+from app.db.repositories.base import dump_json, fetch_one, load_json, transaction
+from app.db.repositories.patterns import EpisodeRepo
 from app.hardware.arduino import ArduinoBridge
 from app.hardware.ble_bridge import BleBridge
 from app.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
@@ -84,6 +87,13 @@ logger = logging.getLogger(__name__)
 #: runs every fifteen minutes instead of every minute.
 TELEMETRY_ROLLUP_INTERVAL_SEC = 60.0
 TELEMETRY_PRUNE_INTERVAL_SEC = 15 * 60.0
+
+#: Episodes are cheap to keep for a quarter, but "forever" is not a retention
+#: policy. The maintenance loop prunes one day at a time so a restart cannot
+#: forget the cadence, and the app DB ``settings`` row records the last pass.
+EPISODE_RETENTION_DAYS = 90
+EPISODE_PRUNE_KEY = "last_episode_prune_ms"
+EPISODE_PRUNE_INTERVAL_MS = 24 * 60 * 60 * 1000
 
 #: Prefix of the scratch directory used when the core database is in memory.
 _SCRATCH_PREFIX = "potaeto-telemetry-"
@@ -171,7 +181,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 logger.exception("telemetry maintenance: startup catch-up failed")
             maintenance_task = asyncio.create_task(
-                _telemetry_maintenance_loop(telemetry_conn),
+                _telemetry_maintenance_loop(telemetry_conn, app_db=db),
                 name="telemetry-maintenance",
             )
         await _initialize_agent_state(app)
@@ -588,20 +598,82 @@ async def _close_telegram_bot(app: FastAPI) -> None:
         close()
 
 
+def _last_episode_prune_ms(db: sqlite3.Connection) -> int:
+    """Read the persisted daily-prune watermark, treating garbage as never run."""
+    row = fetch_one(
+        db, "SELECT value_json FROM settings WHERE key = ?", (EPISODE_PRUNE_KEY,)
+    )
+    if row is None:
+        return 0
+    value = load_json(row["value_json"])
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        logger.warning(
+            "episodes: invalid %s watermark %r; pruning now",
+            EPISODE_PRUNE_KEY,
+            value,
+        )
+        return 0
+
+
+def _record_episode_prune_ms(db: sqlite3.Connection, now_ms: int) -> None:
+    """Persist the last successful daily-prune instant in ``settings``."""
+    with transaction(db):
+        db.execute(
+            """
+            INSERT INTO settings (key, value_json) VALUES (?, ?)
+            ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json
+            """,
+            (EPISODE_PRUNE_KEY, dump_json(int(now_ms))),
+        )
+
+
+def prune_old_episodes(
+    db: sqlite3.Connection,
+    *,
+    now_ms: int | None = None,
+    retention_days: int = EPISODE_RETENTION_DAYS,
+) -> int:
+    """Delete episodes older than the retention window at most once a day.
+
+    The cadence is persisted in the app DB rather than held only in memory, so a
+    restart every few minutes cannot trigger a prune on every boot. Returns the
+    number of rows deleted (zero when the daily branch is not due).
+    """
+    if retention_days < 0:
+        raise ValueError("retention_days must not be negative")
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    last = _last_episode_prune_ms(db)
+    if 0 <= now - last < EPISODE_PRUNE_INTERVAL_MS:
+        return 0
+
+    cutoff = datetime.fromtimestamp(
+        (now - retention_days * EPISODE_PRUNE_INTERVAL_MS) / 1000, tz=UTC
+    ).replace(microsecond=0).isoformat()
+    deleted = EpisodeRepo(db).prune_before(cutoff)
+    _record_episode_prune_ms(db, now)
+    if deleted:
+        logger.info("episodes: pruned %s row(s) older than %s", deleted, cutoff)
+    return deleted
+
+
 async def _telemetry_maintenance_loop(
     conn: sqlite3.Connection,
     *,
+    app_db: sqlite3.Connection | None = None,
     rollup_interval_s: float = TELEMETRY_ROLLUP_INTERVAL_SEC,
     prune_interval_s: float = TELEMETRY_PRUNE_INTERVAL_SEC,
 ) -> None:
-    """Keep the telemetry rollups fresh and old frames pruned.
+    """Keep the telemetry rollups fresh, old frames pruned, and old episodes gone.
 
     Every tick rebuilds the last closed buckets; every ``prune_interval_s`` the
-    default retention windows are applied as well. Both run in a worker thread:
-    a rollup touches three tiers and a prune deletes in commits, either of which
-    would stall the event loop. Failures are logged, never raised: telemetry is
-    a monitoring sidecar, and a locked or corrupt store must not take the core
-    down with it.
+    default retention windows are applied as well. When ``app_db`` is supplied,
+    the daily episode-retention branch runs here too, guarded by a persisted
+    watermark. All of this runs in a worker thread: a rollup touches three tiers
+    and a prune deletes in commits, either of which would stall the event loop.
+    Failures are logged, never raised: telemetry is a monitoring sidecar, and a
+    locked or corrupt store must not take the core down with it.
     """
     last_prune = time.monotonic()
     while True:
@@ -611,6 +683,13 @@ async def _telemetry_maintenance_loop(
             raise
         except Exception:
             logger.exception("telemetry maintenance: rollup failed")
+        if app_db is not None:
+            try:
+                await asyncio.to_thread(prune_old_episodes, app_db)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("telemetry maintenance: episode prune failed")
         if time.monotonic() - last_prune >= prune_interval_s:
             try:
                 await asyncio.to_thread(prune_telemetry, conn)

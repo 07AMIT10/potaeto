@@ -8,8 +8,12 @@ job seed is idempotent by ``idempotency_key``.
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import sqlite3
+import threading
 import time
+from contextlib import suppress
 from datetime import UTC, datetime
 
 import pytest
@@ -216,6 +220,58 @@ def test_pattern_tools_expose_the_four_tools(db):
         "patterns_detect",
         "patterns_daily",
     }
+
+
+def test_detection_tools_are_coroutine_functions(db):
+    tools = PatternTools(db, PatternService(db), timezone="UTC")
+
+    assert inspect.iscoroutinefunction(tools.patterns_detect)
+    assert inspect.iscoroutinefunction(tools.patterns_daily)
+    assert inspect.iscoroutinefunction(tools.as_tool_map()["patterns_detect"])
+
+
+async def test_patterns_detect_runs_detection_off_the_event_loop(db, monkeypatch):
+    """A slow 14-day scan must not stop the loop from doing other work."""
+    service = PatternService(db)
+    observed: dict[str, object] = {}
+
+    def slow_run(now_ms=None, *, notify=False):
+        observed["thread"] = threading.current_thread()
+        observed["notify"] = notify
+        time.sleep(0.2)
+        return {"episodes": 0, "candidates": 0, "matched": 0, "notified": 0}
+
+    monkeypatch.setattr(service, "run_detection", slow_run)
+    tools = PatternTools(db, service, timezone="UTC")
+
+    ticks = 0
+
+    async def ticker() -> None:
+        nonlocal ticks
+        for _ in range(80):
+            ticks += 1
+            await asyncio.sleep(0.005)
+
+    tick_task = asyncio.create_task(ticker())
+    try:
+        result = await tools.patterns_detect()
+    finally:
+        tick_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await tick_task
+
+    assert result == {
+        "ok": True,
+        "run": "detect",
+        "episodes": 0,
+        "candidates": 0,
+        "matched": 0,
+        "notified": 0,
+    }
+    assert observed["notify"] is True
+    assert observed["thread"] is not threading.current_thread()
+    # The loop kept scheduling the ticker while the worker thread slept.
+    assert ticks >= 5
 
 
 def test_pattern_name_names_best_episode_and_links_it(db):

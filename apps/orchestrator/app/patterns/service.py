@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
@@ -96,8 +97,22 @@ _HOST_METRICS: tuple[tuple[str, str], ...] = (
 )
 
 
+#: One detection run at a time per process. Detection reads two stores and can
+#: touch thousands of rows; running a second scan concurrently would duplicate
+#: work and race the per-episode notification claim. The lock is process-wide
+#: because every request/job shares the same app database and telemetry stores.
+_DETECTION_LOCK = threading.Lock()
+
+#: The stable error text callers (tools/API) can surface to the user.
+DETECTION_BUSY_MESSAGE = "detection already running"
+
+
 class DetectionUnavailable(RuntimeError):
     """Raised when a detection run has no telemetry stores to read."""
+
+
+class DetectionBusy(RuntimeError):
+    """Raised when a detection run is already in progress in this process."""
 
 
 def _now_ms() -> int:
@@ -142,6 +157,8 @@ class PatternService:
         telemetry_db_path: str | Path | None = None,
         host_db_path: str | Path | None = None,
         timezone: str | None = None,
+        max_notes_per_day: int | None = None,
+        quiet_hours: str | tuple[str, str] | None = None,
     ) -> None:
         self.db = db
         self.telemetry_db_path = (
@@ -154,6 +171,10 @@ class PatternService:
         )
         # UTC by default so results do not depend on the host machine's zone.
         self.timezone = timezone or "UTC"
+        # ``None`` means "read the process settings" (the historical default),
+        # while an explicit value lets the API pass the app-state Settings.
+        self.max_notes_per_day = max_notes_per_day
+        self.quiet_hours = quiet_hours
         self.patterns = PatternRepo(db)
         self.episodes = EpisodeRepo(db)
 
@@ -404,39 +425,51 @@ class PatternService:
 
         Raises:
             DetectionUnavailable: when either telemetry store is not configured.
+            DetectionBusy: when another detection run is already in progress in
+                this process.
         """
         if self.telemetry_db_path is None or self.host_db_path is None:
             raise DetectionUnavailable(
                 "telemetry and host stores are not configured"
             )
 
-        now = _now_ms() if now_ms is None else int(now_ms)
-        since = now - DETECTION_WINDOW_DAYS * MILLISECONDS_PER_DAY
+        # A non-blocking process-wide guard: scheduled and manual runs can
+        # arrive together, and the second one should decline immediately rather
+        # than queue a duplicate 14-day scan behind the first.
+        if not _DETECTION_LOCK.acquire(blocking=False):
+            raise DetectionBusy(DETECTION_BUSY_MESSAGE)
 
-        drafts = self._detect_drafts(since_ms=since, until_ms=now)
-        stored = self._upsert_episodes(drafts)
-        # Only completed episodes are recurring evidence. An open run is kept
-        # in its one row for the catalogue, but it must not inflate a candidate
-        # or a pattern's occurrence count while it is still in progress.
-        closed = [
-            draft for draft in drafts if draft.ended and not draft.truncated
-        ]
-        candidates = cluster_episodes(
-            closed,
-            now_ms=now,
-            window_days=DETECTION_WINDOW_DAYS,
-            timezone=self.timezone,
-        )
-        candidate_count = self._upsert_candidates(candidates, now_ms=now)
-        matched, matches = self._match_named_patterns(drafts, stored)
-        self._refresh_named_history(now_ms=now)
-        notified = self._notify(matches, now_ms=now) if notify else 0
-        return {
-            "episodes": len(stored),
-            "candidates": candidate_count,
-            "matched": matched,
-            "notified": notified,
-        }
+        try:
+            now = _now_ms() if now_ms is None else int(now_ms)
+            since = now - DETECTION_WINDOW_DAYS * MILLISECONDS_PER_DAY
+
+            drafts = self._detect_drafts(since_ms=since, until_ms=now)
+            stored = self._upsert_episodes(drafts)
+            # Only completed episodes are recurring evidence. An open run is
+            # kept in its one row for the catalogue, but it must not inflate a
+            # candidate or a pattern's occurrence count while it is still in
+            # progress.
+            closed = [
+                draft for draft in drafts if draft.ended and not draft.truncated
+            ]
+            candidates = cluster_episodes(
+                closed,
+                now_ms=now,
+                window_days=DETECTION_WINDOW_DAYS,
+                timezone=self.timezone,
+            )
+            candidate_count = self._upsert_candidates(candidates, now_ms=now)
+            matched, matches = self._match_named_patterns(drafts, stored)
+            self._refresh_named_history(now_ms=now)
+            notified = self._notify(matches, now_ms=now) if notify else 0
+            return {
+                "episodes": len(stored),
+                "candidates": candidate_count,
+                "matched": matched,
+                "notified": notified,
+            }
+        finally:
+            _DETECTION_LOCK.release()
 
     def _detect_drafts(
         self, *, since_ms: int, until_ms: int
@@ -777,19 +810,27 @@ class PatternService:
 
         The claim in :meth:`_notify` is still the single delivery authority: the
         notifier only fills the message and records the final instant. The note
-        cap and quiet window come from settings so an operator can tune them
-        without a code change.
+        cap and quiet window are explicit service configuration when supplied
+        (the API passes the app-state Settings); direct callers fall back to the
+        process settings.
         """
         from app.config import get_settings
         from app.patterns.notify import ProactiveNotifier
 
-        settings = get_settings()
+        max_per_day = self.max_notes_per_day
+        quiet_hours = self.quiet_hours
+        if max_per_day is None or quiet_hours is None:
+            settings = get_settings()
+            if max_per_day is None:
+                max_per_day = settings.awareness_max_notes_per_day
+            if quiet_hours is None:
+                quiet_hours = settings.awareness_quiet_hours
         return ProactiveNotifier(
             self.db,
             user_id=LOCAL_USER_ID,
             timezone=self.timezone,
-            max_per_day=settings.awareness_max_notes_per_day,
-            quiet_hours=settings.awareness_quiet_hours,
+            max_per_day=max_per_day,
+            quiet_hours=quiet_hours,
         )
 
     # -- helpers -----------------------------------------------------------
@@ -861,6 +902,8 @@ class PatternService:
 
 
 __all__ = [
+    "DETECTION_BUSY_MESSAGE",
+    "DetectionBusy",
     "DetectionUnavailable",
     "PatternService",
     "pattern_summary",

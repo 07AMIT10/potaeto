@@ -548,6 +548,39 @@ class EpisodeRepo(BaseRepo):
             )
             return cursor.rowcount
 
+    def prune_before(self, cutoff_iso: str, *, batch_size: int = 5000) -> int:
+        """Delete episodes starting before ``cutoff_iso`` and return the count.
+
+        Retention runs on the fixed ``episodes`` table only. Rows are removed in
+        bounded batches, each in its own transaction, so a long prune releases
+        the write lock between batches instead of blocking chat or sync writes
+        for the whole delete.
+
+        Raises:
+            ValueError: if ``cutoff_iso`` is not a parseable ISO-8601 instant or
+                ``batch_size`` is not positive.
+        """
+        cutoff = _utc_iso(cutoff_iso, "cutoff_iso")
+        if batch_size <= 0:
+            raise ValueError("batch_size must be positive")
+        cutoff_ms = int(datetime.fromisoformat(cutoff).timestamp() * 1000)
+
+        # ``DELETE ... LIMIT`` is not available in every SQLite build, so batch
+        # by a unique key selected through a limited subquery instead.
+        sql = (
+            "DELETE FROM episodes WHERE id IN ("
+            "SELECT id FROM episodes WHERE start_ms < ? "
+            "ORDER BY start_ms, id LIMIT ?)"
+        )
+        total = 0
+        while True:
+            with self.write_transaction():
+                cursor = self.conn.execute(sql, (cutoff_ms, batch_size))
+            deleted = cursor.rowcount
+            if deleted <= 0:
+                return total
+            total += deleted
+
     def upsert(self, dedupe_key: str, **fields: Any) -> Episode:
         """Insert or refresh an episode keyed by ``dedupe_key``.
 

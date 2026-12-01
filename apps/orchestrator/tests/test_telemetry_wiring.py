@@ -12,6 +12,7 @@ import asyncio
 import sqlite3
 import time
 from contextlib import suppress
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -276,6 +277,63 @@ async def test_maintenance_loop_rolls_up_and_prunes(monkeypatch, tmp_path):
 
     assert calls.count("rollup") >= 3
     assert calls.count("prune") >= 1
+
+
+def test_daily_episode_prune_removes_old_rows_once_per_day(tmp_path):
+    from app.db.connection import connect_db, run_migrations
+    from app.db.repositories.patterns import EpisodeRepo
+
+    conn = connect_db(tmp_path / "potaeto.db")
+    run_migrations(conn)
+    try:
+        now_ms = int(datetime(2026, 12, 2, 12, 0, tzinfo=UTC).timestamp() * 1000)
+        day_ms = 24 * 60 * 60 * 1000
+        episodes = EpisodeRepo(conn)
+        old = episodes.create(
+            scope="room",
+            kind="light_step",
+            start_ms=now_ms - 91 * day_ms,
+            end_ms=now_ms - 91 * day_ms + 60_000,
+            signals_json={},
+            evidence_json={},
+            dedupe_key="ep:old",
+        )
+        fresh = episodes.create(
+            scope="room",
+            kind="light_step",
+            start_ms=now_ms - day_ms,
+            end_ms=now_ms,
+            signals_json={},
+            evidence_json={},
+            dedupe_key="ep:fresh",
+        )
+
+        assert main_module.prune_old_episodes(conn, now_ms=now_ms) == 1
+        assert episodes.get(old.id) is None
+        assert episodes.get(fresh.id) is not None
+
+        # The daily branch is not due again an hour later.
+        another_old = episodes.create(
+            scope="room",
+            kind="light_step",
+            start_ms=now_ms - 100 * day_ms,
+            end_ms=now_ms - 100 * day_ms + 60_000,
+            signals_json={},
+            evidence_json={},
+            dedupe_key="ep:old-again",
+        )
+        assert (
+            main_module.prune_old_episodes(conn, now_ms=now_ms + 3_600_000) == 0
+        )
+        assert episodes.get(another_old.id) is not None
+
+        # It runs again once the persisted watermark is a day old.
+        assert (
+            main_module.prune_old_episodes(conn, now_ms=now_ms + day_ms + 1) == 1
+        )
+        assert episodes.get(another_old.id) is None
+    finally:
+        conn.close()
 
 
 async def test_maintenance_loop_logs_failures_and_keeps_running(

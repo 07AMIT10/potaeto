@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 import pytest
 
 from app.db.repositories.patterns import EpisodeRepo, PatternRepo
@@ -211,6 +213,44 @@ def test_update_and_delete_round_trip(db):
     repo.delete(pattern.id)
     assert repo.get(pattern.id) is None
     repo.delete(pattern.id)  # repeating a delete is a no-op success
+
+
+def test_prune_before_deletes_only_old_episodes_in_batches(db):
+    episodes = EpisodeRepo(db)
+    old_ms = int(datetime(2026, 9, 1, tzinfo=UTC).timestamp() * 1000)
+    new_ms = int(datetime(2026, 11, 1, tzinfo=UTC).timestamp() * 1000)
+    for index in range(3):
+        episodes.create(
+            scope="room",
+            kind="light_step",
+            start_ms=old_ms + index * 60_000,
+            end_ms=old_ms + (index + 1) * 60_000,
+            signals_json={},
+            evidence_json={},
+            dedupe_key=f"ep:old:{index}",
+        )
+    for index in range(2):
+        episodes.create(
+            scope="room",
+            kind="light_step",
+            start_ms=new_ms + index * 60_000,
+            end_ms=new_ms + (index + 1) * 60_000,
+            signals_json={},
+            evidence_json={},
+            dedupe_key=f"ep:new:{index}",
+        )
+
+    cutoff = datetime(2026, 10, 1, tzinfo=UTC).isoformat()
+    deleted = episodes.prune_before(cutoff, batch_size=1)
+
+    assert deleted == 3
+    remaining = episodes.list_recent(limit=100)
+    assert len(remaining) == 2
+    assert all(episode.start_ms >= new_ms for episode in remaining)
+    # A second prune is a no-op rather than an error.
+    assert episodes.prune_before(cutoff, batch_size=1) == 0
+    with pytest.raises(ValueError):
+        episodes.prune_before(cutoff, batch_size=0)
 
 
 def test_json_columns_reject_none(db):

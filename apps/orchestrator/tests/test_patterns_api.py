@@ -7,10 +7,13 @@ seed the app DB directly so they never depend on live telemetry.
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime
 
+import pytest
+
 from app.db.repositories.patterns import EpisodeRepo, PatternRepo
-from app.patterns.service import PatternService
+from app.patterns.service import DetectionBusy, PatternService
 
 MILLISECONDS_PER_DAY = 86_400_000
 MINUTE_MS = 60_000
@@ -313,13 +316,18 @@ def test_pattern_service_uses_app_user_timezone(
 
     monkeypatch.setattr(patterns_api, "PatternService", spy)
     client.app.state.settings = replace(
-        client.app.state.settings, user_tz="Asia/Kolkata"
+        client.app.state.settings,
+        user_tz="Asia/Kolkata",
+        awareness_max_notes_per_day=5,
+        awareness_quiet_hours="01:00-02:00",
     )
 
     response = client.get("/v1/patterns", headers=auth_headers)
 
     assert response.status_code == 200
     assert captured["timezone"] == "Asia/Kolkata"
+    assert captured["max_notes_per_day"] == 5
+    assert captured["quiet_hours"] == "01:00-02:00"
 
 
 def test_awareness_context_uses_app_user_timezone(
@@ -399,6 +407,67 @@ def test_run_on_empty_stores_returns_zero_counts(
         "matched": 0,
         "notified": 0,
     }
+
+
+def test_detection_guard_refuses_a_second_concurrent_run(
+    api_db, tmp_path, monkeypatch
+):
+    service = PatternService(
+        api_db,
+        telemetry_db_path=tmp_path / "telemetry.db",
+        host_db_path=tmp_path / "host.db",
+    )
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_detect(*, since_ms, until_ms):
+        del since_ms, until_ms
+        started.set()
+        release.wait(timeout=5)
+        return []
+
+    monkeypatch.setattr(service, "_detect_drafts", slow_detect)
+    errors: list[BaseException] = []
+
+    def first_run() -> None:
+        try:
+            service.run_detection(now_ms=1_800_000_000_000)
+        except BaseException as exc:  # noqa: BLE001 - surfaced by the assertion
+            errors.append(exc)
+
+    thread = threading.Thread(target=first_run)
+    thread.start()
+    try:
+        assert started.wait(timeout=2)
+        with pytest.raises(DetectionBusy, match="already running"):
+            service.run_detection(now_ms=1_800_000_000_000)
+    finally:
+        release.set()
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert errors == []
+
+
+def test_run_returns_409_when_detection_is_already_running(
+    client, auth_headers, tmp_path, monkeypatch
+):
+    from app.patterns import service as service_module
+
+    monkeypatch.setenv("ADMIN_SECRET", "test-secret")
+    client.app.state.telemetry_db_path = tmp_path / "telemetry.db"
+    client.app.state.host_db_path = tmp_path / "host.db"
+
+    def busy(_self, *_args, **_kwargs):
+        raise DetectionBusy(service_module.DETECTION_BUSY_MESSAGE)
+
+    monkeypatch.setattr(service_module.PatternService, "run_detection", busy)
+    headers = {**auth_headers, "X-Admin-Secret": "test-secret"}
+
+    response = client.post("/v1/awareness/run", headers=headers)
+
+    assert response.status_code == 409
+    assert "already running" in response.json()["detail"]
 
 
 def test_merge_twice_is_rejected(client, auth_headers, api_db):

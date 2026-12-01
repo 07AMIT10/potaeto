@@ -25,6 +25,7 @@ from app.api.admin import require_admin
 from app.auth.dependencies import AuthContext, get_db, require_device
 from app.db.repositories.patterns import Episode, Pattern
 from app.patterns.service import (
+    DetectionBusy,
     DetectionUnavailable,
     PatternService,
     pattern_summary,
@@ -200,13 +201,13 @@ def get_pattern_service(
     request: Request,
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> PatternService:
-    """Build the service from the paths and timezone the app actually uses.
+    """Build the service from the paths, timezone, and note policy the app uses.
 
     Timezone comes from ``app.state.settings`` so the manual detector, the
     scheduled jobs, and the awareness context all agree on local days. The
-    notifier's quiet-hours/cap knobs are still read inside
-    ``PatternService._build_notifier`` from the process settings; the service
-    constructor has no arguments for them yet.
+    notifier's daily cap and quiet window are forwarded from the same Settings,
+    so an app built with custom values does not silently fall back to the
+    process-wide defaults.
     """
     state = request.app.state
     settings = getattr(state, "settings", None)
@@ -215,6 +216,10 @@ def get_pattern_service(
         telemetry_db_path=getattr(state, "telemetry_db_path", None),
         host_db_path=getattr(state, "host_db_path", None),
         timezone=getattr(settings, "user_tz", None) or "UTC",
+        max_notes_per_day=getattr(
+            settings, "awareness_max_notes_per_day", None
+        ),
+        quiet_hours=getattr(settings, "awareness_quiet_hours", None),
     )
 
 
@@ -521,6 +526,11 @@ def run_awareness(
     del ctx
     try:
         counts = service.run_detection(notify=True)
+    except DetectionBusy as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
     except DetectionUnavailable as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

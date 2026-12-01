@@ -73,17 +73,27 @@ def _parse_hhmm(value: str) -> int:
 def _quiet_window(value: str | tuple[str, str] | list[str]) -> tuple[int, int] | None:
     if isinstance(value, str):
         start_text, _, end_text = value.partition("-")
-        pair = (start_text, end_text) if end_text else ("22:00", "08:00")
+        pair = (start_text, end_text) if end_text else DEFAULT_QUIET_HOURS
     else:
         try:
             pair = (str(value[0]), str(value[1]))
         except (IndexError, TypeError):
-            return None
+            pair = DEFAULT_QUIET_HOURS
     try:
         start, end = _parse_hhmm(pair[0]), _parse_hhmm(pair[1])
     except (TypeError, ValueError):
-        logger.warning("proactive notes: invalid quiet hours %r", value)
-        return None
+        # A malformed operator setting must not silently disable the quiet
+        # window (which would make notes arrive at night). Fall back to the
+        # documented default and leave a warning in the log.
+        logger.warning(
+            "proactive notes: invalid quiet hours %r; using %r",
+            value,
+            DEFAULT_QUIET_HOURS,
+        )
+        start, end = (
+            _parse_hhmm(DEFAULT_QUIET_HOURS[0]),
+            _parse_hhmm(DEFAULT_QUIET_HOURS[1]),
+        )
     if start == end:
         return None
     return start, end

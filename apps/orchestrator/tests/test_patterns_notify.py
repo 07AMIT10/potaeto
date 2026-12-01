@@ -293,3 +293,53 @@ def test_quiet_hours_respect_the_configured_timezone(db):
     assert notifier.notify(
         pattern, episode, now=datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
     ) is not None
+
+
+def test_service_passes_custom_cap_and_quiet_hours_to_the_notifier(db):
+    from app.patterns.service import PatternService
+
+    service = PatternService(
+        db,
+        timezone="UTC",
+        max_notes_per_day=1,
+        quiet_hours="03:00-04:00",
+    )
+
+    notifier = service._build_notifier()
+
+    assert notifier is not None
+    assert notifier.max_per_day == 1
+    assert notifier.quiet_hours == (3 * 60, 4 * 60)
+
+
+def test_custom_daily_cap_is_honored_across_patterns(db):
+    from app.patterns.service import PatternService
+
+    service = PatternService(
+        db,
+        timezone="UTC",
+        max_notes_per_day=1,
+        quiet_hours=("00:00", "00:00"),
+    )
+    notifier = service._build_notifier()
+    assert notifier is not None
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+    first_pattern = _pattern(db, name="cleaner")
+    first_episode = _episode(db, first_pattern, suffix="cap-first")
+    assert notifier.notify(first_pattern, first_episode, now=now) is not None
+
+    second_pattern = _pattern(db, name="fan")
+    second_episode = _episode(db, second_pattern, suffix="cap-second")
+    assert notifier.notify(second_pattern, second_episode, now=now) is None
+
+
+def test_invalid_quiet_hours_fall_back_to_the_default(db, caplog):
+    notifier = ProactiveNotifier(
+        db, user_id="u1", timezone="UTC", quiet_hours="25:00-08:00"
+    )
+
+    assert notifier.quiet_hours == (22 * 60, 8 * 60)
+    assert any(
+        "invalid quiet hours" in record.getMessage() for record in caplog.records
+    )

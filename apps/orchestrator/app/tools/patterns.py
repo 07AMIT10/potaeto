@@ -13,6 +13,7 @@ detector with notifications enabled and return a small JSON summary.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import sqlite3
@@ -32,7 +33,11 @@ from app.patterns.common import signal_delta, zone_or_utc
 from app.patterns.context import build_awareness_context
 from app.patterns.detect import EpisodeDraft
 from app.patterns.match import score_episode
-from app.patterns.service import DetectionUnavailable, PatternService
+from app.patterns.service import (
+    DetectionBusy,
+    DetectionUnavailable,
+    PatternService,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -375,17 +380,26 @@ class PatternTools:
 
     # -- scheduled job entry points ----------------------------------------
 
-    def patterns_detect(self) -> dict[str, Any]:
-        """Run detection and matching now, delivering eligible notes."""
-        return self._run_detection("detect")
+    async def patterns_detect(self) -> dict[str, Any]:
+        """Run detection and matching now, delivering eligible notes.
 
-    def patterns_daily(self) -> dict[str, Any]:
+        Detection reads two stores and can touch thousands of rows, so the tool
+        is a coroutine that runs the service in a worker thread. A workflow or
+        the chat loop keeps serving requests while the scan runs.
+        """
+        return await self._run_detection("detect")
+
+    async def patterns_daily(self) -> dict[str, Any]:
         """Daily sweep over the same detector; the window already covers a day."""
-        return self._run_detection("daily")
+        return await self._run_detection("daily")
 
-    def _run_detection(self, label: str) -> dict[str, Any]:
+    async def _run_detection(self, label: str) -> dict[str, Any]:
         try:
-            counts = self.service.run_detection(notify=True)
+            counts = await asyncio.to_thread(
+                self.service.run_detection, notify=True
+            )
+        except DetectionBusy as exc:
+            return _error(str(exc), run=label)
         except DetectionUnavailable as exc:
             return _error(str(exc), run=label)
         except sqlite3.Error as exc:
