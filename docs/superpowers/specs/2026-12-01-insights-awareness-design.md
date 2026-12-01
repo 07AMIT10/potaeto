@@ -1,10 +1,14 @@
 # Potaeto — Insights Awareness Layer & Telemetry Foundation
 
 **Date:** 2026-12-01
-**Status:** Draft for approval
+**Status:** Approved — implementation in progress
 **Owner:** maintainer
 **Repo:** Anveshak
 **Phase:** 1 — room + system awareness (personal behaviour is a later phase)
+
+**Implementation plans:**
+- `docs/superpowers/plans/2026-12-01-telemetry-foundation.md` (storage, rollups, host sampler)
+- `docs/superpowers/plans/2026-12-01-insights-awareness.md` (patterns, API, chat notes, Patterns UI)
 
 ---
 
