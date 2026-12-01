@@ -1,0 +1,576 @@
+"""Repositories for the Insights awareness layer.
+
+Patterns are recurring shapes the user can name; episodes are single detected
+occurrences that may be linked to a pattern. Both carry a stable ``dedupe_key``
+so rerunning detection is idempotent: a second run updates the same row instead
+of duplicating the physical episode or candidate.
+
+Deleting a pattern keeps its episodes and only clears ``pattern_id`` (the FK is
+``ON DELETE SET NULL``), so the history survives a mistaken merge or rename.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+from app.db.repositories.base import BaseRepo, dump_json, from_row, new_id
+
+PATTERN_STATUSES = ("candidate", "named", "ignored", "paused", "merged")
+EPISODE_STATUSES = ("detected", "confirmed", "rejected")
+CREATED_BY_VALUES = ("system", "user")
+
+#: Upper bound for one history read; callers page by moving ``since_ms``.
+MAX_LIST_LIMIT = 100
+
+_PATTERN_JSON_FIELDS = ("signature_json", "schedule_json")
+_EPISODE_JSON_FIELDS = ("signals_json", "evidence_json")
+
+#: Update whitelists. ``id`` and ``created_at`` are immutable, and
+#: ``dedupe_key`` is the upsert identity, so a rerun can neither orphan a row
+#: nor rename it out from under a link.
+_PATTERN_UPDATABLE = (
+    "name",
+    "scope",
+    "kind",
+    "status",
+    "signature_json",
+    "schedule_json",
+    "confidence",
+    "occurrence_count",
+    "first_seen_ms",
+    "last_seen_ms",
+    "next_expected_ms",
+    "created_by",
+    "notes",
+)
+_EPISODE_UPDATABLE = (
+    "pattern_id",
+    "scope",
+    "kind",
+    "start_ms",
+    "end_ms",
+    "score",
+    "quality",
+    "signals_json",
+    "evidence_json",
+    "status",
+    "notified_at",
+)
+
+
+def _now() -> str:
+    """Return the current UTC instant as ISO-8601 text (second precision)."""
+    return datetime.now(UTC).replace(microsecond=0).isoformat()
+
+
+def _choice(value: str, allowed: Sequence[str], field: str) -> str:
+    """Validate an enum-like value before it reaches the database."""
+    if value not in allowed:
+        raise ValueError(f"{field} must be one of: {', '.join(allowed)}")
+    return value
+
+
+def _values(fields: dict[str, Any], allowed: Sequence[str]) -> dict[str, Any]:
+    """Validate a patch payload against a column whitelist and encode JSON."""
+    values: dict[str, Any] = {}
+    for column, value in fields.items():
+        if column not in allowed:
+            raise ValueError(f"column {column!r} is not updatable")
+        values[column] = dump_json(value) if column.endswith("_json") else value
+    return values
+
+
+def _require_fields(values: dict[str, Any], names: Sequence[str]) -> None:
+    missing = [name for name in names if name not in values]
+    if missing:
+        raise ValueError(f"missing required field(s): {', '.join(missing)}")
+
+
+def _assignments(values: dict[str, Any]) -> tuple[str, list[Any]]:
+    """Build a ``column = ?`` SET fragment and its positional parameters."""
+    clause = ", ".join(f"{column} = ?" for column in values)
+    return clause, list(values.values())
+
+
+@dataclass(frozen=True)
+class Pattern:
+    id: str
+    name: str | None
+    scope: str
+    kind: str
+    status: str
+    signature_json: dict[str, Any]
+    schedule_json: dict[str, Any]
+    confidence: float
+    occurrence_count: int
+    first_seen_ms: int
+    last_seen_ms: int
+    next_expected_ms: int | None
+    created_by: str
+    notes: str
+    dedupe_key: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class Episode:
+    id: str
+    pattern_id: str | None
+    scope: str
+    kind: str
+    start_ms: int
+    end_ms: int
+    score: float
+    quality: float
+    signals_json: dict[str, Any]
+    evidence_json: dict[str, Any]
+    status: str
+    notified_at: str | None
+    dedupe_key: str
+    created_at: str
+
+
+class PatternRepo(BaseRepo):
+    """Recurring shapes; the user names them and the matcher links episodes."""
+
+    table = "patterns"
+
+    def create(
+        self,
+        *,
+        scope: str,
+        kind: str,
+        signature_json: dict[str, Any],
+        first_seen_ms: int,
+        last_seen_ms: int,
+        dedupe_key: str,
+        name: str | None = None,
+        status: str = "candidate",
+        schedule_json: dict[str, Any] | None = None,
+        confidence: float = 0.5,
+        occurrence_count: int = 0,
+        next_expected_ms: int | None = None,
+        created_by: str = "system",
+        notes: str = "",
+    ) -> Pattern:
+        """Insert one pattern and return it.
+
+        Raises:
+            ValueError: if ``status`` or ``created_by`` is not a known value.
+        """
+        _choice(status, PATTERN_STATUSES, "status")
+        _choice(created_by, CREATED_BY_VALUES, "created_by")
+        identifier = new_id("pat")
+        now = _now()
+        with self.write_transaction():
+            self.conn.execute(
+                """
+                INSERT INTO patterns (
+                    id, name, scope, kind, status, signature_json,
+                    schedule_json, confidence, occurrence_count, first_seen_ms,
+                    last_seen_ms, next_expected_ms, created_by, notes,
+                    dedupe_key, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    identifier,
+                    name,
+                    scope,
+                    kind,
+                    status,
+                    dump_json(signature_json),
+                    dump_json(schedule_json or {}),
+                    float(confidence),
+                    int(occurrence_count),
+                    int(first_seen_ms),
+                    int(last_seen_ms),
+                    next_expected_ms,
+                    created_by,
+                    notes,
+                    dedupe_key,
+                    now,
+                    now,
+                ),
+            )
+        return self.require(self.get(identifier), "pattern", identifier)
+
+    def get(self, pattern_id: str) -> Pattern | None:
+        """Fetch one pattern by id, or ``None`` when it does not exist."""
+        row = self._one("SELECT * FROM patterns WHERE id = ?", (pattern_id,))
+        if row is None:
+            return None
+        return from_row(Pattern, row, json_fields=_PATTERN_JSON_FIELDS)
+
+    def list(
+        self, status: str | None = None, scope: str | None = None
+    ) -> list[Pattern]:
+        """List patterns newest-seen first, optionally filtered."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(_choice(status, PATTERN_STATUSES, "status"))
+        if scope is not None:
+            clauses.append("scope = ?")
+            params.append(scope)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = self._all(
+            f"SELECT * FROM patterns{where} ORDER BY last_seen_ms DESC, id DESC",
+            params,
+        )
+        return [
+            from_row(Pattern, row, json_fields=_PATTERN_JSON_FIELDS) for row in rows
+        ]
+
+    def update(self, pattern_id: str, **fields: Any) -> Pattern:
+        """Patch the supplied columns and bump ``updated_at``.
+
+        ``None`` clears a nullable column (such as ``name``); omit a field to
+        leave it unchanged.
+
+        Raises:
+            LookupError: if the pattern does not exist.
+            ValueError: if a column is not updatable or an enum value is invalid.
+        """
+        pattern = self.require(self.get(pattern_id), "pattern", pattern_id)
+        values = _values(fields, _PATTERN_UPDATABLE)
+        if "status" in values:
+            _choice(str(values["status"]), PATTERN_STATUSES, "status")
+        if "created_by" in values:
+            _choice(str(values["created_by"]), CREATED_BY_VALUES, "created_by")
+        if not values:
+            return pattern
+
+        assignments, params = _assignments(values)
+        params.extend([_now(), pattern_id])
+        with self.write_transaction():
+            self.conn.execute(
+                f"UPDATE patterns SET {assignments}, updated_at = ? WHERE id = ?",
+                params,
+            )
+        return self.require(self.get(pattern_id), "pattern", pattern_id)
+
+    def delete(self, pattern_id: str) -> None:
+        """Hard-delete a pattern; linked episodes keep their history unlinked.
+
+        Repeating the call, or naming a missing id, is a no-op success.
+        """
+        with self.write_transaction():
+            self.conn.execute("DELETE FROM patterns WHERE id = ?", (pattern_id,))
+
+    def upsert_candidate(self, dedupe_key: str, **fields: Any) -> Pattern:
+        """Insert or refresh a candidate keyed by ``dedupe_key``.
+
+        A rerun updates the analysis columns (signature, schedule, counts, seen
+        range) but leaves the user-owned columns -- ``name``, ``status``,
+        ``created_by``, and ``notes`` -- untouched, so re-clustering cannot
+        rename a pattern or resurrect an ignored one.
+
+        Raises:
+            ValueError: if a required field is missing or an enum is invalid.
+        """
+        values = _values(fields, _PATTERN_UPDATABLE)
+        _require_fields(
+            values,
+            ("scope", "kind", "signature_json", "first_seen_ms", "last_seen_ms"),
+        )
+        record: dict[str, Any] = {
+            "name": None,
+            "status": "candidate",
+            "schedule_json": dump_json({}),
+            "confidence": 0.5,
+            "occurrence_count": 0,
+            "next_expected_ms": None,
+            "created_by": "system",
+            "notes": "",
+        }
+        record.update(values)
+        _choice(str(record["status"]), PATTERN_STATUSES, "status")
+        _choice(str(record["created_by"]), CREATED_BY_VALUES, "created_by")
+
+        identifier = new_id("pat")
+        now = _now()
+        with self.write_transaction():
+            self.conn.execute(
+                """
+                INSERT INTO patterns (
+                    id, name, scope, kind, status, signature_json,
+                    schedule_json, confidence, occurrence_count, first_seen_ms,
+                    last_seen_ms, next_expected_ms, created_by, notes,
+                    dedupe_key, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dedupe_key) DO UPDATE SET
+                    scope = excluded.scope,
+                    kind = excluded.kind,
+                    signature_json = excluded.signature_json,
+                    schedule_json = excluded.schedule_json,
+                    confidence = excluded.confidence,
+                    occurrence_count = excluded.occurrence_count,
+                    first_seen_ms = excluded.first_seen_ms,
+                    last_seen_ms = excluded.last_seen_ms,
+                    next_expected_ms = excluded.next_expected_ms,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    identifier,
+                    record["name"],
+                    record["scope"],
+                    record["kind"],
+                    record["status"],
+                    record["signature_json"],
+                    record["schedule_json"],
+                    float(record["confidence"]),
+                    int(record["occurrence_count"]),
+                    int(record["first_seen_ms"]),
+                    int(record["last_seen_ms"]),
+                    record["next_expected_ms"],
+                    record["created_by"],
+                    record["notes"],
+                    dedupe_key,
+                    now,
+                    now,
+                ),
+            )
+        row = self._one("SELECT * FROM patterns WHERE dedupe_key = ?", (dedupe_key,))
+        pattern = (
+            from_row(Pattern, row, json_fields=_PATTERN_JSON_FIELDS)
+            if row is not None
+            else None
+        )
+        return self.require(pattern, "pattern", dedupe_key)
+
+    def count_candidates_since(self, ts_ms: int) -> int:
+        """Count candidates first seen at or after ``ts_ms`` (weekly cap)."""
+        value = self._scalar(
+            """
+            SELECT COUNT(*) FROM patterns
+             WHERE status = 'candidate' AND first_seen_ms >= ?
+            """,
+            (int(ts_ms),),
+        )
+        return int(value or 0)
+
+
+class EpisodeRepo(BaseRepo):
+    """Detected occurrences; ``dedupe_key`` makes reruns idempotent."""
+
+    table = "episodes"
+
+    def create(
+        self,
+        *,
+        scope: str,
+        kind: str,
+        start_ms: int,
+        end_ms: int,
+        signals_json: dict[str, Any],
+        evidence_json: dict[str, Any],
+        dedupe_key: str,
+        pattern_id: str | None = None,
+        score: float = 0.0,
+        quality: float = 1.0,
+        status: str = "detected",
+        notified_at: str | None = None,
+    ) -> Episode:
+        """Insert one episode and return it.
+
+        Raises:
+            ValueError: if ``status`` is not a known value.
+        """
+        _choice(status, EPISODE_STATUSES, "status")
+        identifier = new_id("ep")
+        with self.write_transaction():
+            self.conn.execute(
+                """
+                INSERT INTO episodes (
+                    id, pattern_id, scope, kind, start_ms, end_ms, score,
+                    quality, signals_json, evidence_json, status, notified_at,
+                    dedupe_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    identifier,
+                    pattern_id,
+                    scope,
+                    kind,
+                    int(start_ms),
+                    int(end_ms),
+                    float(score),
+                    float(quality),
+                    dump_json(signals_json),
+                    dump_json(evidence_json),
+                    status,
+                    notified_at,
+                    dedupe_key,
+                    _now(),
+                ),
+            )
+        return self.require(self.get(identifier), "episode", identifier)
+
+    def get(self, episode_id: str) -> Episode | None:
+        """Fetch one episode by id, or ``None`` when it does not exist."""
+        row = self._one("SELECT * FROM episodes WHERE id = ?", (episode_id,))
+        if row is None:
+            return None
+        return from_row(Episode, row, json_fields=_EPISODE_JSON_FIELDS)
+
+    def list_recent(
+        self, limit: int = 100, since_ms: int | None = None
+    ) -> list[Episode]:
+        """List episodes newest-start first, optionally from ``since_ms``."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_ms is not None:
+            clauses.append("start_ms >= ?")
+            params.append(int(since_ms))
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(MAX_LIST_LIMIT, int(limit))))
+        rows = self._all(
+            f"""
+            SELECT * FROM episodes{where}
+             ORDER BY start_ms DESC, id DESC
+             LIMIT ?
+            """,
+            params,
+        )
+        return [
+            from_row(Episode, row, json_fields=_EPISODE_JSON_FIELDS) for row in rows
+        ]
+
+    def list_for_pattern(self, pattern_id: str, limit: int = 50) -> list[Episode]:
+        """List one pattern's linked occurrences, newest first."""
+        safe_limit = max(1, min(MAX_LIST_LIMIT, int(limit)))
+        rows = self._all(
+            """
+            SELECT * FROM episodes
+             WHERE pattern_id = ?
+             ORDER BY start_ms DESC, id DESC
+             LIMIT ?
+            """,
+            (pattern_id, safe_limit),
+        )
+        return [
+            from_row(Episode, row, json_fields=_EPISODE_JSON_FIELDS) for row in rows
+        ]
+
+    def upsert(self, dedupe_key: str, **fields: Any) -> Episode:
+        """Insert or refresh an episode keyed by ``dedupe_key``.
+
+        A rerun refreshes the measured columns. ``status`` and ``notified_at``
+        are preserved so a confirmed episode cannot be reset to ``detected``
+        (and notified twice), and a previously linked ``pattern_id`` survives a
+        rerun that omits the link.
+
+        Raises:
+            ValueError: if a required field is missing or ``status`` is invalid.
+        """
+        values = _values(fields, _EPISODE_UPDATABLE)
+        _require_fields(
+            values,
+            ("scope", "kind", "start_ms", "end_ms", "signals_json", "evidence_json"),
+        )
+        record: dict[str, Any] = {
+            "pattern_id": None,
+            "score": 0.0,
+            "quality": 1.0,
+            "status": "detected",
+            "notified_at": None,
+        }
+        record.update(values)
+        _choice(str(record["status"]), EPISODE_STATUSES, "status")
+
+        identifier = new_id("ep")
+        with self.write_transaction():
+            self.conn.execute(
+                """
+                INSERT INTO episodes (
+                    id, pattern_id, scope, kind, start_ms, end_ms, score,
+                    quality, signals_json, evidence_json, status, notified_at,
+                    dedupe_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dedupe_key) DO UPDATE SET
+                    pattern_id = COALESCE(excluded.pattern_id, episodes.pattern_id),
+                    scope = excluded.scope,
+                    kind = excluded.kind,
+                    start_ms = excluded.start_ms,
+                    end_ms = excluded.end_ms,
+                    score = excluded.score,
+                    quality = excluded.quality,
+                    signals_json = excluded.signals_json,
+                    evidence_json = excluded.evidence_json
+                """,
+                (
+                    identifier,
+                    record["pattern_id"],
+                    record["scope"],
+                    record["kind"],
+                    int(record["start_ms"]),
+                    int(record["end_ms"]),
+                    float(record["score"]),
+                    float(record["quality"]),
+                    record["signals_json"],
+                    record["evidence_json"],
+                    record["status"],
+                    record["notified_at"],
+                    dedupe_key,
+                    _now(),
+                ),
+            )
+        row = self._one("SELECT * FROM episodes WHERE dedupe_key = ?", (dedupe_key,))
+        episode = (
+            from_row(Episode, row, json_fields=_EPISODE_JSON_FIELDS)
+            if row is not None
+            else None
+        )
+        return self.require(episode, "episode", dedupe_key)
+
+    def set_status(self, episode_id: str, status: str) -> Episode:
+        """Set an episode's feedback status and return it.
+
+        Raises:
+            LookupError: if the episode does not exist.
+            ValueError: if ``status`` is not a known value.
+        """
+        _choice(status, EPISODE_STATUSES, "status")
+        self.require(self.get(episode_id), "episode", episode_id)
+        with self.write_transaction():
+            self.conn.execute(
+                "UPDATE episodes SET status = ? WHERE id = ?", (status, episode_id)
+            )
+        return self.require(self.get(episode_id), "episode", episode_id)
+
+    def mark_notified(self, episode_id: str, at: str) -> None:
+        """Record when the proactive note for this episode was sent.
+
+        Raises:
+            LookupError: if the episode does not exist.
+        """
+        with self.write_transaction():
+            cursor = self.conn.execute(
+                "UPDATE episodes SET notified_at = ? WHERE id = ?",
+                (at, episode_id),
+            )
+            if cursor.rowcount == 0:
+                raise LookupError(f"episode {episode_id!r} not found")
+
+    def count_notified_since(self, iso_ts: str) -> int:
+        """Count episodes notified at or after an ISO-8601 instant (daily cap)."""
+        value = self._scalar(
+            "SELECT COUNT(*) FROM episodes WHERE notified_at >= ?", (iso_ts,)
+        )
+        return int(value or 0)
+
+
+__all__ = [
+    "CREATED_BY_VALUES",
+    "EPISODE_STATUSES",
+    "PATTERN_STATUSES",
+    "Episode",
+    "EpisodeRepo",
+    "Pattern",
+    "PatternRepo",
+]
