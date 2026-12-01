@@ -5,7 +5,7 @@ rollup tier. That only holds if a day of raw frames collapses to 1,440 minute
 rows, so this test seeds one full day at 1 Hz, rebuilds the tier exactly as
 the maintenance job does, and times the read the history endpoint performs.
 
-Wall-clock assertions are machine-dependent; the budget is 25x the measured
+Wall-clock assertions are machine-dependent; the budget is ~20x the measured
 cost on a laptop-class host (see the task 10 report), so the margin absorbs a
 loaded CI box while still failing a regression to raw aggregation (seconds).
 """

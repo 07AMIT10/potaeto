@@ -802,7 +802,7 @@ optional, not a startup dependency.
 | Matcher (per pattern) | < 50 ms |
 | Chat proactive append | < 100 ms |
 | Ingest | no event-loop stalls; ≤ 1 commit/s |
-| telemetry.db size after 7d | ~180–250 MB target; 259 MB measured (7d at 3.7 Hz, compact payloads) |
+| telemetry.db size after 7d | ≤ 300 MB for the measured 7d shape (3.7 Hz, 2.24M frames); 259 MB measured on synthetic, compact payloads, so real rows will be larger |
 | App DB size | 15–30 MB |
 
 ---
