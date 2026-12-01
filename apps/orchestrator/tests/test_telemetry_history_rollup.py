@@ -449,6 +449,67 @@ def test_endpoint_empty_rollup_tier_returns_no_points(empty_rollup_app):
     assert res.json()["ok"] is True
 
 
+@pytest.mark.parametrize("window", [3600, 24 * 3600])
+def test_endpoint_falls_back_to_legacy_when_rollups_are_empty(
+    empty_rollup_app, window, monkeypatch
+):
+    """An upgraded host keeps its chart: empty rollups, recent serial_events.
+
+    ``create_app`` creates a schema-only ``telemetry.db`` on first boot, while
+    the pre-upgrade ``serial_events`` table still holds the last week. The chart
+    must serve those rows (with the legacy header) instead of an empty history
+    until the backfill runs.
+    """
+    client, headers, _base = empty_rollup_app
+    monkeypatch.delenv("POTAETO_TELEMETRY_SOURCE", raising=False)
+    _set_source(client, "new")
+
+    now = time.time()
+    client.app.state.db.execute(
+        "INSERT INTO serial_events (event_type, payload_json, created_at) "
+        "VALUES ('telemetry', '{\"temp\": 25.5}', ?)",
+        (now - 30,),
+    )
+    client.app.state.db.commit()
+
+    res = client.get(
+        HISTORY_URL,
+        params={
+            "since": now - window,
+            "until": now,
+            "fields": "temp",
+            "bucket": 30,
+        },
+        headers=headers,
+    )
+
+    assert res.status_code == 200, res.text
+    assert res.headers["x-telemetry-source"] == "legacy"
+    body = res.json()
+    assert body["points"], "the retained serial_events rows were not served"
+    assert body["points"][0]["values"]["temp"] == pytest.approx(25.5)
+
+
+def test_endpoint_empty_rollups_without_legacy_rows_stay_empty(
+    empty_rollup_app, monkeypatch
+):
+    """No rollup data and no legacy rows is an empty chart, not a fallback."""
+    client, headers, _base = empty_rollup_app
+    monkeypatch.delenv("POTAETO_TELEMETRY_SOURCE", raising=False)
+    _set_source(client, "new")
+
+    res = client.get(
+        HISTORY_URL,
+        params={"since": 1_700_000_000, "until": 1_700_000_600, "fields": "temp"},
+        headers=headers,
+    )
+
+    assert res.status_code == 200, res.text
+    assert res.headers["x-telemetry-source"] == "rollup"
+    assert res.json()["points"] == []
+    assert res.json()["ok"] is True
+
+
 @pytest.mark.parametrize("param", ["since", "until"])
 @pytest.mark.parametrize("bad", ["nan", "inf"])
 def test_history_rejects_non_finite_bounds(client, auth_headers, param, bad):

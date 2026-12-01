@@ -354,6 +354,51 @@ def _history_fetch_rollup_points(
         conn.close()
 
 
+def _legacy_history_has_rows(
+    db_path: str | Path,
+    shared_conn: sqlite3.Connection,
+    *,
+    since: float,
+    until: float,
+    aggregations: Sequence[tuple[str, str]],
+) -> bool:
+    """Return whether ``serial_events`` can populate this window.
+
+    An upgraded host boots with an empty ``telemetry.db`` while
+    ``serial_events`` still holds the last week, so an empty rollup result is
+    only a legitimate empty chart when the legacy store has nothing either.
+    The probe mirrors the history aggregation's row filters (telemetry event
+    types, object payload, a numeric value for at least one requested field)
+    and runs on the same dedicated read-only connection as that query.
+    """
+    keys = [
+        key for name, _ in aggregations for key in HISTORY_FIELD_SOURCES.get(name, ())
+    ]
+    if not keys:
+        return False
+    field_matches = " OR ".join(
+        f"json_type(payload_json, '$.{key}') IN ('integer', 'real')" for key in keys
+    )
+    placeholders = ", ".join("?" for _ in TELEMETRY_EVENT_TYPES)
+    sql = (
+        "SELECT 1 FROM serial_events "
+        f"WHERE event_type IN ({placeholders}) "
+        "AND json_valid(payload_json) "
+        "AND json_type(payload_json) = 'object' "
+        f"AND ({field_matches}) "
+        "AND created_at >= ? AND created_at <= ? LIMIT 1"
+    )
+    params: list[Any] = [*TELEMETRY_EVENT_TYPES, since, until]
+    try:
+        rows = _history_fetch_rows(db_path, shared_conn, sql, params)
+    except (sqlite3.Error, OSError) as exc:
+        # The rollup read already succeeded and returned an empty window; an
+        # unreadable legacy store only means this request stays empty.
+        logger.warning("legacy telemetry history probe failed: %s", exc)
+        return False
+    return bool(rows)
+
+
 def _build_history_points(
     rows: Sequence[sqlite3.Row],
     aggregations: Sequence[tuple[str, str]],
@@ -584,7 +629,10 @@ def get_telemetry_history(
     honest. When no telemetry path is configured, or the app is configured for
     ``legacy``, rows come from ``serial_events`` exactly as before; a failing
     rollup read degrades to that path too, with the window re-clamped to the
-    seven days that table actually retains. The ``X-Telemetry-Source`` response
+    seven days that table actually retains. An empty rollup result does the same
+    when ``serial_events`` still has rows for the (re-clamped) window, so an
+    upgraded host shows its retained history before the backfill runs; a truly
+    empty rollup tier stays an empty chart. The ``X-Telemetry-Source`` response
     header names the source that answered.
 
     The window is clamped to :data:`MAX_HISTORY_WINDOW_SEC` for the legacy path
@@ -670,7 +718,27 @@ def get_telemetry_history(
                         exc,
                     )
                 else:
-                    response_bucket = effective_bucket
+                    # A fresh install creates an empty telemetry.db, but an
+                    # upgraded host still has up to a week of serial_events.
+                    # Keep an empty rollup answer only when the legacy store
+                    # cannot fill this window either.
+                    legacy_since = max(
+                        resolved_since, resolved_until - MAX_HISTORY_WINDOW_SEC
+                    )
+                    if not rollup_points and _legacy_history_has_rows(
+                        request.app.state.settings.db_path,
+                        db,
+                        since=legacy_since,
+                        until=resolved_until,
+                        aggregations=aggregations,
+                    ):
+                        logger.info(
+                            "telemetry rollups are empty for a window serial_events "
+                            "can still serve; reading legacy history"
+                        )
+                        rollup_points = None
+                    else:
+                        response_bucket = effective_bucket
 
             if rollup_points is not None:
                 points = [
