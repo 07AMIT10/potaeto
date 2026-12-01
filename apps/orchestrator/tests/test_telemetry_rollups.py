@@ -1,5 +1,12 @@
+import pytest
+
 from app.telemetry.connection import connect_telemetry_db
-from app.telemetry.rollups import maintain_rollups, prune_table, rebuild_rollup
+from app.telemetry.rollups import (
+    maintain_rollups,
+    prune_table,
+    prune_telemetry,
+    rebuild_rollup,
+)
 from app.telemetry.schema import ensure_telemetry_schema
 
 
@@ -25,6 +32,11 @@ def test_1m_rollup_math(tmp_path):
     assert rows[0]["temp_avg"] == 49.5
     assert rows[0]["temp_min"] == 20.0
     assert rows[0]["temp_max"] == 79.0
+    assert rows[1]["n"] == 60
+    assert rows[1]["temp_avg"] == 109.5
+    assert rows[1]["temp_min"] == 80.0
+    assert rows[1]["temp_max"] == 139.0
+    assert rows[1]["hum_avg"] == 50.0
     conn.close()
 
 
@@ -66,4 +78,107 @@ def test_prune_table_is_batched(tmp_path):
     deleted = prune_table(conn, "sensor_samples", "ts_ms", 5, batch_size=3)
     assert deleted == 5
     assert conn.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 5
+    conn.close()
+
+
+def test_1h_weighted_average_uses_per_field_counts(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    base = 1_800_000_000_000  # aligned to both a minute and an hour
+    # ``n`` deliberately exceeds ``n_temp`` so frame-count weighting would give
+    # (40*20 + 40*30) / 80 = 25.0 instead of the per-field 26.67.
+    conn.execute(
+        "INSERT INTO telemetry_1m (bucket_ms, n, n_temp, temp_avg, temp_min, temp_max)"
+        " VALUES (?, 40, 10, 20.0, 18.0, 22.0)",
+        (base,),
+    )
+    conn.execute(
+        "INSERT INTO telemetry_1m (bucket_ms, n, n_temp, temp_avg, temp_min, temp_max)"
+        " VALUES (?, 40, 20, 30.0, 25.0, 35.0)",
+        (base + 60_000,),
+    )
+    conn.commit()
+    rebuild_rollup(conn, "1h", since_ms=base, until_ms=base + 3_600_000)
+    row = conn.execute("SELECT * FROM telemetry_1h").fetchone()
+    assert row["n"] == 80
+    assert row["n_temp"] == 30
+    assert row["temp_avg"] == pytest.approx(26.67, abs=0.01)
+    assert row["temp_min"] == 18.0
+    assert row["temp_max"] == 35.0
+    conn.close()
+
+
+def test_1h_state_last_comes_from_the_latest_1m_bucket(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    base = 1_800_000_000_000
+    # Inserted out of order: ordering must come from bucket_ms, not row order.
+    conn.execute(
+        "INSERT INTO telemetry_1m (bucket_ms, n, state_last) VALUES (?, 1, 'active')",
+        (base + 60_000,),
+    )
+    conn.execute(
+        "INSERT INTO telemetry_1m (bucket_ms, n, state_last) VALUES (?, 1, 'idle')",
+        (base,),
+    )
+    conn.commit()
+    rebuild_rollup(conn, "1h", since_ms=base, until_ms=base + 3_600_000)
+    row = conn.execute("SELECT state_last FROM telemetry_1h").fetchone()
+    assert row["state_last"] == "active"
+    conn.close()
+
+
+def test_prune_telemetry_keeps_the_configured_windows(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    day = 86_400_000
+    now = 2_000 * day
+    _insert(conn, now - 8 * day, 20.0, 50.0)  # older than the 7d raw window
+    _insert(conn, now - 6 * day, 20.0, 50.0)  # inside it
+    conn.execute(
+        "INSERT INTO telemetry_1m (bucket_ms, n) VALUES (?, 1)", (now - 181 * day,)
+    )
+    conn.execute(
+        "INSERT INTO telemetry_1m (bucket_ms, n) VALUES (?, 1)", (now - 179 * day,)
+    )
+    conn.execute(
+        "INSERT INTO telemetry_1h (bucket_ms, n) VALUES (?, 1)", (now - 1_826 * day,)
+    )
+    conn.execute(
+        "INSERT INTO telemetry_1h (bucket_ms, n) VALUES (?, 1)", (now - 1_824 * day,)
+    )
+    conn.execute(
+        "INSERT INTO telemetry_1d (bucket_ms, n) VALUES (?, 1)", (now - 10_000 * day,)
+    )
+    conn.commit()
+
+    deleted = prune_telemetry(conn, now_ms=now)
+
+    assert deleted == {"sensor_samples": 1, "telemetry_1m": 1, "telemetry_1h": 1}
+    assert [r[0] for r in conn.execute("SELECT ts_ms FROM sensor_samples")] == [
+        now - 6 * day
+    ]
+    assert [r[0] for r in conn.execute("SELECT bucket_ms FROM telemetry_1m")] == [
+        now - 179 * day
+    ]
+    assert [r[0] for r in conn.execute("SELECT bucket_ms FROM telemetry_1h")] == [
+        now - 1_824 * day
+    ]
+    # Day rollups are small enough to keep forever.
+    assert conn.execute("SELECT COUNT(*) FROM telemetry_1d").fetchone()[0] == 1
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("table", "ts_column"),
+    [
+        ("sensor_samples_archive", "ts_ms"),
+        ("sensor_samples", "device_ms"),
+    ],
+)
+def test_prune_table_rejects_targets_outside_the_allowlist(tmp_path, table, ts_column):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    with pytest.raises(ValueError):
+        prune_table(conn, table, ts_column, 0)
     conn.close()

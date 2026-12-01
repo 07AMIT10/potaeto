@@ -148,16 +148,30 @@ grouped AS (
         MIN(prox)        AS prox_min
     FROM src
     GROUP BY bucket_ms
+),
+-- One pass over ``src`` instead of a per-bucket correlated subquery: without
+-- this, a 7-day rebuild scans the whole window once per minute bucket
+-- (measured at ~185 s for 604800 frames) instead of once total.
+last_state AS (
+    SELECT bucket_ms, state
+    FROM (
+        SELECT
+            bucket_ms,
+            state,
+            ROW_NUMBER() OVER (
+                PARTITION BY bucket_ms
+                ORDER BY source_ts_ms DESC, source_id DESC
+            ) AS rn
+        FROM src
+        WHERE state IS NOT NULL
+    ) AS ranked
+    WHERE rn = 1
 )
 SELECT
     g.*,
-    (
-        SELECT s.state FROM src AS s
-        WHERE s.bucket_ms = g.bucket_ms AND s.state IS NOT NULL
-        ORDER BY s.source_ts_ms DESC, s.source_id DESC
-        LIMIT 1
-    ) AS state_last
+    ls.state AS state_last
 FROM grouped AS g
+LEFT JOIN last_state AS ls ON ls.bucket_ms = g.bucket_ms
 ORDER BY g.bucket_ms
 """
 
@@ -227,16 +241,30 @@ grouped AS (
 {chr(10).join(aggregates)}
     FROM src
     GROUP BY bucket_ms
+),
+-- Same single-pass last-state trick as the raw tier: a correlated subquery
+-- here would rescan the lower tier once per upper bucket, which is quadratic
+-- for a multi-month 1d rebuild.
+last_state AS (
+    SELECT bucket_ms, state_last
+    FROM (
+        SELECT
+            bucket_ms,
+            state_last,
+            ROW_NUMBER() OVER (
+                PARTITION BY bucket_ms
+                ORDER BY source_bucket_ms DESC
+            ) AS rn
+        FROM src
+        WHERE state_last IS NOT NULL
+    ) AS ranked
+    WHERE rn = 1
 )
 SELECT
     g.*,
-    (
-        SELECT s.state_last FROM src AS s
-        WHERE s.bucket_ms = g.bucket_ms AND s.state_last IS NOT NULL
-        ORDER BY s.source_bucket_ms DESC
-        LIMIT 1
-    ) AS state_last
+    ls.state_last
 FROM grouped AS g
+LEFT JOIN last_state AS ls ON ls.bucket_ms = g.bucket_ms
 ORDER BY g.bucket_ms
 """
 
