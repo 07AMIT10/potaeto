@@ -402,7 +402,7 @@ Expected: FAIL with `ModuleNotFoundError`.
 
 - [ ] **Step 3: Implement the writer**
 
-Use `queue.Queue(maxsize=queue_size)`, a `threading.Event` stop flag, and a daemon thread. The thread opens its own connection and calls `ensure_telemetry_schema` once. `submit` uses `put_nowait`; on `queue.Full`, `get_nowait()` the oldest item, increment `dropped`, then put the new item. The dedupe guard runs on the producer side: keep a small dict of `device_ms -> ts_ms` accepted in the last `dedupe_window_ms` per source; prune on each submit. A duplicate returns `False` and increments `duplicates`.
+Use `queue.Queue(maxsize=queue_size)`, a `threading.Event` stop flag, and a daemon thread. The thread opens its own connection and calls `ensure_telemetry_schema` once. `submit` uses `put_nowait`; on `queue.Full`, `get_nowait()` the oldest item, increment `dropped`, then put the new item. The dedupe guard runs on the producer side: keep **one** dict of `device_ms -> ts_ms` accepted in the last `dedupe_window_ms` across **all sources** (USB and BLE are two transports of the same physical frame); prune on each submit. A duplicate returns `False` and increments `duplicates`.
 
 The flush loop drains up to `batch_size` items, waits up to `flush_interval_s` for the first item, then commits once with `executemany`:
 
