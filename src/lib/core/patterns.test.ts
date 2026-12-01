@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CoreClient } from './client';
+import { CoreClient, CoreError } from './client';
 
 function mockFetch(body: unknown) {
   return vi.fn().mockResolvedValue({
@@ -60,6 +60,7 @@ describe('CoreClient patterns', () => {
     const client = new CoreClient({ baseUrl: '' });
     const result = await client.namePattern('p1', { name: 'evening lights' });
     expect(result.name).toBe('evening lights');
+    expect(fetch.mock.calls[0][0]).toBe('/v1/patterns/p1/name');
     expect(fetch.mock.calls[0][1].method).toBe('POST');
   });
 
@@ -84,13 +85,14 @@ describe('CoreClient patterns', () => {
   });
 
   it('lists candidates with a strength rating', async () => {
-    vi.stubGlobal(
-      'fetch',
-      mockFetch({ candidates: [{ ...wirePattern, id: 'p2', status: 'candidate', confidence: 0.6 }] }),
-    );
+    const fetch = mockFetch({
+      candidates: [{ ...wirePattern, id: 'p2', status: 'candidate', confidence: 0.6 }],
+    });
+    vi.stubGlobal('fetch', fetch);
     const client = new CoreClient({ baseUrl: '' });
     const [candidate] = await client.getCandidates();
 
+    expect(fetch.mock.calls[0][0]).toBe('/v1/patterns/candidates');
     expect(candidate.strength).toBe('moderate');
     expect(candidate.summary).toBe('Light rises around 19:40');
   });
@@ -120,6 +122,15 @@ describe('CoreClient patterns', () => {
     ]);
   });
 
+  it('throws a CoreError when the detail response has no pattern', async () => {
+    vi.stubGlobal('fetch', mockFetch({ pattern: null }));
+    const client = new CoreClient({ baseUrl: '' });
+
+    const error: unknown = await client.getPattern('p1').catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(CoreError);
+    expect((error as Error).message).toBe('/v1/patterns/p1 returned no pattern');
+  });
+
   it('patches only the fields that were provided', async () => {
     const fetch = mockFetch(wirePattern);
     vi.stubGlobal('fetch', fetch);
@@ -141,10 +152,8 @@ describe('CoreClient patterns', () => {
     expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ other_id: 'p2' });
   });
 
-  it('deletes a pattern and tolerates an empty body', async () => {
-    const fetch = vi.fn().mockResolvedValue({
-      ok: true, status: 204, json: async () => { throw new Error('no body'); }, text: async () => '',
-    });
+  it('deletes a pattern and tolerates a bodyless response', async () => {
+    const fetch = vi.fn().mockResolvedValue({ ok: true, status: 204 });
     vi.stubGlobal('fetch', fetch);
     const client = new CoreClient({ baseUrl: '' });
 

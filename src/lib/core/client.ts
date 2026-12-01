@@ -159,8 +159,6 @@ interface WirePattern {
   created_by?: string | null;
   notes?: string | null;
   updated_at?: string | null;
-  /** Present when the backend rates the candidate itself. */
-  strength?: string | null;
 }
 interface WirePatternListResponse {
   patterns?: WirePattern[];
@@ -447,12 +445,8 @@ function normalizePattern(wire: WirePattern): PatternInfo {
   };
 }
 
-/** Rate a candidate from the backend's strength, or derive it from confidence. */
+/** Rate a candidate from its confidence: the wire contract sends no strength. */
 function candidateStrength(wire: WirePattern): CandidateStrength {
-  const strength = wire.strength;
-  if (strength === 'strong' || strength === 'moderate' || strength === 'weak') {
-    return strength;
-  }
   const confidence = wire.confidence ?? 0;
   if (confidence >= 0.75) return 'strong';
   if (confidence >= 0.5) return 'moderate';
@@ -632,13 +626,23 @@ export class CoreClient {
 
   /** Fetch one pattern with its occurrences and correlated metric changes. */
   async getPattern(id: string): Promise<PatternDetail> {
-    const wire = await this.requestJson<WirePatternDetail>(
-      `/v1/patterns/${encodeURIComponent(id)}`,
-    );
+    const path = `/v1/patterns/${encodeURIComponent(id)}`;
+    const wire = await this.requestJson<WirePatternDetail | null>(path);
+    // A detail payload without a pattern cannot be rendered; fail loudly rather
+    // than dereferencing `undefined` deep in the page.
+    if (!isRecord(wire) || !isRecord(wire.pattern)) {
+      // The HTTP call succeeded, so keep its status rather than inventing one.
+      throw new CoreError(`${path} returned no pattern`, 200);
+    }
     return {
       pattern: normalizePattern(wire.pattern),
-      occurrences: (wire.occurrences ?? []).map(normalizeEpisode),
-      whatElseChanged: (wire.what_else_changed ?? []).map(
+      occurrences: (Array.isArray(wire.occurrences) ? wire.occurrences : []).map(
+        normalizeEpisode,
+      ),
+      whatElseChanged: (Array.isArray(wire.what_else_changed)
+        ? wire.what_else_changed
+        : []
+      ).map(
         (change): WhatElseChanged => ({
           metric: change.metric,
           delta: change.delta,
@@ -699,16 +703,7 @@ export class CoreClient {
 
   /** Delete a pattern and its occurrences. */
   async deletePattern(id: string): Promise<void> {
-    const path = `/v1/patterns/${encodeURIComponent(id)}`;
-    const response = await this.request(path, { method: 'DELETE' });
-    if (!response.ok) {
-      throw new CoreError(
-        await serverErrorMessage(response, `${path} failed (${response.status})`),
-        response.status,
-      );
-    }
-    // The core returns `{"ok": true}`; a 204 or empty body is also acceptable.
-    await response.text();
+    await this.requestVoid(`/v1/patterns/${encodeURIComponent(id)}`, { method: 'DELETE' });
   }
 
   /** Confirm or reject one occurrence, which adjusts the pattern's confidence. */

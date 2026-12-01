@@ -563,8 +563,8 @@ export type CandidateStrength = 'strong' | 'moderate' | 'weak';
 /**
  * A pattern the detector found but the user has not named yet.
  *
- * `strength` is the backend's rating when it sends one; otherwise the client
- * derives it from `confidence` (>= 0.75 strong, >= 0.5 moderate).
+ * `strength` is derived by the client from `confidence` (>= 0.75 strong,
+ * >= 0.5 moderate, otherwise weak); the wire contract sends no strength field.
  */
 export interface PatternCandidate extends PatternInfo {
   strength: CandidateStrength;
