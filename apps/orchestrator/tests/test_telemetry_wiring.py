@@ -336,6 +336,138 @@ def test_daily_episode_prune_removes_old_rows_once_per_day(tmp_path):
         conn.close()
 
 
+async def test_maintenance_loop_catches_up_when_the_watermark_stalls(
+    monkeypatch, tmp_path
+):
+    from app.telemetry.connection import connect_telemetry_db
+    from app.telemetry.schema import ensure_telemetry_schema
+
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    calls: list[str] = []
+
+    def rollup(_conn):
+        calls.append("rollup")
+        return {}
+
+    def needs(_conn):
+        calls.append("needs")
+        return True
+
+    def catch_up(_conn):
+        calls.append("catch_up")
+        return 0
+
+    monkeypatch.setattr(main_module, "maintain_rollups", rollup)
+    monkeypatch.setattr(main_module, "needs_catch_up", needs)
+    monkeypatch.setattr(main_module, "catch_up_rollups", catch_up)
+
+    task = asyncio.create_task(
+        main_module._telemetry_maintenance_loop(
+            conn, rollup_interval_s=0.01, prune_interval_s=60.0
+        )
+    )
+    try:
+        await asyncio.sleep(0.05)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        conn.close()
+
+    assert calls[:3] == ["rollup", "needs", "catch_up"]
+    assert calls.count("catch_up") >= 1
+
+
+async def test_maintenance_loop_skips_catch_up_when_current(monkeypatch, tmp_path):
+    from app.telemetry.connection import connect_telemetry_db
+    from app.telemetry.schema import ensure_telemetry_schema
+
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    calls: list[str] = []
+
+    def rollup(_conn):
+        calls.append("rollup")
+        return {}
+
+    def needs(_conn):
+        calls.append("needs")
+        return False
+
+    def catch_up(_conn):
+        calls.append("catch_up")
+        return 0
+
+    monkeypatch.setattr(main_module, "maintain_rollups", rollup)
+    monkeypatch.setattr(main_module, "needs_catch_up", needs)
+    monkeypatch.setattr(main_module, "catch_up_rollups", catch_up)
+
+    task = asyncio.create_task(
+        main_module._telemetry_maintenance_loop(
+            conn, rollup_interval_s=0.01, prune_interval_s=60.0
+        )
+    )
+    try:
+        await asyncio.sleep(0.05)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        conn.close()
+
+    assert "rollup" in calls
+    assert "needs" in calls
+    assert "catch_up" not in calls
+
+
+async def test_maintenance_loop_waits_for_a_running_worker_on_cancel(
+    monkeypatch, tmp_path
+):
+    """Cancellation must not close the shared connection under a live query."""
+    import threading
+
+    from app.telemetry.connection import connect_telemetry_db
+    from app.telemetry.schema import ensure_telemetry_schema
+
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_rollup(_conn):
+        started.set()
+        release.wait(timeout=5)
+        finished.set()
+        return {}
+
+    monkeypatch.setattr(main_module, "maintain_rollups", slow_rollup)
+
+    task = asyncio.create_task(
+        main_module._telemetry_maintenance_loop(
+            conn, rollup_interval_s=0.01, prune_interval_s=60.0
+        )
+    )
+    try:
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with suppress(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=5)
+    finally:
+        release.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        conn.close()
+
+    assert finished.is_set()
+
+
 async def test_maintenance_loop_logs_failures_and_keeps_running(
     monkeypatch, caplog, tmp_path
 ):

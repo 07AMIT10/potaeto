@@ -75,6 +75,7 @@ from app.telemetry.connection import connect_telemetry_db
 from app.telemetry.rollups import (
     catch_up_rollups,
     maintain_rollups,
+    needs_catch_up,
     prune_telemetry,
 )
 from app.telemetry.schema import ensure_telemetry_schema
@@ -175,7 +176,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # event loop. A failure is logged and periodic maintenance still
             # starts; telemetry must never keep the core from serving.
             try:
-                await asyncio.to_thread(catch_up_rollups, telemetry_conn)
+                await _run_in_thread(catch_up_rollups, telemetry_conn)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -658,6 +659,23 @@ def prune_old_episodes(
     return deleted
 
 
+async def _run_in_thread(func, *args):
+    """Run blocking telemetry work and wait for it before honouring cancel.
+
+    ``asyncio.to_thread`` cancels the awaiting task immediately while the
+    worker keeps using the shared SQLite connection. During lifespan shutdown
+    that lets the connection close under a live query (observed as a native
+    crash), so cancellation is deferred until the worker returns.
+    """
+    future = asyncio.ensure_future(asyncio.to_thread(func, *args))
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            await asyncio.shield(future)
+        raise
+
+
 async def _telemetry_maintenance_loop(
     conn: sqlite3.Connection,
     *,
@@ -678,21 +696,27 @@ async def _telemetry_maintenance_loop(
     last_prune = time.monotonic()
     while True:
         try:
-            await asyncio.to_thread(maintain_rollups, conn)
+            await _run_in_thread(maintain_rollups, conn)
+            # A suspend/resume or a stalled tick can skip more closed buckets
+            # than the steady-state pass rebuilds. Catch up the gap here too,
+            # but only when the watermark (or a missing recent tail) says one
+            # exists; a current store must not be rebuilt every tick.
+            if await _run_in_thread(needs_catch_up, conn):
+                await _run_in_thread(catch_up_rollups, conn)
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.exception("telemetry maintenance: rollup failed")
+            logger.exception("telemetry maintenance: rollup/catch-up failed")
         if app_db is not None:
             try:
-                await asyncio.to_thread(prune_old_episodes, app_db)
+                await _run_in_thread(prune_old_episodes, app_db)
             except asyncio.CancelledError:
                 raise
             except Exception:
                 logger.exception("telemetry maintenance: episode prune failed")
         if time.monotonic() - last_prune >= prune_interval_s:
             try:
-                await asyncio.to_thread(prune_telemetry, conn)
+                await _run_in_thread(prune_telemetry, conn)
             except asyncio.CancelledError:
                 raise
             except Exception:

@@ -55,6 +55,12 @@ ROLLUP_WATERMARK_KEY = "last_rollup_ms"
 #: hours, and days, so chunk boundaries never split a bucket in any tier.
 _CATCH_UP_CHUNK_MS = _DAY_MS
 
+#: Width of the recent window checked for deleted ``1m`` buckets. A missing
+#: watermark is handled separately, so this only has to cover a tail loss that
+#: arrived while the process was running. Six hours keeps the per-tick check
+#: bounded without scanning the whole retention window.
+_RECENT_ROLLUP_CHECK_BUCKETS = 6 * 60
+
 #: Bucket width in milliseconds per tier.
 _TIER_WIDTH_MS: dict[str, int] = {
     "1m": 60_000,
@@ -401,6 +407,89 @@ def _earliest_raw_sample(conn: sqlite3.Connection, since_ms: int) -> int | None:
     return None if row is None or row[0] is None else int(row[0])
 
 
+def _has_raw_sample(conn: sqlite3.Connection, start_ms: int, end_ms: int) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sensor_samples WHERE ts_ms >= ? AND ts_ms < ? LIMIT 1",
+        (start_ms, end_ms),
+    ).fetchone()
+    return row is not None
+
+
+def _recent_rollup_gap_start(
+    conn: sqlite3.Connection,
+    *,
+    current_bucket_ms: int,
+    retention_floor_ms: int,
+) -> int | None:
+    """Return the oldest missing recent bucket that has raw frames to rebuild.
+
+    A watermark only proves the range it covers was rolled up *at the time* it
+    was written. If the last buckets are deleted (or lost) while the process
+    keeps running, the watermark still looks current. Checking the recent tail
+    closes that hole without treating a deliberate no-data period as a gap:
+    a missing bucket only counts when raw samples exist for it.
+    """
+    minute_ms = _TIER_WIDTH_MS["1m"]
+    start_ms = max(
+        current_bucket_ms - _RECENT_ROLLUP_CHECK_BUCKETS * minute_ms,
+        retention_floor_ms,
+    )
+    if start_ms >= current_bucket_ms:
+        return None
+
+    present = {
+        int(row[0])
+        for row in conn.execute(
+            "SELECT bucket_ms FROM telemetry_1m WHERE bucket_ms >= ? AND bucket_ms < ?",
+            (start_ms, current_bucket_ms),
+        )
+    }
+    bucket_ms = start_ms
+    while bucket_ms < current_bucket_ms:
+        if bucket_ms not in present and _has_raw_sample(
+            conn, bucket_ms, bucket_ms + minute_ms
+        ):
+            return bucket_ms
+        bucket_ms += minute_ms
+    return None
+
+
+def _catch_up_start_ms(
+    conn: sqlite3.Connection,
+    *,
+    current_bucket_ms: int,
+    retention_floor_ms: int,
+) -> int | None:
+    """Resolve the first bucket a catch-up pass must rebuild."""
+    minute_ms = _TIER_WIDTH_MS["1m"]
+    watermark = _read_rollup_watermark(conn)
+    latest = _greatest_1m_bucket(conn)
+    if watermark is None:
+        if latest is not None:
+            watermark = latest
+        else:
+            earliest = _earliest_raw_sample(conn, retention_floor_ms)
+            if earliest is None:
+                return None
+            watermark = _floor_ms(earliest, minute_ms)
+
+    if latest is None:
+        # A current watermark with no minute rows at all is only repairable
+        # from the raw frames still in retention.
+        earliest = _earliest_raw_sample(conn, retention_floor_ms)
+        if earliest is not None:
+            watermark = min(watermark, _floor_ms(earliest, minute_ms))
+
+    recent_gap = _recent_rollup_gap_start(
+        conn,
+        current_bucket_ms=current_bucket_ms,
+        retention_floor_ms=retention_floor_ms,
+    )
+    if recent_gap is not None:
+        watermark = min(watermark, recent_gap)
+    return max(watermark, retention_floor_ms)
+
+
 def rebuild_rollup(
     conn: sqlite3.Connection,
     tier: str,
@@ -510,17 +599,12 @@ def catch_up_rollups(
     current_bucket = _floor_ms(now, minute_ms)
     retention_floor = _floor_ms(now - raw_retention_days * _DAY_MS, minute_ms)
 
-    watermark = _read_rollup_watermark(conn)
-    if watermark is None:
-        watermark = _greatest_1m_bucket(conn)
-    if watermark is None:
-        earliest = _earliest_raw_sample(conn, retention_floor)
-        if earliest is None:
-            return 0
-        watermark = _floor_ms(earliest, minute_ms)
-
-    start_ms = max(watermark, retention_floor)
-    if start_ms >= current_bucket:
+    start_ms = _catch_up_start_ms(
+        conn,
+        current_bucket_ms=current_bucket,
+        retention_floor_ms=retention_floor,
+    )
+    if start_ms is None or start_ms >= current_bucket:
         return 0
 
     written = 0
@@ -542,6 +626,43 @@ def catch_up_rollups(
 
     _write_rollup_watermark(conn, current_bucket)
     return written
+
+
+def needs_catch_up(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int | None = None,
+    lag_buckets: int = 2,
+    raw_retention_days: int = 7,
+) -> bool:
+    """Whether the steady-state pass has fallen behind the current minute.
+
+    True when the watermark lags by more than ``lag_buckets`` closed minute
+    buckets, when a store with data has no watermark yet, or when the recent
+    ``1m`` tail is missing buckets that raw frames can rebuild. A current,
+    intact watermark returns ``False`` so the maintenance loop does not rebuild
+    the retention window on every tick.
+    """
+    if lag_buckets < 0:
+        raise ValueError("lag_buckets must not be negative")
+    if raw_retention_days < 0:
+        raise ValueError("raw_retention_days must not be negative")
+
+    now = _now_ms(now_ms)
+    minute_ms = _TIER_WIDTH_MS["1m"]
+    current_bucket = _floor_ms(now, minute_ms)
+    retention_floor = _floor_ms(now - raw_retention_days * _DAY_MS, minute_ms)
+
+    watermark = _read_rollup_watermark(conn)
+    if watermark is not None and current_bucket - watermark > lag_buckets * minute_ms:
+        return True
+
+    start_ms = _catch_up_start_ms(
+        conn,
+        current_bucket_ms=current_bucket,
+        retention_floor_ms=retention_floor,
+    )
+    return start_ms is not None and start_ms < current_bucket
 
 
 def prune_table(
