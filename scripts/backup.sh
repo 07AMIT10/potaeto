@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
-# Back up the Potaeto SQLite database with the online backup API.
+# Back up the Potaeto SQLite databases with the online backup API.
 #
 # A live WAL database must not be copied with `cp`: the copy can miss pages
 # still in the WAL. `sqlite3 .backup` (or Python's Connection.backup(), which
 # uses the same API when the CLI is unavailable) takes a consistent snapshot
 # while the core keeps writing.
 #
+# Three databases are covered: the app database, the sensor telemetry database,
+# and the host sampler database. telemetry.db and host.db only exist once the
+# newer core has run, so a missing one is skipped rather than failed. All
+# archives stay at mode 0600.
+#
 # Layout and retention:
 #   $DEST/daily/potaeto-<UTC timestamp>.db.gz    newest 7 kept
 #   $DEST/daily/potaeto-<UTC timestamp>.raw.tar.gz   newest 7 kept (when present)
+#   $DEST/daily/telemetry-<UTC timestamp>.db.gz  newest 7 kept (when present)
+#   $DEST/daily/host-<UTC timestamp>.db.gz       newest 7 kept (when present)
 #   $DEST/weekly/potaeto-<ISO week>.db.gz        newest 4 kept
 #   $DEST/weekly/potaeto-<ISO week>.raw.tar.gz   newest 4 kept (when present)
+#   $DEST/weekly/telemetry-<ISO week>.db.gz      newest 4 kept (when present)
+#   $DEST/weekly/host-<ISO week>.db.gz           newest 4 kept (when present)
 #
 # Imported GPX/FIT/TCX originals live under <db parent>/movement/raw (or
 # POTAETO_MOVEMENT_RAW_DIR). They are immutable, reference-counted evidence for
@@ -23,11 +32,14 @@
 #
 # Usage:
 #   scripts/backup.sh [--db PATH] [--dest DIR] [--raw-dir DIR]
+#                     [--telemetry-db PATH] [--host-db PATH]
 #                     [--memory-dir DIR] [--no-memory-git]
 #
 # Environment defaults:
 #   POTAETO_DB_PATH          /opt/potaeto/data/potaeto.db
 #   POTAETO_BACKUP_DIR       $HOME/potaeto-backups
+#   POTAETO_TELEMETRY_DB_PATH <db parent>/telemetry.db
+#   POTAETO_HOST_DB_PATH      <db parent>/host.db
 #   POTAETO_MOVEMENT_RAW_DIR <db parent>/movement/raw
 #   POTAETO_MEMORY_DIR       $HOME/agent-memory
 set -euo pipefail
@@ -38,6 +50,8 @@ umask 077
 
 DB="${POTAETO_DB_PATH:-/opt/potaeto/data/potaeto.db}"
 DEST="${POTAETO_BACKUP_DIR:-$HOME/potaeto-backups}"
+TELEMETRY_DB="${POTAETO_TELEMETRY_DB_PATH:-}"
+HOST_DB="${POTAETO_HOST_DB_PATH:-}"
 RAW_DIR="${POTAETO_MOVEMENT_RAW_DIR:-}"
 MEMORY_DIR="${POTAETO_MEMORY_DIR:-$HOME/agent-memory}"
 MEMORY_GIT=1
@@ -46,15 +60,18 @@ WEEKLY_KEEP=4
 
 usage() {
 	cat <<'EOF'
-Back up the Potaeto SQLite database with the online backup API.
+Back up the Potaeto SQLite databases with the online backup API.
 
 Usage:
   scripts/backup.sh [--db PATH] [--dest DIR] [--raw-dir DIR]
+                    [--telemetry-db PATH] [--host-db PATH]
                     [--memory-dir DIR] [--no-memory-git]
 
 Environment defaults:
   POTAETO_DB_PATH          /opt/potaeto/data/potaeto.db
   POTAETO_BACKUP_DIR       $HOME/potaeto-backups
+  POTAETO_TELEMETRY_DB_PATH <db parent>/telemetry.db
+  POTAETO_HOST_DB_PATH      <db parent>/host.db
   POTAETO_MOVEMENT_RAW_DIR <db parent>/movement/raw
   POTAETO_MEMORY_DIR       $HOME/agent-memory
 EOF
@@ -72,6 +89,14 @@ while (($# > 0)); do
 		;;
 	--raw-dir)
 		RAW_DIR="${2:?--raw-dir needs a path}"
+		shift 2
+		;;
+	--telemetry-db)
+		TELEMETRY_DB="${2:?--telemetry-db needs a path}"
+		shift 2
+		;;
+	--host-db)
+		HOST_DB="${2:?--host-db needs a path}"
 		shift 2
 		;;
 	--memory-dir)
@@ -99,6 +124,13 @@ if [[ ! -f "$DB" ]]; then
 fi
 if [[ -z "$RAW_DIR" ]]; then
 	RAW_DIR="$(cd "$(dirname "$DB")" && pwd -P)/movement/raw"
+fi
+DB_DIR="$(cd "$(dirname "$DB")" && pwd -P)"
+if [[ -z "$TELEMETRY_DB" ]]; then
+	TELEMETRY_DB="$DB_DIR/telemetry.db"
+fi
+if [[ -z "$HOST_DB" ]]; then
+	HOST_DB="$DB_DIR/host.db"
 fi
 if [[ "$DEST" == *"'"* ]]; then
 	# The .backup command takes a single-quoted SQL string.
@@ -141,22 +173,33 @@ VERIFY_DB="$(mktemp "$DEST/.verify.XXXXXX.db")"
 RAW_TARGET=""
 RAW_TMP=""
 RAW_WEEKLY=""
+SIDECAR_TARGETS=()
+SIDECAR_WEEKLY=()
+SIDECAR_TMP=()
 SUCCESS=0
 cleanup() {
 	rm -f "$STAGE" "$TMP_GZ" "$VERIFY_DB" "$RAW_TMP"
+	rm -f ${SIDECAR_TMP[@]+"${SIDECAR_TMP[@]}"}
 	# Do not leave a partial/corrupt archive behind after a failed run.
 	if [[ "$SUCCESS" != 1 ]]; then
-		rm -f "$TARGET" "$RAW_TARGET" "$RAW_WEEKLY"
+		rm -f "$TARGET" "$TARGET.tmp" "$RAW_TARGET" "$RAW_WEEKLY"
+		local f
+		for f in ${SIDECAR_TARGETS[@]+"${SIDECAR_TARGETS[@]}"}; do
+			rm -f "$f" "$f.tmp"
+		done
+		rm -f ${SIDECAR_WEEKLY[@]+"${SIDECAR_WEEKLY[@]}"}
 	fi
 }
 trap cleanup EXIT
 
-# 1. Consistent snapshot, never a raw copy of a live WAL database.
-if command -v sqlite3 >/dev/null 2>&1; then
-	sqlite3 "$DB" ".timeout 5000" ".backup '$STAGE'"
-else
-	# Same online-backup API as `.backup`, for boxes without the CLI.
-	"$PYTHON_BIN" - "$DB" "$STAGE" <<'PY'
+# Take a consistent snapshot, never a raw copy of a live WAL database.
+snapshot_db() {
+	local src="$1" stage="$2"
+	if command -v sqlite3 >/dev/null 2>&1; then
+		sqlite3 "$src" ".timeout 5000" ".backup '$stage'"
+	else
+		# Same online-backup API as `.backup`, for boxes without the CLI.
+		"$PYTHON_BIN" - "$src" "$stage" <<'PY'
 import sqlite3
 import sys
 
@@ -168,16 +211,12 @@ finally:
     destination.close()
     source.close()
 PY
-fi
+	fi
+}
 
-# 2. Compress atomically, then prove the archive is readable.
-gzip -c "$STAGE" >"$TMP_GZ"
-mv -f "$TMP_GZ" "$TARGET"
-gzip -t "$TARGET"
-
-# 3. Verify the snapshot can be restored and is internally consistent.
-gzip -dc "$TARGET" >"$VERIFY_DB"
-"$PYTHON_BIN" - "$VERIFY_DB" <<'PY'
+verify_db_file() {
+	local path="$1"
+	"$PYTHON_BIN" - "$path" <<'PY'
 import sqlite3
 import sys
 
@@ -189,6 +228,19 @@ finally:
 if result is None or result[0] != "ok":
     raise SystemExit(f"backup: integrity check failed: {result}")
 PY
+}
+
+# 1. Consistent snapshot, never a raw copy of a live WAL database.
+snapshot_db "$DB" "$STAGE"
+
+# 2. Compress atomically, then prove the archive is readable.
+gzip -c "$STAGE" >"$TMP_GZ"
+mv -f "$TMP_GZ" "$TARGET"
+gzip -t "$TARGET"
+
+# 3. Verify the snapshot can be restored and is internally consistent.
+gzip -dc "$TARGET" >"$VERIFY_DB"
+verify_db_file "$VERIFY_DB"
 rm -f "$VERIFY_DB"
 
 # 4. Keep one snapshot per ISO week, refreshed by later runs in that week.
@@ -211,7 +263,41 @@ if [[ -d "$RAW_DIR" ]] && [[ -n "$(find "$RAW_DIR" -mindepth 1 -maxdepth 1 -type
 	cp -f "$RAW_TARGET" "$RAW_WEEKLY"
 fi
 
-# 6. Retention: newest 7 daily, newest 4 weekly, per archive kind.
+# 6. Secondary databases: telemetry.db (sensor samples + rollups) and host.db
+#    (host samples + rollups). Either file may not exist yet when the older
+#    core has never run; skip it rather than failing the whole backup. Each
+#    snapshot gets the same integrity check, mode 0600, and daily/weekly
+#    retention as the app database.
+backup_sidecar() {
+	local label="$1" src="$2"
+	if [[ ! -f "$src" ]]; then
+		echo "backup: skipping missing $label database at $src"
+		return 0
+	fi
+	local target="$DAILY/$label-$STAMP.db.gz"
+	local weekly="$WEEKLY/$label-$WEEK.db.gz"
+	local stage verify
+	stage="$(mktemp "$DEST/.$label.XXXXXX.db")"
+	verify="$(mktemp "$DEST/.$label-verify.XXXXXX.db")"
+	SIDECAR_TARGETS+=("$target")
+	SIDECAR_WEEKLY+=("$weekly")
+	SIDECAR_TMP+=("$stage" "$verify")
+	snapshot_db "$src" "$stage"
+	gzip -c "$stage" >"$target.tmp"
+	mv -f "$target.tmp" "$target"
+	chmod 600 "$target"
+	gzip -t "$target"
+	gzip -dc "$target" >"$verify"
+	verify_db_file "$verify"
+	rm -f "$stage" "$verify"
+	cp -f "$target" "$weekly"
+	chmod 600 "$weekly"
+	echo "backup: $target ($(du -h "$target" | cut -f1), integrity ok)"
+}
+backup_sidecar telemetry "$TELEMETRY_DB"
+backup_sidecar host "$HOST_DB"
+
+# 7. Retention: newest 7 daily, newest 4 weekly, per archive kind.
 prune() {
 	local dir="$1" keep="$2" pattern="$3"
 	local -a files=()
@@ -227,6 +313,10 @@ prune "$DAILY" "$DAILY_KEEP" 'potaeto-*.db.gz'
 prune "$WEEKLY" "$WEEKLY_KEEP" 'potaeto-*.db.gz'
 prune "$DAILY" "$DAILY_KEEP" 'potaeto-*.raw.tar.gz'
 prune "$WEEKLY" "$WEEKLY_KEEP" 'potaeto-*.raw.tar.gz'
+prune "$DAILY" "$DAILY_KEEP" 'telemetry-*.db.gz'
+prune "$WEEKLY" "$WEEKLY_KEEP" 'telemetry-*.db.gz'
+prune "$DAILY" "$DAILY_KEEP" 'host-*.db.gz'
+prune "$WEEKLY" "$WEEKLY_KEEP" 'host-*.db.gz'
 SUCCESS=1
 
 echo "backup: $TARGET ($(du -h "$TARGET" | cut -f1), integrity ok)"
@@ -236,7 +326,7 @@ else
 	echo "backup: no imported raw tracks at $RAW_DIR"
 fi
 
-# 7. agent-memory is canonical in git; commit local changes (never push).
+# 8. agent-memory is canonical in git; commit local changes (never push).
 if [[ "$MEMORY_GIT" == 1 && -d "$MEMORY_DIR/.git" ]]; then
 	if ! git -C "$MEMORY_DIR" add -A; then
 		echo "backup: warning: agent-memory git add failed" >&2
