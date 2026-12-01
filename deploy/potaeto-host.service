@@ -1,0 +1,27 @@
+[Unit]
+Description=Potaeto host sampler (write one host sample)
+Documentation=file:/opt/potaeto/deploy/README.md
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=potaeto
+Group=potaeto
+WorkingDirectory=/opt/potaeto/apps/orchestrator
+# Optional: the sampler only needs POTAETO_DB_PATH, which is set explicitly
+# below. Install the same file the core uses when the two must share settings.
+EnvironmentFile=-/opt/potaeto/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=POTAETO_DB_PATH=/opt/potaeto/data/potaeto.db
+Environment=PATH=/opt/potaeto/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/potaeto/apps/orchestrator/.venv/bin/python /opt/potaeto/scripts/host-sample.py
+
+# The sampler is best-effort and must never compete with the core.
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+# host.db and host-sample.state both live in the data directory.
+ReadWritePaths=/opt/potaeto/data
+UMask=0077
