@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sqlite3
 import threading
 import time
@@ -20,6 +21,8 @@ from app.db.connection import connect_readonly_db
 from app.db.repositories.base import fetch_all
 from app.hardware.alerts import EnvironmentalAlert, get_alert_manager
 from app.hardware.unified_bridge import get_unified_bridge
+from app.telemetry.connection import connect_telemetry_readonly
+from app.telemetry.query import query_history, resolve_bucket
 from app.tools.monitor import _cpu_temp_c
 
 logger = logging.getLogger(__name__)
@@ -130,6 +133,11 @@ MAX_HISTORY_BUCKET = 86400
 #: 7 days, so an unbounded `since` can never add data. Clamping keeps the
 #: bucket count (and the SQLite scan) bounded.
 MAX_HISTORY_WINDOW_SEC = 7 * 24 * 60 * 60.0
+#: Rollup history reaches the hour tier's five-year retention (see
+#: ``rollups.prune_telemetry``), and the bucket widens to fit the point cap, so
+#: the window may be far longer than the raw retention without growing the
+#: response.
+TELEMETRY_MAX_HISTORY_WINDOW_SEC = 5 * 365 * 24 * 60 * 60.0
 #: Sub-five-second buckets add no visible detail at 2 Hz telemetry and make a
 #: long window (hundreds of thousands of buckets) expensive to group in SQL.
 MIN_HISTORY_BUCKET = 5
@@ -151,12 +159,20 @@ HISTORY_CACHE_MAX_ENTRIES = 16
 #: production host; this leaves headroom without letting a wedged read pin a
 #: threadpool worker (and the client) forever.
 HISTORY_QUERY_BUDGET_SEC = 30.0
+#: Telemetry history is read from the rollup tiers unless an operator pins the
+#: legacy ``serial_events`` path. ``new`` is the default and uses rollups
+#: whenever the app exposes a telemetry database path.
+TELEMETRY_SOURCE_ENV = "POTAETO_TELEMETRY_SOURCE"
+TELEMETRY_SOURCE_LEGACY = "legacy"
 
 
 @dataclass(frozen=True)
 class _HistoryCacheEntry:
     points: tuple[TelemetryHistoryPoint, ...]
     stored_at: float
+    #: Effective bucket width when the entry came from the rollup path; ``None``
+    #: for legacy entries, which always echo the requested bucket.
+    bucket: int | None = None
 
 
 class HistoryCache:
@@ -197,10 +213,16 @@ class HistoryCache:
             return entry
 
     def put(
-        self, key: tuple[Any, ...], points: Sequence[TelemetryHistoryPoint]
+        self,
+        key: tuple[Any, ...],
+        points: Sequence[TelemetryHistoryPoint],
+        *,
+        bucket: int | None = None,
     ) -> None:
         with self._lock:
-            self._entries[key] = _HistoryCacheEntry(tuple(points), time.monotonic())
+            self._entries[key] = _HistoryCacheEntry(
+                tuple(points), time.monotonic(), bucket
+            )
             self._entries.move_to_end(key)
             while len(self._entries) > self.max_entries:
                 self._entries.popitem(last=False)
@@ -216,19 +238,38 @@ def get_history_cache(request: Request) -> HistoryCache:
 
 
 def _history_cache_key(
-    since: float, until: float, bucket: int, fields: Sequence[str]
+    since: float,
+    until: float,
+    bucket: int,
+    fields: Sequence[str],
+    source: str,
 ) -> tuple[Any, ...]:
     """Build the cache key for one chart window.
 
     Live windows (the chart's rolling "now") key on the window *length* so the
     PWA's 30 s poll reuses the entry after advancing ``until``; historical
     windows key on their exact bounds so one period's points are never served
-    for another.
+    for another. ``source`` keeps rollup and legacy entries from ever crossing.
     """
     window = round(until - since, 3)
     if until >= time.time() - HISTORY_CACHE_TTL_SEC:
-        return ("live", window, bucket, tuple(fields))
-    return ("exact", round(since, 3), round(until, 3), bucket, tuple(fields))
+        return ("live", source, window, bucket, tuple(fields))
+    return ("exact", source, round(since, 3), round(until, 3), bucket, tuple(fields))
+
+
+def _history_source(request: Request) -> tuple[str | None, bool]:
+    """Return the telemetry database path and whether rollups should be read.
+
+    Rollups need a configured path (Task 9 wires ``Settings.telemetry_db_path``
+    onto ``app.state``) and are disabled when an operator pins the legacy
+    ``serial_events`` reader through ``POTAETO_TELEMETRY_SOURCE=legacy``.
+    """
+    path = getattr(request.app.state, "telemetry_db_path", None)
+    mode = os.environ.get(TELEMETRY_SOURCE_ENV, "new").strip().lower()
+    return (
+        str(path) if path is not None else None,
+        path is not None and mode != TELEMETRY_SOURCE_LEGACY,
+    )
 
 
 def _history_fetch_rows(
@@ -262,6 +303,39 @@ def _history_fetch_rows(
         # json_extract work, and precise enough for a thirty-second budget.
         conn.set_progress_handler(check_budget, 10_000)
         return conn.execute(sql, params).fetchall()
+    finally:
+        conn.close()
+
+
+def _history_fetch_rollup_points(
+    db_path: str | Path,
+    *,
+    since_s: float,
+    until_s: float,
+    bucket_s: int,
+    fields: Sequence[str],
+) -> list[dict[str, Any]]:
+    """Aggregate the telemetry rollups on a dedicated read-only handle.
+
+    Same budget discipline as the legacy read: the progress handler aborts the
+    statement once :data:`HISTORY_QUERY_BUDGET_SEC` is spent, and the handle is
+    opened ``mode=ro`` so chart reads never contend with the telemetry writer.
+    """
+    deadline = time.monotonic() + HISTORY_QUERY_BUDGET_SEC
+    conn = connect_telemetry_readonly(db_path)
+    try:
+
+        def check_budget() -> int:
+            return 1 if time.monotonic() > deadline else 0
+
+        conn.set_progress_handler(check_budget, 10_000)
+        return query_history(
+            conn,
+            since_s=since_s,
+            until_s=until_s,
+            bucket_s=bucket_s,
+            fields=list(fields),
+        )
     finally:
         conn.close()
 
@@ -488,14 +562,21 @@ def get_telemetry_history(
 ) -> TelemetryHistoryResponse:
     """Return time-bucketed telemetry points for the history chart.
 
-    Rows come from ``serial_events``; values are averaged per bucket in SQL
-    (``json_extract`` + ``AVG``), aliases (``tempC``/``pressHpa``/``a``) are
-    folded in by the fixed field map, and the query returns at most 2,000
-    buckets so a long window never loads raw 2 Hz rows into Python.
+    The default source is the telemetry database's rollup tiers (``raw`` /
+    ``1m`` / ``1h``), which reach far past the seven-day raw retention and let
+    the effective bucket widen instead of dropping the oldest points. Values are
+    weighted per field inside the tier chain, so partial-coverage buckets stay
+    honest. When no telemetry path is configured, or
+    ``POTAETO_TELEMETRY_SOURCE=legacy`` is set, rows come from ``serial_events``
+    exactly as before; a failing rollup read degrades to that path too.
 
-    The window is clamped to :data:`MAX_HISTORY_WINDOW_SEC` and the bucket to
-    :data:`MIN_HISTORY_BUCKET`; otherwise ``since=0&bucket=1`` would ask SQLite
-    to group millions of buckets.
+    The window is clamped to :data:`MAX_HISTORY_WINDOW_SEC` for the legacy path
+    (raw events are pruned after a week) and to
+    :data:`TELEMETRY_MAX_HISTORY_WINDOW_SEC` for rollups; the bucket is clamped
+    to :data:`MIN_HISTORY_BUCKET` so ``since=0&bucket=1`` cannot ask SQLite to
+    group millions of buckets. The response's ``bucket`` is the effective
+    width: the rollup path widens it so the response never exceeds
+    :data:`MAX_HISTORY_POINTS` points.
 
     The scan runs on its own read-only connection so it never holds
     ``WRITE_LOCK`` (telemetry writes and ``/v1/health`` stay responsive), and
@@ -507,7 +588,12 @@ def get_telemetry_history(
     resolved_since = float(since) if since is not None else resolved_until - 3600.0
     if resolved_since > resolved_until:
         resolved_since, resolved_until = resolved_until, resolved_since
-    resolved_since = max(resolved_since, resolved_until - MAX_HISTORY_WINDOW_SEC)
+    db = getattr(request.app.state, "db", None)
+    telemetry_path, use_rollups = _history_source(request)
+    max_window = (
+        TELEMETRY_MAX_HISTORY_WINDOW_SEC if use_rollups else MAX_HISTORY_WINDOW_SEC
+    )
+    resolved_since = max(resolved_since, resolved_until - max_window)
 
     resolved_bucket = (
         DEFAULT_HISTORY_BUCKET
@@ -516,8 +602,8 @@ def get_telemetry_history(
     )
     resolved_fields = _parse_history_fields(fields)
 
-    db = getattr(request.app.state, "db", None)
     points: list[TelemetryHistoryPoint] = []
+    response_bucket = resolved_bucket
     aggregations = [
         (name, expression)
         for name in resolved_fields
@@ -525,64 +611,106 @@ def get_telemetry_history(
     ]
     if db is not None and aggregations:
         cache = get_history_cache(request)
+        source = "rollup" if use_rollups else "legacy"
         cache_key = _history_cache_key(
-            resolved_since, resolved_until, resolved_bucket, resolved_fields
+            resolved_since,
+            resolved_until,
+            resolved_bucket,
+            resolved_fields,
+            source,
         )
         entry = cache.get(cache_key)
         if entry is not None:
             points = list(entry.points)
+            if entry.bucket is not None:
+                response_bucket = entry.bucket
         else:
-            selected = ", ".join(f'"{name}"' for name, _ in aggregations)
-            grouped = ", ".join(
-                expression + ' AS "' + name + '"' for name, expression in aggregations
-            )
-            placeholders = ", ".join("?" for _ in TELEMETRY_EVENT_TYPES)
-            # Group in SQLite and keep only the newest MAX_HISTORY_POINTS buckets;
-            # the outer ORDER BY restores chronological order for the chart.
-            sql = (
-                f"SELECT bucket_start, {selected} FROM ("
-                "SELECT CAST(created_at / ? AS INTEGER) * ? AS bucket_start, "
-                f"{grouped} FROM serial_events "
-                f"WHERE event_type IN ({placeholders}) "
-                "AND json_valid(payload_json) "
-                "AND json_type(payload_json) = 'object' "
-                "AND created_at >= ? AND created_at <= ? "
-                "GROUP BY bucket_start ORDER BY bucket_start DESC LIMIT ?"
-                ") ORDER BY bucket_start ASC"
-            )
-            params: list[Any] = [
-                resolved_bucket,
-                resolved_bucket,
-                *TELEMETRY_EVENT_TYPES,
-                resolved_since,
-                resolved_until,
-                MAX_HISTORY_POINTS,
-            ]
-            try:
-                rows = _history_fetch_rows(
-                    request.app.state.settings.db_path, db, sql, params
+            rollup_points: list[dict[str, Any]] | None = None
+            if use_rollups and telemetry_path is not None:
+                _tier, effective_bucket = resolve_bucket(
+                    resolved_until - resolved_since, resolved_bucket
                 )
-            except (sqlite3.Error, OSError) as exc:
-                # A wedged or interrupted read must not hang the request. Serve
-                # the last window if it is still trustworthy, else fail with the
-                # API's standard envelope and ask the client to retry.
-                logger.warning("telemetry history query failed: %s", exc)
-                stale = cache.get(cache_key, fresh=False)
-                if stale is None:
-                    raise HTTPException(
-                        status_code=503,
-                        detail="telemetry history temporarily unavailable",
-                        headers={"Retry-After": "5"},
-                    ) from exc
-                points = list(stale.points)
+                try:
+                    rollup_points = _history_fetch_rollup_points(
+                        telemetry_path,
+                        since_s=resolved_since,
+                        until_s=resolved_until,
+                        bucket_s=resolved_bucket,
+                        fields=[name for name, _ in aggregations],
+                    )
+                except (sqlite3.Error, OSError) as exc:
+                    # A missing/unreadable telemetry.db is expected on a fresh
+                    # install; serial_events still has the recent window.
+                    logger.warning(
+                        "telemetry history rollup query failed, falling back to "
+                        "serial_events: %s",
+                        exc,
+                    )
+                else:
+                    response_bucket = effective_bucket
+
+            if rollup_points is not None:
+                points = [
+                    TelemetryHistoryPoint(t=int(point["t"]), values=point["values"])
+                    for point in rollup_points
+                ]
+                cache.put(cache_key, points, bucket=response_bucket)
             else:
-                points = _build_history_points(rows, aggregations)
-                cache.put(cache_key, points)
+                selected = ", ".join(f'"{name}"' for name, _ in aggregations)
+                grouped = ", ".join(
+                    expression + ' AS "' + name + '"'
+                    for name, expression in aggregations
+                )
+                placeholders = ", ".join("?" for _ in TELEMETRY_EVENT_TYPES)
+                # Group in SQLite and keep only the newest MAX_HISTORY_POINTS
+                # buckets; the outer ORDER BY restores chronological order.
+                sql = (
+                    f"SELECT bucket_start, {selected} FROM ("
+                    "SELECT CAST(created_at / ? AS INTEGER) * ? AS bucket_start, "
+                    f"{grouped} FROM serial_events "
+                    f"WHERE event_type IN ({placeholders}) "
+                    "AND json_valid(payload_json) "
+                    "AND json_type(payload_json) = 'object' "
+                    "AND created_at >= ? AND created_at <= ? "
+                    "GROUP BY bucket_start ORDER BY bucket_start DESC LIMIT ?"
+                    ") ORDER BY bucket_start ASC"
+                )
+                params: list[Any] = [
+                    resolved_bucket,
+                    resolved_bucket,
+                    *TELEMETRY_EVENT_TYPES,
+                    resolved_since,
+                    resolved_until,
+                    MAX_HISTORY_POINTS,
+                ]
+                try:
+                    rows = _history_fetch_rows(
+                        request.app.state.settings.db_path, db, sql, params
+                    )
+                except (sqlite3.Error, OSError) as exc:
+                    # A wedged or interrupted read must not hang the request.
+                    # Serve the last window if it is still trustworthy, else
+                    # fail with the API's standard envelope and ask the client
+                    # to retry.
+                    logger.warning("telemetry history query failed: %s", exc)
+                    stale = cache.get(cache_key, fresh=False)
+                    if stale is None:
+                        raise HTTPException(
+                            status_code=503,
+                            detail="telemetry history temporarily unavailable",
+                            headers={"Retry-After": "5"},
+                        ) from exc
+                    points = list(stale.points)
+                    if stale.bucket is not None:
+                        response_bucket = stale.bucket
+                else:
+                    points = _build_history_points(rows, aggregations)
+                    cache.put(cache_key, points)
 
     return TelemetryHistoryResponse(
         points=points,
         fields=resolved_fields,
-        bucket=resolved_bucket,
+        bucket=response_bucket,
         since=resolved_since,
         until=resolved_until,
         ok=True,
