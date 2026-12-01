@@ -14,17 +14,21 @@ is the weighted sum of six components::
 
 Required signals are all-or-nothing: when one is missing, both overlap and
 order are zero. That is what "required" means, and it keeps a loud room with
-no light step from ever passing as an evening-lights routine. Identical ratios
+no light step from ever passing as an evening-lights routine. A variant with
+no required signals fails closed at 0 — this module gates user notifications,
+so a malformed signature must never score a perfect match. Identical ratios
 use the symmetric minimum so a step four times larger than usual is discounted
 exactly as far as one four times smaller, while a downward step stays positive
 (direction is carried separately from the magnitude). ``delta`` with either
-side zero scores 0, and two zeros score 1.
+side zero scores 0, two zeros score 1, and a spec with no ``delta`` at all is
+left out of the mean instead of being called a mismatch.
 
 Time-of-day is circular: 23:50 and 00:10 are 20 minutes apart, not 1420. The
 spread floor of 30 minutes stops a signature observed twice at the same minute
 from becoming a razor edge. Weekdays use the episode's local weekday and the
 pattern's ``schedule_json["days"]`` label, so a ``mixed`` routine still earns
-partial credit off-schedule instead of none.
+partial credit off-schedule instead of none; an absent ``weekdays`` key makes
+no weekday claim, while an explicit empty list means never.
 
 Confidence is the user's signal, not the detector's: silence is not
 confirmation. Naming starts at 0.5, a confirmed occurrence adds 0.1, a
@@ -146,6 +150,10 @@ def _score_variant(
 ) -> float:
     signals = _signals(episode)
     required = _required(variant)
+    if not required:
+        # Fail closed: a malformed variant with no required signals would
+        # otherwise score a perfect match for any episode.
+        return 0.0
     present = all(spec["metric"] in signals for spec in required)
 
     overlap = 1.0 if present else 0.0
@@ -200,16 +208,22 @@ def _order_score(variant: dict[str, Any], signals: dict[str, dict[str, Any]]) ->
 def _magnitude_score(
     required: list[dict[str, Any]], signals: dict[str, dict[str, Any]]
 ) -> float:
-    """Mean symmetric ratio between observed and signature magnitudes."""
+    """Mean symmetric ratio between observed and signature magnitudes.
+
+    Specs without a numeric ``delta`` cannot be compared and are skipped; if
+    none is comparable the magnitude component fails closed at 0.
+    """
     if not required:
         return 1.0
-    ratios = [
-        _ratio(
-            abs(_number(signals[spec["metric"]].get("delta")) or 0.0),
-            abs(_number(spec.get("delta")) or 0.0),
-        )
-        for spec in required
-    ]
+    ratios: list[float] = []
+    for spec in required:
+        expected = _number(spec.get("delta"))
+        if expected is None:
+            continue
+        observed = _number(signals[spec["metric"]].get("delta")) or 0.0
+        ratios.append(_ratio(abs(observed), abs(expected)))
+    if not ratios:
+        return 0.0
     return sum(ratios) / len(ratios)
 
 
@@ -237,9 +251,13 @@ def _time_of_day_score(variant: dict[str, Any], minute_of_day: int) -> float:
 def _weekday_score(
     variant: dict[str, Any], weekday: int, days_label: str | None
 ) -> float:
-    """Full credit on a listed weekday, partial for mixed routines, else none."""
+    """Full credit on a listed weekday, partial for mixed routines, else none.
+
+    An absent ``weekdays`` key means the variant makes no weekday claim; an
+    explicit empty list means it can never fire, so it earns no credit.
+    """
     weekdays = variant.get("weekdays")
-    if not weekdays:
+    if weekdays is None:
         return 1.0
     if weekday in {int(day) for day in weekdays}:
         return 1.0

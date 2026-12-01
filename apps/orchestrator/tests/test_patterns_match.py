@@ -80,6 +80,23 @@ def test_missing_required_signal_lowers_score():
     assert score_episode(_pattern(), episode, timezone="UTC") < 0.5
 
 
+def test_missing_required_signal_never_notifies():
+    episode = _episode(signals={"sound": {"delta": 6}}, quality=0.95)
+    score = score_episode(_pattern(), episode, timezone="UTC")
+    assert not should_notify(score, episode.quality, 0.9)
+
+
+def test_malformed_variants_fail_closed():
+    for signature in (
+        {"version": 1, "variants": [{}]},
+        {"version": 1, "variants": []},
+        {"version": 1, "variants": [{"signals": []}]},
+    ):
+        pattern = _pattern(signature_json=signature)
+        assert score_episode(pattern, _episode(), timezone="UTC") == 0.0
+        assert best_variant_score(pattern, _episode(), timezone="UTC") == 0.0
+
+
 def test_feedback_rules():
     assert apply_feedback(0.5, "confirmed") == 0.6
     assert apply_feedback(0.5, "rejected") == 0.4
@@ -88,10 +105,17 @@ def test_feedback_rules():
     assert pattern_status_after(0.35) == "named"
 
 
+def test_feedback_clamps_at_one():
+    assert apply_feedback(0.95, "confirmed") == 1.0
+    assert apply_feedback(1.0, "confirmed") == 1.0
+
+
 def test_notify_thresholds():
     assert should_notify(0.8, 0.9, 0.6) is True
     assert should_notify(0.74, 0.9, 0.6) is False
     assert should_notify(0.8, 0.79, 0.6) is False
+    assert should_notify(0.8, 0.9, 0.49) is False
+    assert should_notify(0.8, 0.9, 0.5) is True
 
 
 def test_ideal_match_scores_one():
@@ -134,3 +158,36 @@ def test_mixed_schedule_earns_partial_weekday_credit():
     )
     assert mixed > strict
     assert mixed - strict == pytest.approx(0.05 * 0.5)
+
+
+def test_empty_weekdays_means_never():
+    no_claim = dict(SIGNATURE["variants"][0])
+    del no_claim["weekdays"]
+    never = dict(SIGNATURE["variants"][0])
+    never["weekdays"] = []
+    free = {"version": 1, "variants": [no_claim]}
+    none = {"version": 1, "variants": [never]}
+    episode = _episode(signals={"light": {"delta": 20}})
+
+    assert score_episode(_pattern(signature_json=free), episode, timezone="UTC") == 1.0
+    assert score_episode(
+        _pattern(signature_json=none), episode, timezone="UTC"
+    ) == pytest.approx(0.95)
+    mixed = _pattern(
+        signature_json=none, schedule_json={"timezone": "UTC", "days": "mixed"}
+    )
+    assert score_episode(mixed, episode, timezone="UTC") == pytest.approx(0.975)
+
+
+def test_spec_without_delta_is_skipped_in_magnitude():
+    variant = dict(SIGNATURE["variants"][0])
+    variant["signals"] = [
+        {"metric": "light", "direction": "up", "delta": 20, "required": True},
+        {"metric": "sound", "direction": "up", "required": True},
+    ]
+    variant["order"] = ["light", "sound"]
+    signature = {"version": 1, "variants": [variant]}
+    episode = _episode(signals={"light": {"delta": 20}, "sound": {"delta": 6}})
+    assert score_episode(
+        _pattern(signature_json=signature), episode, timezone="UTC"
+    ) == pytest.approx(1.0)
