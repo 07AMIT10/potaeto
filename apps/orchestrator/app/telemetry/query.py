@@ -18,13 +18,17 @@ from typing import Any
 
 #: Hard cap on points in one history response.
 MAX_HISTORY_POINTS = 2000
+#: Widest bucket the history contract allows, in seconds. The endpoint clamps
+#: requested buckets to this, and widening never exceeds it for any window the
+#: endpoint admits (five years at 2,000 points needs 79,200 s).
+MAX_HISTORY_BUCKET_S = 86_400
 
 #: A window this short is cheap enough to aggregate raw frames, and raw data is
 #: the only tier that preserves sub-minute detail.
 _RAW_MAX_WINDOW_S = 6 * 3600
 _RAW_MAX_BUCKET_S = 60
-#: Minute rollups are kept for six months, so they cover every chart window up
-#: to this length without falling back to hours.
+#: Longest window routed to the minute tier. Minute rollups are retained for
+#: six months; 90 days keeps a wide margin below that cutoff.
 _MINUTE_TIER_MAX_WINDOW_S = 90 * 86_400
 #: A bucket at or above half an hour is coarser than the minute tier's own
 #: width, so there is nothing to gain from reading minutes.
@@ -76,7 +80,8 @@ def resolve_bucket(window_s: float, bucket_s: int) -> tuple[str, int]:
 
     The requested bucket is widened when the window would otherwise exceed
     :data:`MAX_HISTORY_POINTS`; widths above the raw tier are rounded up to a
-    whole tier row so the SQL never splits one rollup bucket across two points.
+    whole tier row so the SQL never splits one rollup bucket across two points,
+    and the result never exceeds :data:`MAX_HISTORY_BUCKET_S` (one day).
     Callers echo the returned width as the response's ``bucket``.
     """
     window_s = window_s if math.isfinite(window_s) else 0.0
@@ -88,7 +93,7 @@ def resolve_bucket(window_s: float, bucket_s: int) -> tuple[str, int]:
     needed_s = math.ceil(max(window_s, 0.0) / MAX_HISTORY_POINTS)
     if needed_s > width_s:
         width_s = _snap_width_s(needed_s, tier)
-    return tier, width_s
+    return tier, min(width_s, MAX_HISTORY_BUCKET_S)
 
 
 def _select_expressions(tier: str, fields: list[str]) -> list[str]:
@@ -132,9 +137,8 @@ def query_history(
     Returns chronological ``{"t": epoch_seconds, "values": {field: avg}}``
     points. Above the raw tier, averages are weighted by each field's own count
     so a bucket where only some frames carried a reading is not skewed toward
-    the frames that did. Unknown fields are omitted; a bucket with no readings
-    for any known field still appears with empty ``values``, matching the
-    legacy contract. The effective bucket may be wider than requested; use
+    the frames that did. Unknown fields are omitted and values are rounded to
+    three decimals. The effective bucket may be wider than requested; use
     :func:`resolve_bucket` to learn which width was used.
     """
     if not (math.isfinite(since_s) and math.isfinite(until_s)):
@@ -153,16 +157,19 @@ def query_history(
     outer_columns = ", ".join(f'"{name}"' for name in known)
     # Widen the bucket rather than truncating: the inner DESC/LIMIT keeps the
     # newest points for a pathological window, the outer ORDER BY restores the
-    # chronological order the chart expects.
+    # chronological order the chart expects. The computed bucket is aliased to
+    # something other than ``bucket_ms``: rollup tables expose a column with
+    # that name, and SQLite would then group by the tier row (one point per
+    # minute) instead of by the requested bucket.
     sql = (
-        f"SELECT bucket_ms, {outer_columns} FROM ("
-        f"SELECT ({timestamp_column} / :width_ms) * :width_ms AS bucket_ms, "
+        f"SELECT bucket_start_ms, {outer_columns} FROM ("
+        f"SELECT ({timestamp_column} / :width_ms) * :width_ms AS bucket_start_ms, "
         f"{inner_columns} "
         f"FROM {table} "
         f"WHERE {timestamp_column} >= :start_ms "
         f"AND {timestamp_column} < :end_ms "
-        "GROUP BY bucket_ms ORDER BY bucket_ms DESC LIMIT :limit"
-        ") ORDER BY bucket_ms ASC"
+        "GROUP BY bucket_start_ms ORDER BY bucket_start_ms DESC LIMIT :limit"
+        ") ORDER BY bucket_start_ms ASC"
     )
     params = {
         "width_ms": width_ms,
@@ -177,6 +184,9 @@ def query_history(
             name: round(float(row[name]), 3) for name in known if row[name] is not None
         }
         points.append(
-            {"t": int(row["bucket_ms"]) // 1000, "values": dict(sorted(values.items()))}
+            {
+                "t": int(row["bucket_start_ms"]) // 1000,
+                "values": dict(sorted(values.items())),
+            }
         )
     return points
