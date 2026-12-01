@@ -59,6 +59,7 @@ from app.library.settings import library_settings
 from app.logging_setup import configure_logging
 from app.memory.indexer import MemoryIndexer
 from app.model_selection import read_active_selection, select_providers
+from app.patterns.jobs import ensure_pattern_jobs
 from app.providers.registry import ProviderRegistry, build_provider, first_model_info
 from app.reading.settings import reading_settings
 from app.scheduler.runner import JobRunner, Notify, Scheduler
@@ -160,6 +161,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         bot_task = None
         if settings.telegram.enabled:
             bot_task = _start_telegram_bot(app)
+        if settings.awareness_enabled and settings.scheduler_enabled:
+            try:
+                created = ensure_pattern_jobs(
+                    app.state.db, timezone=settings.user_tz
+                )
+                if created:
+                    logger.info(
+                        "patterns: seeded %s scheduled job(s)", len(created)
+                    )
+            except Exception:
+                # Never keep the app from serving because job seeding failed;
+                # the operator sees the traceback and can retry on next boot.
+                logger.exception("patterns: scheduled job seeding failed")
         runner_task = _start_job_runner(app) if settings.scheduler_enabled else None
         # Recovered/queued tasks are claimed by the same background-worker
         # switch as cron: production runs it, one-off CLI/tests do not.
@@ -384,6 +398,7 @@ def _start_telegram_bot(app: FastAPI) -> asyncio.Task | None:
         logger.warning("telegram: no provider configured; bot not started")
         return None
 
+    telemetry_path, host_path = _awareness_tool_paths(app)
     bot = TelegramBot(
         TelegramClient(state.settings.telegram.bot_token),
         state.db,
@@ -397,12 +412,21 @@ def _start_telegram_bot(app: FastAPI) -> asyncio.Task | None:
             task_engine=getattr(state, "task_engine", None),
             # Telegram is an interactive chat surface, like the app chat turn.
             include_movement=True,
+            telemetry_db_path=telemetry_path,
+            host_db_path=host_path,
         ),
         set(state.settings.telegram.allowed_chat_ids),
     )
     state.telegram_bot = bot
     logger.info("telegram: bot started")
     return asyncio.create_task(bot.run_forever(), name="telegram-bot")
+
+
+def _awareness_tool_paths(app: FastAPI) -> tuple[str | None, str | None]:
+    """Expose the telemetry stores to the tools only when awareness is on."""
+    if not app.state.settings.awareness_enabled:
+        return None, None
+    return app.state.telemetry_db_path, app.state.host_db_path
 
 
 def _build_task_engine(app: FastAPI) -> TaskEngine:
@@ -427,11 +451,16 @@ def _build_task_engine(app: FastAPI) -> TaskEngine:
     )
     state.swarm_runner = subagent_runner
     state.swarm_coordinator.runner = subagent_runner
+    telemetry_path, host_path = _awareness_tool_paths(app)
     return TaskEngine(
         state.db,
         swarm_coordinator=state.swarm_coordinator,
         registry=build_tool_registry(
-            state.db, memory_scope=state.settings.memory_scope
+            state.db,
+            memory_scope=state.settings.memory_scope,
+            telemetry_db_path=telemetry_path,
+            host_db_path=host_path,
+            awareness_timezone=state.settings.user_tz,
         ),
         provider=provider,
         model=state.model,
@@ -453,11 +482,16 @@ def _build_job_runner(app: FastAPI) -> JobRunner:
     """
     state = app.state
     choices = choices_from_state(state)
+    telemetry_path, host_path = _awareness_tool_paths(app)
     return JobRunner(
         state.scheduler,
         _telegram_notify(app),
         registry=build_tool_registry(
-            state.db, memory_scope=state.settings.memory_scope
+            state.db,
+            memory_scope=state.settings.memory_scope,
+            telemetry_db_path=telemetry_path,
+            host_db_path=host_path,
+            awareness_timezone=state.settings.user_tz,
         ),
         provider=build_provider(choices) if choices else None,
         model=state.model or None,

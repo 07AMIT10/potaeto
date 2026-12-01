@@ -24,13 +24,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from app.db.constants import LOCAL_USER_ID
 from app.db.repositories.patterns import (
     Episode,
     EpisodeRepo,
     Pattern,
     PatternRepo,
 )
-from app.db.repositories.users import UserRepo
 from app.patterns.cluster import PatternDraft, cluster_episodes
 from app.patterns.detect import (
     EpisodeDraft,
@@ -653,8 +653,6 @@ class PatternService:
         """
         notifier = self._build_notifier()
         if notifier is None:
-            # TODO(task-6): the proactive notifier lands with the awareness
-            # context/tools task; until then detection matches but stays quiet.
             return 0
 
         unique: dict[str, tuple[Pattern, Episode]] = {}
@@ -703,18 +701,23 @@ class PatternService:
             )
 
     def _build_notifier(self) -> Any | None:
-        """Build the Task 6 notifier when it is available, else ``None``."""
-        try:
-            from app.patterns.notify import (  # type: ignore[import-untyped]
-                ProactiveNotifier,
-            )
-        except ImportError:
-            return None
-        users = UserRepo(self.db).list()
-        if not users:
-            return None
+        """Build the proactive notifier bound to the local owner.
+
+        The claim in :meth:`_notify` is still the single delivery authority: the
+        notifier only fills the message and records the final instant. The note
+        cap and quiet window come from settings so an operator can tune them
+        without a code change.
+        """
+        from app.config import get_settings
+        from app.patterns.notify import ProactiveNotifier
+
+        settings = get_settings()
         return ProactiveNotifier(
-            self.db, user_id=users[0].id, timezone=self.timezone
+            self.db,
+            user_id=LOCAL_USER_ID,
+            timezone=self.timezone,
+            max_per_day=settings.awareness_max_notes_per_day,
+            quiet_hours=settings.awareness_quiet_hours,
         )
 
     # -- helpers -----------------------------------------------------------

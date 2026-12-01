@@ -145,6 +145,16 @@ READING_INSTRUCTION = (
     "the player state."
 )
 
+#: Appended only when the awareness tools are registered. Naming is a user
+#: commitment, so the model may propose a name but the tool owns the episode
+#: match; it must never invent either.
+PATTERN_INSTRUCTION = (
+    "When the user explains a recurring event with a time or place, call "
+    "`pattern_name`; never invent a pattern name or an occurrence. When they "
+    "ask what is happening at home right now, call `awareness_context` instead "
+    "of guessing from the summary."
+)
+
 #: Never let the model narrate an execution it did not observe. The E2E saw a
 #: reply quote a previous turn's ``run_command`` failure with no tool call, no
 #: approval, and no audit row in the current turn.
@@ -180,6 +190,7 @@ def build_system_prompt(
     tools_enabled: bool = True,
     voice_mode: bool = False,
     tool_names: set[str] | None = None,
+    awareness_summary: str = "",
 ) -> str:
     """Assemble the pinned persona, safety/tool instructions, and memory block.
 
@@ -194,6 +205,10 @@ def build_system_prompt(
     ``voice_mode`` appends spoken-output rules so a turn the client will read
     aloud contains no emoji or visual-only formatting. Text/chat turns keep the
     original prompt unchanged.
+
+    ``awareness_summary`` is the compact ``Current situation`` block built from
+    the latest room/host/pattern snapshot. Empty means awareness is off or had
+    no data, and the block is omitted entirely.
     """
     name = (getattr(entity, "name", None) or "Potaeto").strip() or "Potaeto"
     persona_json = getattr(entity, "persona_json", None) or {}
@@ -247,6 +262,8 @@ def build_system_prompt(
             tools_block += READING_INSTRUCTION + "\n"
         if tool_names and "movement_route" in tool_names:
             tools_block += f"{MOVEMENT_INSTRUCTION}\n"
+        if tool_names and "pattern_name" in tool_names:
+            tools_block += f"{PATTERN_INSTRUCTION}\n"
         tools_block += (
             "Only the tools listed in this request exist for you. Do not claim "
             "any other capability, such as scheduling recurring jobs, "
@@ -256,6 +273,8 @@ def build_system_prompt(
     else:
         tools_block = "Answer directly; tool calls are unavailable for this model.\n\n"
     voice_block = f"{VOICE_MODE_INSTRUCTION}\n\n" if voice_mode else ""
+    summary = (awareness_summary or "").strip()
+    awareness_block = f"Current situation:\n{summary}\n\n" if summary else ""
 
     return (
         f"You are {name}, the personal AI agent for Potaeto. "
@@ -264,6 +283,7 @@ def build_system_prompt(
         "fact, cite its memory id (for example [mem_1234]). If you are unsure, "
         f"say so rather than inventing a fact. {TOOL_TRUTHFULNESS_RULE}\n\n"
         f"{voice_block}"
+        f"{awareness_block}"
         f"{tools_block}"
         f"Relevant memories:\n{render_memory_nodes(memories)}"
     )

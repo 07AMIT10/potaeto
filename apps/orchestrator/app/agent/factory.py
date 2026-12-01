@@ -8,6 +8,7 @@ capability, and the context budget derived from its catalog window.
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from app.agent.context import compute_context_budget
@@ -16,6 +17,7 @@ from app.config import Settings
 from app.db.repositories.approvals import ApprovalRepo
 from app.library.settings import library_settings
 from app.memory.tools import MemoryTools
+from app.patterns.service import PatternService
 from app.providers.registry import (
     ProviderChoice,
     build_provider,
@@ -25,6 +27,7 @@ from app.tools.arduino import ArduinoTools
 from app.tools.lens_mcp import LensResearchTools
 from app.tools.monitor import MonitorTools
 from app.tools.notes import NoteTools
+from app.tools.patterns import PatternTools
 from app.tools.polestar import PolestarTools
 from app.tools.registry import ToolRegistry
 from app.tools.robot import RobotTools
@@ -39,6 +42,9 @@ def build_tool_registry(
     allowed: set[str] | None = None,
     task_engine: Any = None,
     include_movement: bool = False,
+    telemetry_db_path: str | Path | None = None,
+    host_db_path: str | Path | None = None,
+    awareness_timezone: str = "UTC",
 ) -> ToolRegistry:
     """Build the standard agent tool set for a connection and memory scope.
 
@@ -56,6 +62,10 @@ def build_tool_registry(
     archive, so only an interactive chat turn may advertise its tools. The task
     engine, the job runner, and background profiles keep the default, which is
     what keeps movement out of proactive work.
+
+    ``telemetry_db_path``/``host_db_path`` add the Insights awareness tools.
+    They are optional so old callers and tests keep their exact tool set; when
+    neither is supplied the pattern tools are omitted entirely.
     """
     tools: dict[str, Any] = {
         **MemoryTools(db, default_scope=memory_scope).as_tool_map(),
@@ -68,6 +78,16 @@ def build_tool_registry(
         **VisionTools().as_tool_map(),
         "run_command": run_command,
     }
+    if telemetry_db_path is not None or host_db_path is not None:
+        service = PatternService(
+            db,
+            telemetry_db_path=telemetry_db_path,
+            host_db_path=host_db_path,
+            timezone=awareness_timezone,
+        )
+        tools.update(
+            PatternTools(db, service, timezone=awareness_timezone).as_tool_map()
+        )
     if include_movement:
         from app.tools.movement import MovementTools
 
@@ -120,11 +140,18 @@ def build_agent_loop(
     settings: Settings | None = None,
     task_engine: Any = None,
     include_movement: bool = False,
+    telemetry_db_path: str | Path | None = None,
+    host_db_path: str | Path | None = None,
 ) -> AgentLoop:
     """Construct a loop for the selected model, honoring its catalog entry.
 
     ``include_movement`` is passed only by interactive chat turns; background
     agents keep the default so movement tools never reach scheduled work.
+
+    When awareness is enabled the loop is given a registry built with the
+    resolved telemetry/host paths, so a chat turn can call ``pattern_name`` and
+    ``awareness_context``. Explicit paths win over the settings-derived default;
+    with awareness off the historical lazy registry path is unchanged.
     """
     if not choices:
         raise LookupError("no provider configured")
@@ -136,10 +163,30 @@ def build_agent_loop(
         resolved.context_ceiling_tokens,
         resolved.context_floor_tokens,
     )
+    tools: ToolRegistry | None = None
+    if resolved.awareness_enabled:
+        if telemetry_db_path is None and host_db_path is None:
+            from app.telemetry.config import resolve_telemetry_paths
+
+            telemetry_db_path, host_db_path = resolve_telemetry_paths(
+                resolved.db_path,
+                resolved.telemetry_db_path or None,
+                resolved.host_db_path or None,
+            )
+        tools = build_tool_registry(
+            db,
+            memory_scope=resolved.memory_scope,
+            task_engine=task_engine,
+            include_movement=include_movement,
+            telemetry_db_path=telemetry_db_path,
+            host_db_path=host_db_path,
+            awareness_timezone=resolved.user_tz,
+        )
     return AgentLoop(
         db,
         build_provider(choices),
         model=model,
+        tools=tools,
         queue=queue,
         max_tokens=max_tokens,
         context_budget=context_budget,

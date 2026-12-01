@@ -1,0 +1,349 @@
+"""Awareness context, chat tools, and scheduled-job seeding.
+
+The context builder is read-only and must never raise: a missing or empty
+telemetry/host store degrades to an empty block so a chat turn keeps working.
+The chat tools are thin wrappers over the same service the API uses, and the
+job seed is idempotent by ``idempotency_key``.
+"""
+
+from __future__ import annotations
+
+import time
+from datetime import UTC, datetime
+
+from app.db.repositories.jobs import JobRepo
+from app.db.repositories.patterns import EpisodeRepo, PatternRepo
+from app.patterns.context import build_awareness_context, build_prompt_summary
+from app.patterns.jobs import ensure_pattern_jobs
+from app.patterns.service import PatternService
+from app.tools.patterns import PatternTools
+
+HOUR_MS = 3_600_000
+
+
+def _seed_telemetry(path, *, now_ms: int) -> None:
+    from app.telemetry.connection import connect_telemetry_db
+    from app.telemetry.schema import ensure_telemetry_schema
+
+    conn = connect_telemetry_db(path)
+    ensure_telemetry_schema(conn)
+    for offset_minutes, temp in ((1, 27.1), (2, 27.0)):
+        conn.execute(
+            """
+            INSERT INTO telemetry_1m (
+                bucket_ms, n, n_temp, n_hum, n_light, n_sound,
+                temp_avg, hum_avg, light_avg, sound_avg, state_last
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                now_ms - offset_minutes * 60_000,
+                12,
+                12,
+                12,
+                12,
+                12,
+                temp,
+                74.0,
+                0.0,
+                1.5,
+                "idle",
+            ),
+        )
+    conn.commit()
+    conn.close()
+
+
+def _seed_host(path, *, now_ms: int) -> None:
+    from app.telemetry.connection import connect_host_db
+    from app.telemetry.host_schema import ensure_host_schema
+
+    conn = connect_host_db(path)
+    ensure_host_schema(conn)
+    conn.execute(
+        """
+        INSERT INTO host_samples (
+            ts_ms, cpu_pct, load1, mem_used_pct, mem_avail_mb, cpu_temp_c,
+            disk_used_pct, ac_online, session_locked, wifi_rssi_dbm
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (now_ms - 60_000, 12.5, 0.4, 81.0, 1_400.0, 63.0, 25.0, 1, 0, -48),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_context_shape(db, tmp_path):
+    context = build_awareness_context(
+        db,
+        telemetry_db_path=tmp_path / "telemetry.db",
+        host_db_path=tmp_path / "host.db",
+        window_hours=24,
+    )
+    assert set(context) >= {"room", "host", "episodes", "patterns", "alerts", "generated_at"}
+    summary = build_prompt_summary(context)
+    assert "Room:" in summary
+    assert "Host:" in summary
+
+
+def test_missing_stores_degrade_to_empty_without_raising(db, tmp_path):
+    context = build_awareness_context(
+        db,
+        telemetry_db_path=tmp_path / "nope" / "telemetry.db",
+        host_db_path=tmp_path / "nope" / "host.db",
+    )
+
+    assert context["room"] is None
+    assert context["host"] is None
+    assert context["episodes"] == []
+    assert context["patterns"] == []
+    assert context["alerts"] == []
+    assert context["data_quality"]["telemetry_available"] is False
+    assert context["data_quality"]["host_available"] is False
+    summary = build_prompt_summary(context)
+    assert "Room: no recent data." in summary
+    assert "Host: no recent data." in summary
+
+
+def test_context_reads_latest_room_and_host_state(db, tmp_path):
+    now_ms = int(time.time() * 1000)
+    telemetry_path = tmp_path / "telemetry.db"
+    host_path = tmp_path / "host.db"
+    _seed_telemetry(telemetry_path, now_ms=now_ms)
+    _seed_host(host_path, now_ms=now_ms)
+
+    context = build_awareness_context(
+        db,
+        telemetry_db_path=telemetry_path,
+        host_db_path=host_path,
+        window_hours=1,
+        timezone="UTC",
+    )
+
+    assert context["room"]["temp_c"] == 27.1
+    assert context["room"]["age_min"] >= 0
+    assert context["host"]["cpu_temp_c"] == 63.0
+    assert context["host"]["age_min"] >= 0
+    assert context["data_quality"]["telemetry_available"] is True
+    assert context["data_quality"]["host_available"] is True
+    summary = build_prompt_summary(context)
+    assert "27.1" in summary
+    assert "63" in summary
+
+
+def test_summary_lists_named_patterns(db, tmp_path):
+    PatternRepo(db).create(
+        scope="room",
+        kind="light_step",
+        status="named",
+        name="evening lights",
+        signature_json={
+            "version": 1,
+            "variants": [
+                {
+                    "signals": [],
+                    "order": [],
+                    "duration": {"median_s": 600},
+                    "time_of_day": {"median_local": "19:40", "mad_min": 5},
+                    "weekdays": [0, 1, 2],
+                }
+            ],
+        },
+        schedule_json={"days": "daily", "typical_duration_min": 10},
+        confidence=0.7,
+        occurrence_count=4,
+        first_seen_ms=1,
+        last_seen_ms=int(time.time() * 1000),
+        dedupe_key="p1",
+    )
+
+    context = build_awareness_context(
+        db,
+        telemetry_db_path=tmp_path / "telemetry.db",
+        host_db_path=tmp_path / "host.db",
+    )
+    summary = build_prompt_summary(context)
+
+    assert "Known patterns:" in summary
+    assert "evening lights" in summary
+
+
+def _episode(db, *, quality: float = 0.9, offset_hours: int = -1):
+    now_ms = int(time.time() * 1000)
+    start_ms = now_ms + offset_hours * HOUR_MS
+    end_ms = start_ms + 30 * 60_000
+    light_end = start_ms + 92 * 60_000
+    return EpisodeRepo(db).create(
+        scope="room",
+        kind="light_step",
+        start_ms=start_ms,
+        end_ms=max(end_ms, light_end),
+        score=0.9,
+        quality=quality,
+        signals_json={
+            "light": {
+                "before": 0.0,
+                "during": 40.0,
+                "delta": 40.0,
+                "start_ms": start_ms,
+                "end_ms": light_end,
+            },
+            "sound": {
+                "before": 1.0,
+                "during": 6.0,
+                "delta": 5.0,
+                "start_ms": start_ms + 5 * 60_000,
+                "end_ms": end_ms,
+            },
+        },
+        evidence_json={"coverage": quality, "gap_count": 0},
+        dedupe_key=f"ep:{start_ms}",
+    )
+
+
+def test_pattern_tools_expose_the_four_tools(db):
+    tools = PatternTools(db, PatternService(db), timezone="UTC")
+
+    assert set(tools.as_tool_map()) == {
+        "pattern_name",
+        "awareness_context",
+        "patterns_detect",
+        "patterns_daily",
+    }
+
+
+def test_pattern_name_names_best_episode_and_links_it(db):
+    episode = _episode(db)
+    tools = PatternTools(db, PatternService(db), timezone="UTC")
+
+    result = tools.pattern_name("cleaner", window="24h", notes="mops and turns on the fan")
+
+    assert result["ok"] is True
+    assert result["pattern_id"]
+    pattern = PatternRepo(db).get(result["pattern_id"])
+    assert pattern is not None
+    assert pattern.name == "cleaner"
+    assert pattern.status == "named"
+    assert pattern.created_by == "user"
+    assert pattern.notes == "mops and turns on the fan"
+    assert EpisodeRepo(db).get(episode.id).pattern_id == pattern.id
+    assert set((pattern.signature_json or {}).get("variants")[0]["order"]) == {
+        "light",
+        "sound",
+    }
+
+
+def test_pattern_name_reuses_a_matching_candidate(db):
+    episode = _episode(db)
+    draft_signature = {
+        "version": 1,
+        "variants": [
+            {
+                "signals": [
+                    {
+                        "metric": "light",
+                        "direction": "up",
+                        "delta": 40.0,
+                        "min_duration_s": 5520,
+                        "required": True,
+                    },
+                    {
+                        "metric": "sound",
+                        "direction": "up",
+                        "delta": 5.0,
+                        "min_duration_s": 1500,
+                        "required": True,
+                    },
+                ],
+                "order": ["light", "sound"],
+                "duration": {"median_s": 5520, "p25_s": 5520, "p75_s": 5520},
+                "time_of_day": {
+                    "median_local": datetime.fromtimestamp(
+                        episode.start_ms / 1000, tz=UTC
+                    ).strftime("%H:%M"),
+                    "mad_min": 0.0,
+                },
+                "weekdays": [0, 1, 2, 3, 4, 5, 6],
+            }
+        ],
+    }
+    candidate = PatternRepo(db).create(
+        scope="room",
+        kind="light_step",
+        signature_json=draft_signature,
+        schedule_json={"days": "daily", "typical_duration_min": 92},
+        confidence=0.6,
+        occurrence_count=2,
+        first_seen_ms=episode.start_ms,
+        last_seen_ms=episode.start_ms,
+        dedupe_key="candidate-existing",
+    )
+    tools = PatternTools(db, PatternService(db), timezone="UTC")
+
+    result = tools.pattern_name("cleaner", window="24h")
+
+    assert result["ok"] is True
+    assert result["pattern_id"] == candidate.id
+    assert PatternRepo(db).list(status="named")[0].name == "cleaner"
+
+
+def test_pattern_name_refuses_instead_of_inventing_an_episode(db):
+    tools = PatternTools(db, PatternService(db), timezone="UTC")
+
+    result = tools.pattern_name("cleaner", window="1h")
+
+    assert result["ok"] is False
+    assert result["reason"]
+    assert PatternRepo(db).list(status="named") == []
+
+
+def test_pattern_name_ignores_low_quality_episodes(db):
+    _episode(db, quality=0.2)
+    tools = PatternTools(db, PatternService(db), timezone="UTC")
+
+    result = tools.pattern_name("cleaner", window="24h")
+
+    assert result["ok"] is False
+    assert "quality" in result["reason"]
+    assert PatternRepo(db).list(status="named") == []
+
+
+def test_awareness_context_tool_returns_the_builder_payload(db, tmp_path):
+    now_ms = int(time.time() * 1000)
+    telemetry_path = tmp_path / "telemetry.db"
+    host_path = tmp_path / "host.db"
+    _seed_telemetry(telemetry_path, now_ms=now_ms)
+    _seed_host(host_path, now_ms=now_ms)
+    service = PatternService(
+        db, telemetry_db_path=telemetry_path, host_db_path=host_path
+    )
+    tools = PatternTools(db, service, timezone="UTC")
+
+    payload = tools.awareness_context(window="1h")
+
+    assert payload["room"]["temp_c"] == 27.1
+    assert payload["data_quality"]["window_hours"] == 1
+
+
+def test_ensure_pattern_jobs_is_idempotent(db):
+    created = ensure_pattern_jobs(db, timezone="UTC")
+
+    assert len(created) == 2
+    jobs = JobRepo(db).list()
+    assert {job.name for job in jobs} == {"Patterns detect", "Patterns daily"}
+    detect = next(job for job in jobs if job.name == "Patterns detect")
+    daily = next(job for job in jobs if job.name == "Patterns daily")
+    assert detect.schedule == "*/5 * * * *"
+    assert daily.schedule == "15 0 * * *"
+    assert detect.idempotency_key == "patterns.detect.v1"
+    assert daily.idempotency_key == "patterns.daily.v1"
+    assert detect.workflow_json["steps"][0]["tool"] == "patterns_detect"
+    assert daily.workflow_json["steps"][0]["tool"] == "patterns_daily"
+    assert detect.next_run is not None
+
+    assert ensure_pattern_jobs(db, timezone="UTC") == []
+    assert len(JobRepo(db).list()) == 2
+
+
+def test_ensure_pattern_jobs_logs_and_continues_on_bad_timezone(db):
+    assert ensure_pattern_jobs(db, timezone="Not/AZone") == []
+    assert JobRepo(db).list() == []

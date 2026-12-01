@@ -18,6 +18,7 @@ import sqlite3
 from typing import Any
 
 from app.agent.prompts import build_system_prompt
+from app.config import get_settings
 from app.db.repositories.base import fetch_one
 from app.db.repositories.entities import EntityRepo
 from app.db.repositories.messages import MessageRepo
@@ -121,6 +122,7 @@ class ContextBuilder:
             tools_enabled=tools_enabled,
             voice_mode=voice_mode,
             tool_names=tool_names,
+            awareness_summary=self._awareness_summary(),
         )
 
         existing_summary = self._summary(conversation_id) if self.conn else None
@@ -309,6 +311,43 @@ class ContextBuilder:
             return None
         summary = (row["summary"] or "").strip()
         return summary or None
+
+    def _awareness_summary(self) -> str:
+        """Build the compact awareness block, never failing a chat turn.
+
+        Awareness is opt-in: with the flag off (the default) this returns an
+        empty string without touching the telemetry sidecars. Any failure in
+        path resolution, a corrupt store, or the builder is logged at debug and
+        treated as "no summary".
+        """
+        if self.conn is None:
+            return ""
+        try:
+            settings = get_settings()
+            if not settings.awareness_enabled:
+                return ""
+            from app.patterns.context import (
+                build_awareness_context,
+                build_prompt_summary,
+            )
+            from app.telemetry.config import resolve_telemetry_paths
+
+            telemetry_path, host_path = resolve_telemetry_paths(
+                settings.db_path,
+                settings.telemetry_db_path or None,
+                settings.host_db_path or None,
+            )
+            context = build_awareness_context(
+                self.conn,
+                telemetry_db_path=telemetry_path,
+                host_db_path=host_path,
+                window_hours=24,
+                timezone=settings.user_tz,
+            )
+            return build_prompt_summary(context)
+        except Exception:
+            logger.debug("awareness summary unavailable", exc_info=True)
+            return ""
 
     def _apply_budget(
         self,
