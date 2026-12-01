@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import sqlite3
@@ -22,7 +23,12 @@ from pathlib import Path
 from typing import Any
 
 from app.telemetry.connection import connect_host_db
-from app.telemetry.host_schema import HOST_SAMPLE_COLUMNS, ensure_host_schema
+from app.telemetry.host_schema import (
+    HOST_ROLLUP_FIELDS,
+    HOST_ROLLUP_STATE_FIELDS,
+    HOST_SAMPLE_COLUMNS,
+    ensure_host_schema,
+)
 
 #: Core database default, matching ``app.config.DEFAULT_DB_PATH``.
 DEFAULT_CORE_DB_PATH = Path("data/potaeto.db")
@@ -42,6 +48,14 @@ _CGROUP_V2_MEMORY = Path("/sys/fs/cgroup/memory.current")
 _CGROUP_V1_MEMORY = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
 
 _EXTRA_JSON_INDEX = HOST_SAMPLE_COLUMNS.index("extra_json")
+
+_ONE_HOUR_MS = 3_600_000
+_ONE_DAY_MS = 86_400_000
+#: Prune at most once an hour; a 60 s sampler would otherwise delete daily.
+_PRUNE_INTERVAL_MS = 3_600_000
+#: Delete in bounded chunks so a prune never holds the writer lock for long.
+_PRUNE_BATCH = 5_000
+_LAST_PRUNE_KEY = "last_prune_ms"
 
 
 @dataclass(frozen=True)
@@ -74,7 +88,12 @@ def _read_float(path: Path) -> float | None:
 
 def _read_int(path: Path) -> int | None:
     value = _read_float(path)
-    return None if value is None else int(value)
+    if value is None or not math.isfinite(value):
+        return None
+    try:
+        return int(value)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _read_cpu_counters() -> tuple[int, int] | None:
@@ -281,16 +300,22 @@ def _read_logind() -> tuple[int | None, float | None]:
             props[key.strip()] = value.strip()
 
     locked = _yes_no(props.get("LockedHint"))
+    idle_hint = _yes_no(props.get("IdleHint"))
     idle_s = None
-    raw_since = props.get("IdleSinceHintMonotonic")
-    if raw_since:
-        try:
-            since_us = int(raw_since)
-        except ValueError:
-            since_us = 0
-        if since_us > 0:
-            elapsed = time.monotonic() - since_us / 1_000_000.0
-            idle_s = round(max(0.0, elapsed), 1)
+    if idle_hint == 0:
+        # IdleHint=no means the session is active right now, regardless of the
+        # (possibly stale) IdleSinceHintMonotonic timestamp.
+        idle_s = 0.0
+    elif idle_hint == 1:
+        raw_since = props.get("IdleSinceHintMonotonic")
+        if raw_since:
+            try:
+                since_us = int(raw_since)
+            except ValueError:
+                since_us = 0
+            if since_us > 0:
+                elapsed = time.monotonic() - since_us / 1_000_000.0
+                idle_s = round(max(0.0, elapsed), 1)
     return locked, idle_s
 
 
@@ -346,13 +371,15 @@ def _read_cgroup_mem_mb() -> float | None:
     return None
 
 
-def collect_host_sample(
-    *, now_ms: int | None = None, state: HostSampleState | None = None
+def _collect_host_sample(
+    *,
+    now_ms: int | None,
+    state: HostSampleState | None,
+    counters: tuple[int, int] | None,
 ) -> dict[str, Any]:
-    """Collect one host sample as a mapping keyed by ``HOST_SAMPLE_COLUMNS``."""
+    """Build one sample from pre-read CPU counters (avoids a second read)."""
     ts_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
 
-    counters = _read_cpu_counters()
     cpu_pct = None
     if state is not None and counters is not None:
         cpu_pct = compute_cpu_pct(
@@ -387,8 +414,22 @@ def collect_host_sample(
     }
 
 
+def collect_host_sample(
+    *, now_ms: int | None = None, state: HostSampleState | None = None
+) -> dict[str, Any]:
+    """Collect one host sample as a mapping keyed by ``HOST_SAMPLE_COLUMNS``."""
+    return _collect_host_sample(
+        now_ms=now_ms, state=state, counters=_read_cpu_counters()
+    )
+
+
 def write_host_sample(conn: sqlite3.Connection, sample: Mapping[str, Any]) -> None:
     """Insert one host sample using the frozen column order and commit."""
+    ts_ms = sample.get("ts_ms")
+    if isinstance(ts_ms, bool) or not isinstance(ts_ms, int) or ts_ms < 0:
+        raise ValueError(
+            f"host sample requires a non-negative integer ts_ms, got {ts_ms!r}"
+        )
     values: list[Any] = [sample.get(column) for column in HOST_SAMPLE_COLUMNS]
     extra = values[_EXTRA_JSON_INDEX]
     if extra is None:
@@ -401,6 +442,191 @@ def write_host_sample(conn: sqlite3.Connection, sample: Mapping[str, Any]) -> No
         f"INSERT INTO host_samples ({columns}) VALUES ({placeholders})", values
     )
     conn.commit()
+
+
+def _bucket_start(ts_ms: int, size_ms: int) -> int:
+    return (ts_ms // size_ms) * size_ms
+
+
+def _closed_buckets(now_ms: int, size_ms: int) -> tuple[int, int]:
+    """Starts of the last two buckets that have fully closed."""
+    current = _bucket_start(now_ms, size_ms)
+    return current - 2 * size_ms, current - size_ms
+
+
+def _last_non_null(rows: list[sqlite3.Row], column: str) -> Any:
+    for row in reversed(rows):
+        if row[column] is not None:
+            return row[column]
+    return None
+
+
+def _insert_rollup(
+    conn: sqlite3.Connection, table: str, values: Mapping[str, Any]
+) -> None:
+    columns = list(values)
+    placeholders = ", ".join("?" for _ in columns)
+    conn.execute(
+        f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({placeholders})",
+        [values[column] for column in columns],
+    )
+
+
+def _rebuild_hourly(conn: sqlite3.Connection, bucket_ms: int) -> int:
+    """Rebuild one ``host_1h`` bucket from raw samples; return rows written."""
+    rows = conn.execute(
+        "SELECT * FROM host_samples WHERE ts_ms >= ? AND ts_ms < ?"
+        " ORDER BY ts_ms",
+        (bucket_ms, bucket_ms + _ONE_HOUR_MS),
+    ).fetchall()
+    conn.execute("DELETE FROM host_1h WHERE bucket_ms = ?", (bucket_ms,))
+    if not rows:
+        return 0
+
+    values: dict[str, Any] = {"bucket_ms": bucket_ms, "n": len(rows)}
+    for field in HOST_ROLLUP_FIELDS:
+        present = [row[field] for row in rows if row[field] is not None]
+        values[f"n_{field}"] = len(present)
+        if present:
+            values[f"{field}_avg"] = sum(present) / len(present)
+            values[f"{field}_min"] = min(present)
+            values[f"{field}_max"] = max(present)
+        else:
+            values[f"{field}_avg"] = None
+            values[f"{field}_min"] = None
+            values[f"{field}_max"] = None
+    for field in HOST_ROLLUP_STATE_FIELDS:
+        values[f"{field}_last"] = _last_non_null(rows, field)
+    _insert_rollup(conn, "host_1h", values)
+    return 1
+
+
+def _rebuild_daily(conn: sqlite3.Connection, bucket_ms: int) -> int:
+    """Rebuild one ``host_1d`` bucket from ``host_1h`` weighted averages."""
+    rows = conn.execute(
+        "SELECT * FROM host_1h WHERE bucket_ms >= ? AND bucket_ms < ?"
+        " ORDER BY bucket_ms",
+        (bucket_ms, bucket_ms + _ONE_DAY_MS),
+    ).fetchall()
+    conn.execute("DELETE FROM host_1d WHERE bucket_ms = ?", (bucket_ms,))
+    if not rows:
+        return 0
+
+    values: dict[str, Any] = {
+        "bucket_ms": bucket_ms,
+        "n": sum(int(row["n"]) for row in rows),
+    }
+    for field in HOST_ROLLUP_FIELDS:
+        count = sum(int(row[f"n_{field}"]) for row in rows)
+        values[f"n_{field}"] = count
+        if not count:
+            values[f"{field}_avg"] = None
+            values[f"{field}_min"] = None
+            values[f"{field}_max"] = None
+            continue
+        weighted = 0.0
+        minima: list[float] = []
+        maxima: list[float] = []
+        for row in rows:
+            n_field = int(row[f"n_{field}"])
+            average = row[f"{field}_avg"]
+            if n_field and average is not None:
+                weighted += float(average) * n_field
+            if row[f"{field}_min"] is not None:
+                minima.append(row[f"{field}_min"])
+            if row[f"{field}_max"] is not None:
+                maxima.append(row[f"{field}_max"])
+        values[f"{field}_avg"] = weighted / count
+        values[f"{field}_min"] = min(minima) if minima else None
+        values[f"{field}_max"] = max(maxima) if maxima else None
+    for field in HOST_ROLLUP_STATE_FIELDS:
+        values[f"{field}_last"] = _last_non_null(rows, f"{field}_last")
+    _insert_rollup(conn, "host_1d", values)
+    return 1
+
+
+def maintain_host_rollups(
+    conn: sqlite3.Connection, *, now_ms: int | None = None
+) -> dict[str, int]:
+    """Rebuild the last two closed 1h buckets and the last two closed 1d ones.
+
+    Rebuilding (delete + insert) rather than appending makes late samples land
+    in the correct bucket, matching the telemetry rollup rules. Returns the
+    number of rollup rows written per table.
+    """
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    counts = {"host_1h": 0, "host_1d": 0}
+    for bucket_ms in _closed_buckets(now, _ONE_HOUR_MS):
+        counts["host_1h"] += _rebuild_hourly(conn, bucket_ms)
+    for bucket_ms in _closed_buckets(now, _ONE_DAY_MS):
+        counts["host_1d"] += _rebuild_daily(conn, bucket_ms)
+    conn.commit()
+    return counts
+
+
+def _delete_before(
+    conn: sqlite3.Connection,
+    table: str,
+    time_column: str,
+    cutoff_ms: int,
+    batch_size: int = _PRUNE_BATCH,
+) -> int:
+    """Delete rows older than ``cutoff_ms`` in bounded batches."""
+    total = 0
+    while True:
+        cursor = conn.execute(
+            f"DELETE FROM {table} WHERE {time_column} < ? AND {time_column} IN ("
+            f"SELECT {time_column} FROM {table} WHERE {time_column} < ?"
+            f" ORDER BY {time_column} LIMIT ?)",
+            (cutoff_ms, cutoff_ms, batch_size),
+        )
+        deleted = cursor.rowcount if cursor.rowcount and cursor.rowcount > 0 else 0
+        total += deleted
+        if deleted < batch_size:
+            return total
+
+
+def prune_host(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int | None = None,
+    raw_days: int = 30,
+    one_h_days: int = 730,
+) -> dict[str, int]:
+    """Apply host retention: raw 30 d, 1h 2 y. Daily rollups are kept forever."""
+    now = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    raw_cutoff = now - raw_days * _ONE_DAY_MS
+    hourly_cutoff = now - one_h_days * _ONE_DAY_MS
+    deleted_raw = _delete_before(conn, "host_samples", "ts_ms", raw_cutoff)
+    deleted_hourly = _delete_before(conn, "host_1h", "bucket_ms", hourly_cutoff)
+    conn.commit()
+    return {"host_samples": deleted_raw, "host_1h": deleted_hourly}
+
+
+def _maybe_prune_host(
+    conn: sqlite3.Connection, *, now_ms: int
+) -> dict[str, int] | None:
+    """Run :func:`prune_host` at most once per hour, tracked in host_meta."""
+    row = conn.execute(
+        "SELECT value FROM host_meta WHERE key = ?", (_LAST_PRUNE_KEY,)
+    ).fetchone()
+    last_prune_ms: int | None = None
+    if row is not None:
+        try:
+            last_prune_ms = int(row[0])
+        except (TypeError, ValueError):
+            last_prune_ms = None
+    if last_prune_ms is not None and now_ms - last_prune_ms < _PRUNE_INTERVAL_MS:
+        return None
+
+    counts = prune_host(conn, now_ms=now_ms)
+    conn.execute(
+        "INSERT INTO host_meta (key, value) VALUES (?, ?)"
+        " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (_LAST_PRUNE_KEY, str(now_ms)),
+    )
+    conn.commit()
+    return counts
 
 
 def load_state(path: Path) -> HostSampleState | None:
@@ -465,11 +691,17 @@ def main(argv: list[str] | None = None) -> int:
         conn = connect_host_db(db_path)
         try:
             ensure_host_schema(conn)
-            sample = collect_host_sample(state=state)
+            # One /proc/stat read feeds both the CPU delta and the saved state.
+            counters = _read_cpu_counters()
+            sample = _collect_host_sample(
+                now_ms=None, state=state, counters=counters
+            )
             write_host_sample(conn, sample)
+            now_ms = int(sample["ts_ms"])
+            maintain_host_rollups(conn, now_ms=now_ms)
+            _maybe_prune_host(conn, now_ms=now_ms)
         finally:
             conn.close()
-        counters = _read_cpu_counters()
         if counters is not None:
             save_state(
                 state_path,

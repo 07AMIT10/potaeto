@@ -186,6 +186,28 @@ Hardening in the unit:
 
 Logs: `journalctl -u potaeto-core -f`.
 
+### Host sampler timer
+
+The host sampler writes one `host.db` row every 60 seconds and must not depend
+on the core process being healthy. Install it under the same account and in the
+same mode as the core (system-wide here; a per-user install is below).
+
+```bash
+sudo cp deploy/potaeto-host.service deploy/potaeto-host.timer /etc/systemd/system/
+sudo systemd-analyze verify /etc/systemd/system/potaeto-host.service /etc/systemd/system/potaeto-host.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now potaeto-host.timer
+```
+
+For a per-user install, copy the same two units to `~/.config/systemd/user/`,
+then run `systemctl --user daemon-reload` and
+`systemctl --user enable --now potaeto-host.timer` as that user.
+
+The timer first fires two minutes after boot and then every 60 seconds. The
+service is `Type=oneshot`; it writes `host.db` beside `potaeto.db` and keeps its
+CPU-delta state in `host-sample.state` in the same directory. Logs:
+`journalctl -u potaeto-host` (add `--user` for the user install).
+
 ## 5. Install Caddy
 
 ```bash

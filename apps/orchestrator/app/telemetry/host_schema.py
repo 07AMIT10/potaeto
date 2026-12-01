@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 
 #: Bumped whenever the DDL or rollup shape changes.
-HOST_SCHEMA_VERSION = 1
+HOST_SCHEMA_VERSION = 2
 
 #: Exact insert column order used by the host sampler.
 HOST_SAMPLE_COLUMNS: tuple[str, ...] = (
@@ -79,7 +79,45 @@ HOST_ROLLUP_FIELDS: tuple[str, ...] = (
     "disk_free_gb",
     "wifi_rssi_dbm",
     "cgroup_mem_mb",
+    "idle_s",
 )
+
+#: Point-in-time state carried as ``<field>_last`` on the rollups.
+HOST_ROLLUP_STATE_FIELDS: tuple[str, ...] = (
+    "battery_state",
+    "ac_online",
+    "lid_open",
+    "session_locked",
+)
+
+_STATE_LAST_TYPES: dict[str, str] = {
+    "battery_state": "TEXT",
+    "ac_online": "INTEGER",
+    "lid_open": "INTEGER",
+    "session_locked": "INTEGER",
+}
+
+
+def _rollup_columns() -> tuple[tuple[str, str], ...]:
+    """Return ``(name, declaration)`` pairs shared by DDL and migration."""
+    columns: list[tuple[str, str]] = [
+        ("bucket_ms", "INTEGER PRIMARY KEY"),
+        ("n", "INTEGER NOT NULL"),
+    ]
+    columns += [
+        (f"n_{field}", "INTEGER NOT NULL DEFAULT 0")
+        for field in HOST_ROLLUP_FIELDS
+    ]
+    columns += [
+        (f"{field}_{agg}", "REAL")
+        for field in HOST_ROLLUP_FIELDS
+        for agg in ("avg", "min", "max")
+    ]
+    columns += [
+        (f"{field}_last", _STATE_LAST_TYPES[field])
+        for field in HOST_ROLLUP_STATE_FIELDS
+    ]
+    return tuple(columns)
 
 
 def _rollup_ddl(table: str) -> str:
@@ -91,24 +129,27 @@ def _rollup_ddl(table: str) -> str:
     state of the host at the end of the bucket (matching ``state_last`` in the
     telemetry rollups).
     """
-    counts = "".join(
-        f"    n_{field} INTEGER NOT NULL DEFAULT 0,\n"
+    lines = [
+        "bucket_ms  INTEGER PRIMARY KEY,   -- UTC epoch ms, floored bucket start",
+        "n          INTEGER NOT NULL,      -- samples in the bucket",
+    ]
+    lines += [
+        f"n_{field} INTEGER NOT NULL DEFAULT 0," for field in HOST_ROLLUP_FIELDS
+    ]
+    lines += [
+        f"{field}_avg REAL, {field}_min REAL, {field}_max REAL,"
         for field in HOST_ROLLUP_FIELDS
-    )
-    aggregates = "".join(
-        f"    {field}_avg REAL, {field}_min REAL, {field}_max REAL,\n"
-        for field in HOST_ROLLUP_FIELDS
-    )
-    return f"""
-CREATE TABLE IF NOT EXISTS {table} (
-    bucket_ms  INTEGER PRIMARY KEY,          -- UTC epoch ms, floored bucket start
-    n          INTEGER NOT NULL,             -- samples in the bucket
-{counts}{aggregates}    battery_state_last TEXT,
-    ac_online_last INTEGER,
-    lid_open_last INTEGER,
-    session_locked_last INTEGER
-) WITHOUT ROWID
-"""
+    ]
+    last_columns = [
+        f"{field}_last {_STATE_LAST_TYPES[field]}"
+        for field in HOST_ROLLUP_STATE_FIELDS
+    ]
+    lines += [
+        f"{column}," if index < len(last_columns) - 1 else column
+        for index, column in enumerate(last_columns)
+    ]
+    body = "\n".join(f"    {line}" for line in lines)
+    return f"CREATE TABLE IF NOT EXISTS {table} (\n{body}\n) WITHOUT ROWID\n"
 
 
 _ROLLUP_TABLES = ("host_1h", "host_1d")
@@ -125,6 +166,27 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value
 """
 
 
+def _ensure_rollup_columns(conn: sqlite3.Connection) -> None:
+    """Add rollup columns that a database created by an older build lacks.
+
+    ``CREATE TABLE IF NOT EXISTS`` never alters an existing table, so a
+    ``host.db`` written before a rollup field was added would otherwise miss
+    that field forever. New rollup fields are always nullable or defaulted, so
+    ``ALTER TABLE ... ADD COLUMN`` is safe and keeps the upgrade in place.
+    """
+    for table in _ROLLUP_TABLES:
+        existing = {
+            row[1] for row in conn.execute(f"PRAGMA table_info({table})")
+        }
+        for name, declaration in _rollup_columns():
+            if name in existing or name in ("bucket_ms", "n"):
+                continue
+            conn.execute(
+                f"ALTER TABLE {table} ADD COLUMN {name} {declaration}"
+            )
+            existing.add(name)
+
+
 def ensure_host_schema(conn: sqlite3.Connection) -> None:
     """Create host tables if missing and record the version.
 
@@ -138,6 +200,7 @@ def ensure_host_schema(conn: sqlite3.Connection) -> None:
     try:
         for statement in _DDL_STATEMENTS:
             conn.execute(statement)
+        _ensure_rollup_columns(conn)
         conn.execute(_UPSERT_SCHEMA_VERSION, (str(HOST_SCHEMA_VERSION),))
     except BaseException:
         if owns_transaction:
