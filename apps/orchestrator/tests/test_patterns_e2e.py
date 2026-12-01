@@ -24,6 +24,7 @@ gate.
 from __future__ import annotations
 
 import json
+import math
 import time
 from datetime import UTC, datetime
 
@@ -68,6 +69,12 @@ LIGHT_BASELINE = 0.0
 LIGHT_DURING = 80.0
 SOUND_BASELINE = 12.0
 SOUND_DURING = 25.0
+
+#: Secondary climate step: the room cools 0.7 C at lights-off and holds until
+#: 09:00. The daily drift on the other climate metrics keeps them realistic
+#: (not pinned) without crossing their own change-point thresholds.
+CLIMATE_DROP_C = 0.7
+CLIMATE_RETURN_MINUTE = 9 * 60
 
 PATTERN_FIELDS = {
     "id",
@@ -191,13 +198,76 @@ def _add_day(path, day_index: int) -> None:
     conn.close()
 
 
+def _climate_row(day_start_ms: int, minute: int) -> tuple[object, ...]:
+    """One continuous minute with realistic climate and the overnight drop.
+
+    Temp/hum/press follow small daily sinusoids so they are not pinned at a
+    constant. At 21:10 (lights-off) the temperature steps down 0.7 C and holds
+    until 09:00 the next morning, so the temp run is still beyond its baseline
+    when the light run has finished. The drop is well above the 0.5 C temp
+    spec even with the drift's MAD, so it is detected every night.
+    """
+    phase = 2 * math.pi * minute / 1440
+    temp = 27.0 + 0.1 * math.sin(phase)
+    hum = 50.0 + 2.0 * math.sin(phase + 0.7)
+    press = 1013.0 + 1.2 * math.sin(phase + 1.3)
+    if minute < CLIMATE_RETURN_MINUTE or minute >= END_MINUTE:
+        temp -= CLIMATE_DROP_C
+    if ONSET_MINUTE <= minute < END_MINUTE:
+        light, sound = LIGHT_DURING, SOUND_DURING
+    else:
+        light, sound = LIGHT_BASELINE, SOUND_BASELINE
+    return _room_row(
+        day_start_ms + minute * MINUTE_MS,
+        light=light,
+        sound=sound,
+        temp=temp,
+        hum=hum,
+        press=press,
+    )
+
+
+def _seed_climate_day(conn, day_start_ms: int) -> None:
+    """Seed one continuous 24-hour day with the realistic climate profile."""
+    conn.executemany(
+        _ROOM_INSERT,
+        [_climate_row(day_start_ms, minute) for minute in range(24 * 60)],
+    )
+    conn.commit()
+
+
+def _seed_climate(path, *, days: int = SEED_DAYS, extra_minutes: int = 0) -> None:
+    """Seed ``days`` climate days plus ``extra_minutes`` of the following day."""
+    conn = connect_telemetry_db(path)
+    ensure_telemetry_schema(conn)
+    for day_index in range(days):
+        _seed_climate_day(conn, _day_start_ms(day_index))
+    if extra_minutes:
+        conn.executemany(
+            _ROOM_INSERT,
+            [
+                _climate_row(_day_start_ms(days), minute)
+                for minute in range(extra_minutes)
+            ],
+        )
+        conn.commit()
+    conn.close()
+
+
+def _add_climate_day(path, day_index: int) -> None:
+    """Append one more continuous climate day to an already seeded store."""
+    conn = connect_telemetry_db(path)
+    _seed_climate_day(conn, _day_start_ms(day_index))
+    conn.close()
+
+
 def _ensure_host_store(path) -> None:
     conn = connect_host_db(path)
     ensure_host_schema(conn)
     conn.close()
 
 
-def _prepare_flow(tmp_path):
+def _prepare_flow(tmp_path, *, climate: bool = False, extra_minutes: int = 0):
     """Build isolated app/telemetry/host stores with a continuous 14-day seed."""
     app_db_path = tmp_path / "app.db"
     conn = connect_db(app_db_path)
@@ -206,7 +276,10 @@ def _prepare_flow(tmp_path):
     telemetry_path = tmp_path / "telemetry.db"
     host_path = tmp_path / "host.db"
     _ensure_host_store(host_path)
-    _seed_continuous(telemetry_path, days=SEED_DAYS)
+    if climate:
+        _seed_climate(telemetry_path, days=SEED_DAYS, extra_minutes=extra_minutes)
+    else:
+        _seed_continuous(telemetry_path, days=SEED_DAYS)
     service = PatternService(
         conn,
         telemetry_db_path=telemetry_path,
@@ -381,6 +454,131 @@ def test_continuous_evening_light_end_to_end(tmp_path):
         )
         is None
     )
+    conn.close()
+
+
+def test_climate_drop_does_not_open_the_light_episode(tmp_path):
+    """A 0.7 C overnight drop is a secondary run, not the episode's terminus.
+
+    This is the production shape the constant-climate seed could not reach:
+    every evening the room cools at lights-off and holds until morning, so the
+    temp run is still beyond its baseline when the light run ends and is then
+    truncated by the climate cap. The episode must still be closed (its primary
+    run ended), must still cluster, and must still notify.
+    """
+    conn, service, telemetry_path, _host_path, _app_db_path = _prepare_flow(
+        tmp_path, climate=True, extra_minutes=12 * 60
+    )
+
+    # 1. Fourteen continuous evenings plus the next morning through the
+    #    analysis instant. The extra morning is what keeps the last episode's
+    #    trailing window from looking like a gap.
+    first = service.run_detection(now_ms=NOW_MS, notify=False)
+    assert first["candidates"] == 1
+
+    light_rows = conn.execute(
+        "SELECT start_ms, end_ms, ended, truncated, signals_json"
+        " FROM episodes WHERE kind = 'light_step' ORDER BY start_ms"
+    ).fetchall()
+    assert len(light_rows) == SEED_DAYS
+    assert [row["start_ms"] for row in light_rows] == [
+        _onset_ms(day) for day in range(SEED_DAYS)
+    ]
+    assert all(row["ended"] == 1 for row in light_rows)
+    assert all(row["truncated"] == 0 for row in light_rows)
+    for row in light_rows:
+        signals = json.loads(row["signals_json"])
+        assert signals["light"]["delta"] > 0
+        # The secondary temp step merged in, is downward, and holding
+        # overnight makes it the truncated/open one that used to poison
+        # ``all(run.ended)``.
+        assert "temp" in signals
+        assert signals["temp"]["delta"] < 0
+        assert signals["temp"]["end_ms"] > signals["light"]["end_ms"]
+
+    candidates = service.candidates()
+    assert len(candidates) == 1  # no 0-candidate regression
+    candidate = candidates[0]
+    assert candidate.kind == "light_step"
+    assert candidate.occurrence_count >= SEED_DAYS
+    assert candidate.occurrence_count == SEED_DAYS
+    assert candidate.first_seen_ms < candidate.last_seen_ms
+    assert service.name_pattern(candidate.id, "evening lights").status == "named"
+
+    # 2. Day 15 is another full continuous day. At 20:00 the light run is open:
+    #    one row, no note, no sync change.
+    _add_climate_day(telemetry_path, SEED_DAYS)
+    day15 = _day_start_ms(SEED_DAYS)
+    open_start = _onset_ms(SEED_DAYS)
+    opened = service.run_detection(now_ms=day15 + 20 * 60 * MINUTE_MS, notify=True)
+    assert opened["notified"] == 0
+    rows = conn.execute(
+        "SELECT ended, truncated, notified_at FROM episodes WHERE start_ms = ?",
+        (open_start,),
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["ended"] == 0
+    assert rows[0]["truncated"] == 0
+    assert rows[0]["notified_at"] is None
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM sync_changes").fetchone()[0] == 0
+
+    # 3. At 21:15 the light run has ended, and the primary-run fix keeps the
+    #    episode closed even though the temp run is still open. The temp run
+    #    is only five minutes old, below its 10-minute spec minimum, so it is
+    #    not in the episode yet and carries no note: the note waits for the
+    #    next scan rather than being poisoned by the secondary.
+    at_2115 = service.run_detection(
+        now_ms=day15 + 21 * 60 * MINUTE_MS + 15 * MINUTE_MS, notify=True
+    )
+    assert at_2115["notified"] == 0
+    ended_row = conn.execute(
+        "SELECT ended, truncated FROM episodes WHERE start_ms = ?",
+        (open_start,),
+    ).fetchone()
+    assert ended_row["ended"] == 1
+    assert ended_row["truncated"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+
+    # 4. The next scan (21:20) is still inside the 15-minute recency gate from
+    #    the 21:10 lights-off, and the temp run now meets its minimum, so the
+    #    complete multi-signal episode matches and exactly one note lands.
+    closed = service.run_detection(
+        now_ms=day15 + 21 * 60 * MINUTE_MS + 20 * MINUTE_MS, notify=True
+    )
+    assert closed["notified"] == 1
+
+    messages = conn.execute("SELECT role, channel, content FROM messages").fetchall()
+    assert len(messages) == 1
+    message = messages[0]
+    assert message["role"] == "assistant"
+    assert message["channel"] == "proactive"
+    assert "evening lights" in message["content"]
+    assert "lights on 90 min" in message["content"]
+    assert "fan noise up" in message["content"]
+    assert "cooler" in message["content"]
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM sync_changes WHERE entity_type = 'message'"
+        ).fetchone()[0]
+        == 1
+    )
+    notified_row = conn.execute(
+        "SELECT ended, notified_at FROM episodes WHERE start_ms = ?",
+        (open_start,),
+    ).fetchone()
+    assert notified_row["ended"] == 1
+    assert notified_row["notified_at"] is not None
+
+    # 5. Next day at 19:00 with no new episode: no backlog note.
+    next_day_now = _day_start_ms(SEED_DAYS + 1) + 19 * 60 * MINUTE_MS
+    backlog = service.run_detection(now_ms=next_day_now, notify=True)
+    assert backlog["notified"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
+    notified = conn.execute(
+        "SELECT start_ms FROM episodes WHERE notified_at IS NOT NULL"
+    ).fetchall()
+    assert [row[0] for row in notified] == [open_start]
     conn.close()
 
 
