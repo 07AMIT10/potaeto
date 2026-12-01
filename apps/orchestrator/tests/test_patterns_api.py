@@ -22,7 +22,8 @@ class _RecordingNotifier:
     def __init__(self) -> None:
         self.episode_ids: list[str] = []
 
-    def notify(self, pattern, episode):
+    def notify(self, pattern, episode, now=None):
+        del now
         self.episode_ids.append(episode.id)
         return object()
 

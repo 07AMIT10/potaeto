@@ -660,8 +660,21 @@ class PatternService:
             unique.setdefault(episode.id, (pattern, episode))
 
         claimed_at = _iso_utc(now_ms)
+        # Gates and the claim both describe the analysis instant, not the
+        # wall-clock instant the run happens to execute at. This keeps a
+        # scheduled run deterministic when a caller passes an explicit
+        # ``now_ms`` (and stops a 21:00 note from being suppressed because the
+        # worker happened to run at 22:05).
+        moment = datetime.fromtimestamp(now_ms / 1000, tz=UTC)
         notified = 0
-        for pattern, episode in unique.values():
+        # Newest first: one run can match many historical occurrences (first
+        # boot, a telemetry backfill, or a long outage), and the one-note-per-
+        # pattern-per-day gate means only the first is announced. Announce the
+        # most recent occurrence, not the oldest one in the backlog.
+        ordered = sorted(
+            unique.values(), key=lambda item: item[1].start_ms, reverse=True
+        )
+        for pattern, episode in ordered:
             if episode.status == "rejected":
                 continue
             if not should_notify(
@@ -671,7 +684,7 @@ class PatternService:
             if not self._claim_notification(episode.id, claimed_at):
                 continue
             try:
-                message = notifier.notify(pattern, episode)
+                message = notifier.notify(pattern, episode, now=moment)
             except Exception:
                 self._release_notification(episode.id, claimed_at)
                 raise
