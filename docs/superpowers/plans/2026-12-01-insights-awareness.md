@@ -813,14 +813,18 @@ git commit -m "feat(client): add patterns and awareness API methods"
 // src/components/patterns/CandidateCard.test.tsx
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import type { PatternCandidate } from '@/lib/core/types';
 import { CandidateCard } from './CandidateCard';
 
-const candidate = {
-  id: 'p1', scope: 'room', kind: 'light_step', status: 'candidate',
-  name: null, confidence: 0.7, occurrenceCount: 6,
+const candidate: PatternCandidate = {
+  id: 'p1', name: null, scope: 'room', kind: 'light_step', status: 'candidate',
+  confidence: 0.7, occurrenceCount: 6,
+  firstSeenMs: 1_800_000_000_000, lastSeenMs: 1_800_000_000_000,
+  nextExpectedMs: null,
   summary: 'Light rises around 19:40 on 11 of 14 days, stays on ~90 min',
-  lastSeen: '2026-11-30T19:42:00Z',
-  signature: { timeOfDay: '19:40', durationMin: 90, strength: 'strong' },
+  signature: { version: 1, variants: [] },
+  schedule: { timezone: 'UTC' },
+  createdBy: 'system', notes: null, updatedAt: null, strength: 'strong',
 };
 
 describe('CandidateCard', () => {
