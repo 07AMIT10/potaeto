@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import time
 from contextlib import suppress
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app import main as main_module
@@ -273,3 +275,123 @@ async def test_maintenance_loop_logs_failures_and_keeps_running(
     assert any(
         "telemetry maintenance" in record.getMessage() for record in caplog.records
     )
+
+
+# -- history source selection ----------------------------------------------
+
+HISTORY_URL = "/v1/hardware/telemetry/history"
+
+
+def _history_client(tmp_path: Path, *, source: str) -> tuple[TestClient, dict]:
+    """Build a file-backed app whose history source is ``source``.
+
+    The core DB, telemetry store, and host store all live under ``tmp_path`` so
+    the history read opens a real read-only connection.
+    """
+    from app.auth.pairing import PairingService
+    from app.db.repositories.users import UserRepo
+
+    app = create_app(
+        Settings(
+            db_path=tmp_path / "potaeto.db",
+            telemetry_db_path=tmp_path / "telemetry.db",
+            host_db_path=tmp_path / "host.db",
+            telemetry_source=source,
+            cookie_secure=False,
+        )
+    )
+    UserRepo(app.state.db).create("history-user", user_id="history-user")
+    service = PairingService(app.state.db)
+    token = service.exchange(service.create_code("history-user"), "history-device").token
+    return app, {"Authorization": f"Bearer {token}"}
+
+
+def _seed_rollup(app, now_s: float, *, temp_c: float) -> None:
+    """Write one minute of samples and roll them into ``telemetry_1m``."""
+    from app.telemetry.rollups import rebuild_rollup
+
+    base_ms = int((now_s - 3600) * 1000) // 60_000 * 60_000
+    conn = app.state.telemetry_conn
+    conn.executemany(
+        "INSERT INTO sensor_samples "
+        "(ts_ms, source, temp_c, quality, extra_json) VALUES (?, 'usb', ?, 0, '{}')",
+        [(base_ms + sample * 1000, temp_c) for sample in range(60)],
+    )
+    conn.commit()
+    rebuild_rollup(conn, "1m", since_ms=base_ms, until_ms=base_ms + 60_000)
+
+
+def _seed_legacy(app, now_s: float, *, temp_c: float) -> None:
+    """Write one legacy ``serial_events`` telemetry row."""
+    app.state.db.execute(
+        "INSERT INTO serial_events (event_type, payload_json, created_at) "
+        "VALUES ('telemetry', ?, ?)",
+        (f'{{"temp": {temp_c}}}', now_s - 5),
+    )
+    app.state.db.commit()
+
+
+def test_history_uses_legacy_source_from_settings(tmp_path, monkeypatch):
+    """``Settings(telemetry_source="legacy")`` reads ``serial_events``.
+
+    The environment says ``new`` on purpose: the app's settings must win, or a
+    test/dev run could not describe its own source.
+    """
+    monkeypatch.setenv("POTAETO_TELEMETRY_SOURCE", "new")
+    app, headers = _history_client(tmp_path, source="legacy")
+    now = time.time()
+    _seed_rollup(app, now, temp_c=99.0)
+    _seed_legacy(app, now, temp_c=22.5)
+
+    try:
+        with TestClient(app) as client:
+            body = client.get(
+                HISTORY_URL,
+                params={
+                    "since": now - 86400,
+                    "until": now,
+                    "fields": "temp",
+                    "bucket": 60,
+                },
+                headers=headers,
+            ).json()
+    finally:
+        if app.state.telemetry_conn is not None:
+            app.state.telemetry_conn.close()
+        app.state.db.close()
+
+    temps = [point["values"]["temp"] for point in body["points"]]
+    assert temps and all(temp == pytest.approx(22.5) for temp in temps)
+
+
+def test_history_uses_rollups_from_settings(tmp_path, monkeypatch):
+    """``Settings(telemetry_source="new")`` reads the seeded ``telemetry_1m``.
+
+    The environment says ``legacy`` on purpose: the rollup store wins because
+    the app setting says so, and the decoy ``serial_events`` row is ignored.
+    """
+    monkeypatch.setenv("POTAETO_TELEMETRY_SOURCE", "legacy")
+    app, headers = _history_client(tmp_path, source="new")
+    now = time.time()
+    _seed_rollup(app, now, temp_c=99.0)
+    _seed_legacy(app, now, temp_c=22.5)
+
+    try:
+        with TestClient(app) as client:
+            body = client.get(
+                HISTORY_URL,
+                params={
+                    "since": now - 86400,
+                    "until": now,
+                    "fields": "temp",
+                    "bucket": 60,
+                },
+                headers=headers,
+            ).json()
+    finally:
+        if app.state.telemetry_conn is not None:
+            app.state.telemetry_conn.close()
+        app.state.db.close()
+
+    temps = [point["values"]["temp"] for point in body["points"]]
+    assert temps == [pytest.approx(99.0)]

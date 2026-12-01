@@ -261,11 +261,18 @@ def _history_source(request: Request) -> tuple[str | None, bool]:
     """Return the telemetry database path and whether rollups should be read.
 
     Rollups need a configured path (Task 9 wires ``Settings.telemetry_db_path``
-    onto ``app.state``) and are disabled when an operator pins the legacy
-    ``serial_events`` reader through ``POTAETO_TELEMETRY_SOURCE=legacy``.
+    onto ``app.state``) and are disabled when the app is configured for the
+    legacy ``serial_events`` reader. The app's settings win when present, so a
+    test or one-off run that builds a ``Settings`` object describes the source
+    truthfully; the environment variable is the fallback for a request whose
+    app carries no settings (and matches what ``get_settings`` reads).
     """
     path = getattr(request.app.state, "telemetry_db_path", None)
-    mode = os.environ.get(TELEMETRY_SOURCE_ENV, "new").strip().lower()
+    settings = getattr(request.app.state, "settings", None)
+    mode = getattr(settings, "telemetry_source", "") or os.environ.get(
+        TELEMETRY_SOURCE_ENV, "new"
+    )
+    mode = str(mode).strip().lower()
     return (
         str(path) if path is not None else None,
         path is not None and mode != TELEMETRY_SOURCE_LEGACY,

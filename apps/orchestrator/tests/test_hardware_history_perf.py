@@ -43,13 +43,23 @@ def file_app(tmp_path):
     The shared ``client`` fixture is in-memory: a second connection cannot see
     that database, so the endpoint intentionally falls back to the shared
     handle there. Long reads in production are always file-backed.
+
+    These are legacy-read regression tests (they seed ``serial_events`` and spy
+    on the legacy fetch helper), so the app pins the legacy source; the rollup
+    reader is covered by ``test_telemetry_history_rollup.py``.
     """
     from app.auth.pairing import PairingService
     from app.config import Settings
     from app.db.repositories.users import UserRepo
     from app.main import create_app
 
-    app = create_app(Settings(db_path=str(tmp_path / "core.db"), cookie_secure=False))
+    app = create_app(
+        Settings(
+            db_path=str(tmp_path / "core.db"),
+            cookie_secure=False,
+            telemetry_source="legacy",
+        )
+    )
     db = app.state.db
     UserRepo(db).create("perf-user", user_id="perf-user")
     service = PairingService(db)

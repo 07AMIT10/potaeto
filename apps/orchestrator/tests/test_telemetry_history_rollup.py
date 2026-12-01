@@ -208,8 +208,18 @@ def test_endpoint_keeps_long_windows_longer_than_raw_retention(rollup_app, monke
 
 
 def test_endpoint_falls_back_to_legacy_on_request(rollup_app, monkeypatch):
-    """``POTAETO_TELEMETRY_SOURCE=legacy`` keeps the old serial_events read."""
+    """An app configured for the legacy source keeps the old serial_events read.
+
+    ``Settings.telemetry_source`` is the app's own switch; the environment is
+    mirrored here because ``get_settings`` derives the setting from it in a
+    real deployment.
+    """
+    import dataclasses
+
     client, headers, _base = rollup_app
+    client.app.state.settings = dataclasses.replace(
+        client.app.state.settings, telemetry_source="legacy"
+    )
     monkeypatch.setenv("POTAETO_TELEMETRY_SOURCE", "legacy")
 
     now = time.time()

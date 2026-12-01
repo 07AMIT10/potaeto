@@ -202,10 +202,13 @@ def test_scenario_4_backup_restore_drill(clean_db):
             [str(backup_script), "--db", db_path, "--dest", str(backup_dir), "--no-memory-git"]
         )
 
-        # Locate generated backup file
-        backups = list((backup_dir / "daily").glob("*.db.gz"))
-        assert len(backups) >= 1, "Backup archive should be created"
-        target_backup = str(backups[0])
+        # Locate the generated core backup. telemetry.db/host.db archives may
+        # share the directory (backup.sh covers all three stores), so select by
+        # the core database's own prefix instead of taking the first match.
+        backups = sorted((backup_dir / "daily").glob("*.db.gz"))
+        core_backups = [path for path in backups if path.name.startswith("potaeto-")]
+        assert core_backups, "Backup archive should be created for the core database"
+        target_backup = str(core_backups[0])
 
         # 2. Run dry-run restore validation
         subprocess.check_call([str(restore_script), "--backup", target_backup, "--dry-run"])
