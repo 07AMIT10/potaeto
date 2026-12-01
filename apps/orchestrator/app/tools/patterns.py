@@ -20,7 +20,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from datetime import time as clock_time
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 from app.db.repositories.patterns import (
     Episode,
@@ -28,6 +28,7 @@ from app.db.repositories.patterns import (
     Pattern,
     PatternRepo,
 )
+from app.patterns.common import signal_delta, zone_or_utc
 from app.patterns.context import build_awareness_context
 from app.patterns.detect import EpisodeDraft
 from app.patterns.match import score_episode
@@ -55,10 +56,7 @@ _CLOCK_RANGE = re.compile(
 
 
 def _zone(name: str | None) -> ZoneInfo:
-    try:
-        return ZoneInfo(name or "UTC")
-    except (ZoneInfoNotFoundError, ValueError):
-        return ZoneInfo("UTC")
+    return zone_or_utc(name)
 
 
 def _error(reason: str, **extra: Any) -> dict[str, Any]:
@@ -120,22 +118,6 @@ def _window_bounds(
     return now_ms - DEFAULT_NAMING_WINDOW_HOURS * HOUR_MS, now_ms
 
 
-def _signal_delta(payload: dict[str, Any]) -> float:
-    delta = payload.get("delta")
-    if delta is not None:
-        try:
-            return float(delta)
-        except (TypeError, ValueError):
-            return 0.0
-    before, during = payload.get("before"), payload.get("during")
-    if before is not None and during is not None:
-        try:
-            return float(during) - float(before)
-        except (TypeError, ValueError):
-            return 0.0
-    return 0.0
-
-
 def _draft_from_episode(episode: Episode) -> EpisodeDraft:
     """Convert a stored episode into the matcher's pure draft shape."""
     return EpisodeDraft(
@@ -167,7 +149,7 @@ def _signature_from_episode(
     offset_metrics: list[tuple[float, str, dict[str, Any]]] = []
     for metric, raw in (episode.signals_json or {}).items():
         payload = raw if isinstance(raw, dict) else {}
-        delta = _signal_delta(payload)
+        delta = signal_delta(payload) or 0.0
         start = payload.get("start_ms", episode.start_ms)
         end = payload.get("end_ms", episode.end_ms)
         try:
@@ -274,6 +256,24 @@ class PatternTools:
                 episode_id=best.id,
                 quality=best.quality,
             )
+
+        if best.pattern_id:
+            linked = self.patterns.get(best.pattern_id)
+            if linked is not None and linked.status == "named":
+                local_start = datetime.fromtimestamp(
+                    best.start_ms / 1000, tz=self.zone
+                )
+                return {
+                    "ok": True,
+                    "pattern_id": linked.id,
+                    "created": False,
+                    "episode_id": best.id,
+                    "name": linked.name,
+                    "message": (
+                        f"That episode is already part of '{linked.name or linked.kind}'"
+                        f" ({local_start:%H:%M}); I left the pattern as it was."
+                    ),
+                }
 
         draft = _draft_from_episode(best)
         matched = self._best_candidate(draft)

@@ -88,33 +88,96 @@ def test_notify_appends_message_and_sync_change(db):
     assert MessageRepo(db).list(conversation_id)[0].id == message.id
 
 
-def test_daily_cap_and_quiet_hours(db):
-    pattern = _pattern(db, confidence=0.7)
+def test_one_note_per_pattern_per_local_day(db):
+    pattern = _pattern(db, name="cleaner")
+    other_pattern = _pattern(db, name="fan")
     notifier = ProactiveNotifier(db, user_id="u1", timezone="UTC")
     now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
-    for i in range(3):
+
+    first = _episode(db, pattern, suffix="cleaner-1")
+    assert notifier.notify(pattern, first, now=now) is not None
+
+    second = _episode(
+        db, pattern, start_ms=1_800_000_000_000 + HOUR_MS, suffix="cleaner-2"
+    )
+    assert notifier.notify(pattern, second, now=now) is None
+
+    other = _episode(
+        db,
+        other_pattern,
+        start_ms=1_800_000_000_000 + 2 * HOUR_MS,
+        suffix="fan-1",
+    )
+    assert notifier.notify(other_pattern, other, now=now) is not None
+
+
+def test_global_daily_cap_counts_distinct_patterns(db):
+    notifier = ProactiveNotifier(db, user_id="u1", timezone="UTC")
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+
+    sent = []
+    for index in range(3):
+        pattern = _pattern(db, name=f"pattern-{index}")
         episode = _episode(
             db,
             pattern,
-            start_ms=1_800_000_000_000 + i * HOUR_MS,
-            suffix=f"e{i}",
+            start_ms=1_800_000_000_000 + index * HOUR_MS,
+            suffix=f"global-{index}",
         )
-        assert notifier.notify(pattern, episode, now=now) is not None
+        sent.append(notifier.notify(pattern, episode, now=now))
+    assert all(message is not None for message in sent)
+
+    fourth_pattern = _pattern(db, name="pattern-3")
     fourth = _episode(
         db,
-        pattern,
+        fourth_pattern,
         start_ms=1_800_000_000_000 + 4 * HOUR_MS,
-        suffix="e3",
+        suffix="global-3",
     )
-    assert notifier.notify(pattern, fourth, now=now) is None
+    assert notifier.notify(fourth_pattern, fourth, now=now) is None
+
+
+def test_quiet_hours_suppress_a_note(db):
+    pattern = _pattern(db, confidence=0.7)
+    notifier = ProactiveNotifier(db, user_id="u1", timezone="UTC")
     quiet = datetime(2026, 12, 1, 23, 30, tzinfo=UTC)
-    fifth = _episode(
-        db,
-        pattern,
-        start_ms=1_800_000_000_000 + 5 * HOUR_MS,
-        suffix="e4",
+
+    episode = _episode(db, pattern, suffix="quiet")
+
+    assert notifier.notify(pattern, episode, now=quiet) is None
+
+
+def test_service_claim_does_not_consume_its_own_daily_cap(db, monkeypatch):
+    """The service claims ``notified_at`` before notify; that claim is not a note."""
+    from app.patterns.service import PatternService
+
+    service = PatternService(db, timezone="UTC")
+    notifier = ProactiveNotifier(
+        db, user_id="u1", timezone="UTC", quiet_hours=("00:00", "00:00")
     )
-    assert notifier.notify(pattern, fifth, now=quiet) is None
+    monkeypatch.setattr(service, "_build_notifier", lambda: notifier)
+    matches = []
+    for index in range(3):
+        pattern = _pattern(db, name=f"service-{index}")
+        episode = _episode(
+            db,
+            pattern,
+            start_ms=1_800_000_000_000 + index * HOUR_MS,
+            suffix=f"service-{index}",
+        )
+        matches.append((pattern, episode))
+
+    sent = service._notify(
+        matches, now_ms=int(datetime.now(UTC).timestamp() * 1000)
+    )
+
+    assert sent == 3
+    assert (
+        db.execute(
+            "SELECT COUNT(*) FROM sync_changes WHERE entity_type='message'"
+        ).fetchone()[0]
+        == 3
+    )
 
 
 def test_message_uses_hedged_phrasing_and_signal_details(db):

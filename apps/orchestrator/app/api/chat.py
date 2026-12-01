@@ -80,6 +80,11 @@ def _resolve_loop(request: Request) -> AgentLoop:
             # Movement is silent unless asked: only interactive chat turns
             # advertise its read-only tools.
             include_movement=True,
+            # Awareness tools point at the stores this app actually opened, not
+            # paths re-derived from settings (an in-memory test app or a custom
+            # create_app(settings) run may differ).
+            telemetry_db_path=getattr(state, "telemetry_db_path", None),
+            host_db_path=getattr(state, "host_db_path", None),
         )
     except LookupError as exc:
         raise HTTPException(status_code=503, detail="no provider configured") from exc

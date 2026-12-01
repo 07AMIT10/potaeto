@@ -122,10 +122,11 @@ def choices_from_state(state: Any) -> list[ProviderChoice]:
     if choices:
         return list(choices)
     registry = getattr(state, "providers", None)
-    names = registry.names() if registry is not None else []
+    if registry is None:
+        return []
     return [
         ProviderChoice(registry.get(name))
-        for name in names
+        for name in registry.names()
         if registry.get(name) is not None
     ]
 
@@ -149,9 +150,9 @@ def build_agent_loop(
     agents keep the default so movement tools never reach scheduled work.
 
     When awareness is enabled the loop is given a registry built with the
-    resolved telemetry/host paths, so a chat turn can call ``pattern_name`` and
-    ``awareness_context``. Explicit paths win over the settings-derived default;
-    with awareness off the historical lazy registry path is unchanged.
+    supplied telemetry/host paths, so a chat turn can call ``pattern_name`` and
+    ``awareness_context``. Callers pass the app-state paths they actually
+    opened; with awareness off the historical lazy registry path is unchanged.
     """
     if not choices:
         raise LookupError("no provider configured")
@@ -165,14 +166,6 @@ def build_agent_loop(
     )
     tools: ToolRegistry | None = None
     if resolved.awareness_enabled:
-        if telemetry_db_path is None and host_db_path is None:
-            from app.telemetry.config import resolve_telemetry_paths
-
-            telemetry_db_path, host_db_path = resolve_telemetry_paths(
-                resolved.db_path,
-                resolved.telemetry_db_path or None,
-                resolved.host_db_path or None,
-            )
         tools = build_tool_registry(
             db,
             memory_scope=resolved.memory_scope,

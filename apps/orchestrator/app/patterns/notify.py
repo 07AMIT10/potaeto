@@ -18,7 +18,7 @@ import sqlite3
 from dataclasses import asdict
 from datetime import UTC, date, datetime, time
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 from app.db.constants import LOCAL_USER_ID, PRIMARY_ENTITY_ID
 from app.db.repositories.conversations import ConversationRepo
@@ -30,6 +30,7 @@ from app.db.repositories.patterns import (
     PatternRepo,
 )
 from app.db.repositories.sync import SyncRepo
+from app.patterns.common import signal_delta, zone_or_utc
 from app.patterns.match import should_notify
 
 logger = logging.getLogger(__name__)
@@ -46,11 +47,10 @@ MAX_SIGNAL_PHRASES = 3
 
 
 def _zone(name: str | None) -> ZoneInfo:
-    try:
-        return ZoneInfo(name or "UTC")
-    except (ZoneInfoNotFoundError, ValueError):
+    zone = zone_or_utc(name)
+    if name and zone.key != name:
         logger.warning("proactive notes: unknown timezone %r, using UTC", name)
-        return ZoneInfo("UTC")
+    return zone
 
 
 def _as_utc(value: datetime | None) -> datetime:
@@ -99,22 +99,6 @@ def _in_quiet_hours(local: datetime, window: tuple[int, int] | None) -> bool:
     return minute >= start or minute < end
 
 
-def _signal_delta(payload: dict[str, Any]) -> float | None:
-    delta = payload.get("delta")
-    if delta is not None:
-        try:
-            return float(delta)
-        except (TypeError, ValueError):
-            return None
-    before, during = payload.get("before"), payload.get("during")
-    if before is not None and during is not None:
-        try:
-            return float(during) - float(before)
-        except (TypeError, ValueError):
-            return None
-    return None
-
-
 def _signal_minutes(
     payload: dict[str, Any], episode: Episode
 ) -> int | None:
@@ -135,7 +119,7 @@ def _signal_phrases(episode: Episode) -> list[str]:
     phrases: list[tuple[float, str]] = []
     for metric, raw in (episode.signals_json or {}).items():
         payload = raw if isinstance(raw, dict) else {}
-        delta = _signal_delta(payload)
+        delta = signal_delta(payload)
         if delta is None or abs(delta) < 1e-9:
             continue
         up = delta > 0
@@ -231,7 +215,17 @@ class ProactiveNotifier:
             return None
         if self.max_per_day <= 0:
             return None
-        if self._notified_today(local) >= self.max_per_day:
+        if (
+            self._pattern_notified_today(
+                pattern.id, local, exclude_episode_id=episode.id
+            )
+            >= 1
+        ):
+            return None
+        if (
+            self._notified_today(local, exclude_episode_id=episode.id)
+            >= self.max_per_day
+        ):
             return None
 
         content = self._render(pattern, episode, local)
@@ -260,12 +254,54 @@ class ProactiveNotifier:
 
     # -- gates -------------------------------------------------------------
 
-    def _notified_today(self, local: datetime) -> int:
+    def _notified_today(
+        self, local: datetime, *, exclude_episode_id: str | None = None
+    ) -> int:
+        """Count notes delivered since local midnight, excluding this claim."""
+        return self._count_notified(
+            local, pattern_id=None, exclude_episode_id=exclude_episode_id
+        )
+
+    def _pattern_notified_today(
+        self,
+        pattern_id: str,
+        local: datetime,
+        *,
+        exclude_episode_id: str | None = None,
+    ) -> int:
+        """One note per named pattern per local day, per the design."""
+        return self._count_notified(
+            local,
+            pattern_id=pattern_id,
+            exclude_episode_id=exclude_episode_id,
+        )
+
+    def _count_notified(
+        self,
+        local: datetime,
+        *,
+        pattern_id: str | None,
+        exclude_episode_id: str | None,
+    ) -> int:
         midnight = datetime.combine(
             date(local.year, local.month, local.day), time.min, tzinfo=self.zone
         )
         cutoff = midnight.astimezone(UTC).isoformat()
-        return self.episodes.count_notified_since(cutoff)
+        clauses = ["notified_at >= ?"]
+        params: list[Any] = [cutoff]
+        if pattern_id is not None:
+            clauses.append("pattern_id = ?")
+            params.append(pattern_id)
+        if exclude_episode_id is not None:
+            # The service claims this episode before calling notify; the claim
+            # must not count against its own cap.
+            clauses.append("id != ?")
+            params.append(exclude_episode_id)
+        row = self.db.execute(
+            "SELECT COUNT(*) FROM episodes WHERE " + " AND ".join(clauses),
+            params,
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
 
     def _confirmed_count(self, pattern: Pattern) -> int:
         try:

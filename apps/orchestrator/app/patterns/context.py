@@ -13,9 +13,10 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from zoneinfo import ZoneInfo
 
 from app.db.repositories.patterns import Episode, EpisodeRepo, Pattern, PatternRepo
+from app.patterns.common import zone_or_utc
 from app.patterns.service import pattern_summary
 from app.telemetry.connection import (
     connect_host_readonly,
@@ -50,10 +51,7 @@ def _iso_utc(value: datetime) -> str:
 
 
 def _zone(name: str | None) -> ZoneInfo:
-    try:
-        return ZoneInfo(name or "UTC")
-    except (ZoneInfoNotFoundError, ValueError):
-        return ZoneInfo("UTC")
+    return zone_or_utc(name)
 
 
 def _open_store(path: str | Path | None, connect) -> sqlite3.Connection | None:

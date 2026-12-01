@@ -8,9 +8,14 @@ job seed is idempotent by ``idempotency_key``.
 
 from __future__ import annotations
 
+import sqlite3
 import time
 from datetime import UTC, datetime
 
+import pytest
+
+from app.agent.context import ContextBuilder
+from app.agent.prompts import build_system_prompt
 from app.db.repositories.jobs import JobRepo
 from app.db.repositories.patterns import EpisodeRepo, PatternRepo
 from app.patterns.context import build_awareness_context, build_prompt_summary
@@ -167,7 +172,7 @@ def test_summary_lists_named_patterns(db, tmp_path):
     assert "evening lights" in summary
 
 
-def _episode(db, *, quality: float = 0.9, offset_hours: int = -1):
+def _episode(db, *, quality: float = 0.9, offset_hours: int = -1, pattern_id=None):
     now_ms = int(time.time() * 1000)
     start_ms = now_ms + offset_hours * HOUR_MS
     end_ms = start_ms + 30 * 60_000
@@ -179,6 +184,7 @@ def _episode(db, *, quality: float = 0.9, offset_hours: int = -1):
         end_ms=max(end_ms, light_end),
         score=0.9,
         quality=quality,
+        pattern_id=pattern_id,
         signals_json={
             "light": {
                 "before": 0.0,
@@ -307,6 +313,90 @@ def test_pattern_name_ignores_low_quality_episodes(db):
     assert PatternRepo(db).list(status="named") == []
 
 
+def test_pattern_name_returns_an_existing_linked_named_pattern(db):
+    existing = PatternRepo(db).create(
+        scope="room",
+        kind="light_step",
+        status="named",
+        name="cleaner",
+        signature_json={"version": 1, "variants": []},
+        schedule_json={},
+        confidence=0.7,
+        occurrence_count=2,
+        first_seen_ms=1,
+        last_seen_ms=2,
+        dedupe_key="named-existing",
+    )
+    _episode(db, pattern_id=existing.id)
+    tools = PatternTools(db, PatternService(db), timezone="UTC")
+
+    result = tools.pattern_name("renamed cleaner", window="24h")
+
+    assert result["ok"] is True
+    assert result["created"] is False
+    assert result["pattern_id"] == existing.id
+    named = PatternRepo(db).list(status="named")
+    assert len(named) == 1
+    assert named[0].id == existing.id
+    assert named[0].name == "cleaner"
+
+
+def test_prompt_includes_current_situation_and_pattern_instruction():
+    prompt = build_system_prompt(
+        None,
+        [],
+        tool_names={"pattern_name"},
+        awareness_summary="Room: 21.0°C, light on.",
+    )
+
+    assert "Current situation:" in prompt
+    assert "Room: 21.0°C, light on." in prompt
+    assert "call `pattern_name`" in prompt
+
+
+def test_prompt_omits_awareness_block_and_instruction_when_absent():
+    without_summary = build_system_prompt(
+        None, [], tool_names={"pattern_name"}, awareness_summary=""
+    )
+    without_tool = build_system_prompt(
+        None, [], tool_names={"memory_search"}, awareness_summary=""
+    )
+
+    assert "Current situation:" not in without_summary
+    assert "call `pattern_name`" in without_summary
+    assert "Current situation:" not in without_tool
+    assert "call `pattern_name`" not in without_tool
+
+
+def test_awareness_summary_fails_open_when_the_builder_raises(db, monkeypatch):
+    from app.agent import context as context_module
+    from app.patterns import context as patterns_context
+
+    settings = type(
+        "SettingsStub",
+        (),
+        {
+            "awareness_enabled": True,
+            "db_path": ":memory:",
+            "telemetry_db_path": "",
+            "host_db_path": "",
+            "user_tz": "UTC",
+        },
+    )()
+    monkeypatch.setattr(context_module, "get_settings", lambda: settings)
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("telemetry store is corrupt")
+
+    monkeypatch.setattr(patterns_context, "build_awareness_context", boom)
+    builder = ContextBuilder(db)
+
+    assert builder._awareness_summary() == ""
+    messages = builder.build("u_local", "e_potaeto", "c_missing", "hello")
+    assert messages[-1].content == "hello"
+    assert "Current situation:" not in messages[0].content
+
+
 def test_awareness_context_tool_returns_the_builder_payload(db, tmp_path):
     now_ms = int(time.time() * 1000)
     telemetry_path = tmp_path / "telemetry.db"
@@ -334,14 +424,30 @@ def test_ensure_pattern_jobs_is_idempotent(db):
     daily = next(job for job in jobs if job.name == "Patterns daily")
     assert detect.schedule == "*/5 * * * *"
     assert daily.schedule == "15 0 * * *"
+    assert detect.schedule != daily.schedule
     assert detect.idempotency_key == "patterns.detect.v1"
     assert daily.idempotency_key == "patterns.daily.v1"
     assert detect.workflow_json["steps"][0]["tool"] == "patterns_detect"
     assert daily.workflow_json["steps"][0]["tool"] == "patterns_daily"
-    assert detect.next_run is not None
+
+    for job in (detect, daily):
+        assert job.next_run is not None
+        upcoming = datetime.fromisoformat(job.next_run)
+        if upcoming.tzinfo is None:
+            upcoming = upcoming.replace(tzinfo=UTC)
+        assert upcoming.astimezone(UTC) > datetime.now(UTC)
 
     assert ensure_pattern_jobs(db, timezone="UTC") == []
     assert len(JobRepo(db).list()) == 2
+
+
+def test_job_idempotency_key_is_unique_in_the_database(db):
+    JobRepo(db).create("first", idempotency_key="same-key")
+
+    with pytest.raises(sqlite3.IntegrityError):
+        JobRepo(db).create("second", idempotency_key="same-key")
+
+    assert len(JobRepo(db).list()) == 1
 
 
 def test_ensure_pattern_jobs_logs_and_continues_on_bad_timezone(db):

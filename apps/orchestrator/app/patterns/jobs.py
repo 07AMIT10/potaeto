@@ -1,7 +1,9 @@
 """Seed the two scheduled Insights jobs.
 
-Seeding is idempotent by ``idempotency_key``: process restarts and multi-worker
-boots create the jobs once and leave the existing definitions untouched. A bad
+Seeding is idempotent by ``idempotency_key``: the migration's partial unique
+index on ``jobs.idempotency_key`` is the final guard, so two boots racing on an
+empty jobs table produce one row each rather than duplicates. Existing jobs are
+left untouched, including operator edits to schedule or workflow. A bad
 schedule/timezone or a locked database is logged and skipped -- job seeding
 must never keep the app from serving.
 """
@@ -76,6 +78,12 @@ def ensure_pattern_jobs(
                 misfire_policy="run_once",
                 idempotency_key=key,
             )
+        except sqlite3.IntegrityError:
+            # Another boot won the race; the unique idempotency key is the
+            # guard and its job is already visible to this process.
+            logger.info("patterns: job %s was seeded concurrently", name)
+            existing.add(key)
+            continue
         except (ValueError, sqlite3.Error):
             logger.exception("patterns: could not seed job %s", name)
             continue
