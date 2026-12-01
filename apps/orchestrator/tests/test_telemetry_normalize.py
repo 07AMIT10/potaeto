@@ -1,7 +1,11 @@
+import dataclasses
+
 from app.telemetry.normalize import (
     QUALITY_SENTINEL,
+    SensorSample,
     canonicalize_sample,
 )
+from app.telemetry.schema import SENSOR_SAMPLE_COLUMNS
 
 
 def test_canonicalizes_a_real_frame():
@@ -86,3 +90,36 @@ def test_missing_fields_are_none_not_zero():
     assert sample.sound is None
     assert sample.prox is None
     assert sample.extra == {}
+
+
+def test_numeric_state_maps_to_canonical_name():
+    sample = canonicalize_sample("telemetry", {"state": 6}, ts_ms=1)
+    assert sample.state == "LISTENING"
+    assert sample.state_code == 6
+
+
+def test_numeric_state_seven_maps_to_sleeping():
+    sample = canonicalize_sample("telemetry", {"state": 7}, ts_ms=1)
+    assert sample.state == "SLEEPING"
+    assert sample.state_code == 7
+
+
+def test_absent_state_stays_none():
+    sample = canonicalize_sample("telemetry", {"temp": 20.0}, ts_ms=1)
+    assert sample.state is None
+    assert sample.state_code is None
+
+
+def test_explicit_source_override_wins():
+    sample = canonicalize_sample(
+        "ble_telemetry", {"temp": 20.0}, ts_ms=1, source="test"
+    )
+    assert sample.source == "test"
+
+
+def test_fields_align_with_insert_columns():
+    field_names = [
+        f.name for f in dataclasses.fields(SensorSample) if f.name != "extra"
+    ]
+    column_names = [c for c in SENSOR_SAMPLE_COLUMNS if c != "extra_json"]
+    assert field_names == column_names
