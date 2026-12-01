@@ -29,14 +29,14 @@ BACKFILL_WATERMARK_KEY = "backfill_last_id"
 #: Event types that carry a sensor frame. Everything else is not telemetry.
 _SOURCE_EVENT_TYPES: tuple[str, ...] = ("telemetry", "ble_telemetry")
 
+#: One placeholder per source event type, so the query and the tuple stay in
+#: step if the transport list ever grows.
+_EVENT_PLACEHOLDERS = ", ".join("?" for _ in _SOURCE_EVENT_TYPES)
+
 _SELECT_SQL = (
     "SELECT id, event_type, payload_json, created_at FROM serial_events"
-    " WHERE id > ? AND event_type IN (?, ?)"
+    f" WHERE id > ? AND event_type IN ({_EVENT_PLACEHOLDERS})"
     " ORDER BY id LIMIT ?"
-)
-
-_INSERT_COLUMNS: tuple[str, ...] = tuple(
-    column for column in SENSOR_SAMPLE_COLUMNS if column != "extra_json"
 )
 
 _INSERT_SQL = (
@@ -75,7 +75,12 @@ _AVERAGE_REL_TOL = 1e-9
 
 
 def _read_watermark(conn: sqlite3.Connection) -> int:
-    """Return the stored watermark, or ``0`` for a fresh/unreadable store."""
+    """Return the stored watermark, or ``0`` for a store with no watermark.
+
+    A present-but-unreadable watermark is a hard error: silently restarting
+    from zero would re-copy rows into a table with no unique timestamp, so a
+    corrupted watermark must be fixed (or the samples reconciled) deliberately.
+    """
     row = conn.execute(
         "SELECT value FROM telemetry_meta WHERE key = ?",
         (BACKFILL_WATERMARK_KEY,),
@@ -83,15 +88,30 @@ def _read_watermark(conn: sqlite3.Connection) -> int:
     if row is None:
         return 0
     try:
-        return int(row[0])
-    except (TypeError, ValueError):
-        return 0
+        watermark = int(row[0])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"invalid {BACKFILL_WATERMARK_KEY} watermark in telemetry_meta: {row[0]!r}"
+        ) from exc
+    if watermark < 0:
+        raise ValueError(
+            f"invalid {BACKFILL_WATERMARK_KEY} watermark in telemetry_meta: {watermark}"
+        )
+    return watermark
 
 
 def _sample_row(sample: SensorSample) -> tuple[Any, ...]:
-    """Flatten a sample to the frozen insert column order."""
-    values = [getattr(sample, column) for column in _INSERT_COLUMNS]
-    values.append(json.dumps(sample.extra, sort_keys=True))
+    """Flatten a sample to the frozen insert column order.
+
+    ``extra_json`` is the one column held as a decoded mapping on the sample,
+    so it is mapped explicitly rather than relying on column position.
+    """
+    values: list[Any] = []
+    for column in SENSOR_SAMPLE_COLUMNS:
+        if column == "extra_json":
+            values.append(json.dumps(sample.extra, sort_keys=True))
+        else:
+            values.append(getattr(sample, column))
     return tuple(values)
 
 
@@ -223,7 +243,7 @@ def verify_backfill(
 
     app_sql = (
         "SELECT event_type, payload_json, created_at FROM serial_events"
-        " WHERE id <= ? AND event_type IN (?, ?) ORDER BY id"
+        f" WHERE id <= ? AND event_type IN ({_EVENT_PLACEHOLDERS}) ORDER BY id"
     )
     for event_type, payload_json, created_at in app_db.execute(
         app_sql, (watermark, *_SOURCE_EVENT_TYPES)

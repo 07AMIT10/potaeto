@@ -1,4 +1,5 @@
 import json
+import sqlite3
 
 import pytest
 
@@ -75,8 +76,9 @@ def test_backfill_limit_canonicalizes_and_verifies_averages(db, tmp_path):
     assert first["scanned"] == 3
     assert telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 3
 
-    # The state event is not telemetry, so resuming past the watermark copies
-    # nothing and never duplicates the three samples already stored.
+    # The fourth row is a state event filtered out in SQL, so a no-limit re-run
+    # scans it and still copies nothing. Resume-from-watermark is covered by
+    # test_limit_one_run_resumes_exactly_where_it_stopped below.
     again = backfill_sensor_events(db, telemetry)
     assert again["copied"] == 0
     assert telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 3
@@ -101,4 +103,120 @@ def test_backfill_limit_canonicalizes_and_verifies_averages(db, tmp_path):
     assert report["averages"]["light"]["app"] == pytest.approx(20.0)
     assert report["averages"]["sound"]["app"] == pytest.approx(7.0)
     assert report["averages"]["prox"]["app"] == pytest.approx(3.0)
+    telemetry.close()
+
+
+def _insert_event(db, event_type, payload, created_at):
+    """Insert one serial_events row, JSON-encoding a mapping payload."""
+    encoded = payload if isinstance(payload, str) else json.dumps(payload)
+    db.execute(
+        "INSERT INTO serial_events (event_type, payload_json, created_at) "
+        "VALUES (?, ?, ?)",
+        (event_type, encoded, created_at),
+    )
+
+
+def test_limit_one_run_resumes_exactly_where_it_stopped(db, tmp_path):
+    for i in range(3):
+        _insert_event(db, "telemetry", {"temp": 20.0 + i}, 1_800_000_000.0 + i)
+    db.commit()
+
+    telemetry = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(telemetry)
+
+    first = backfill_sensor_events(db, telemetry, limit=1)
+    assert first["copied"] == 1
+    assert first["last_id"] == 1
+    assert telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 1
+
+    second = backfill_sensor_events(db, telemetry)
+    assert second["resumed_from"] == 1
+    assert second["copied"] == 2
+    assert telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 3
+
+    third = backfill_sensor_events(db, telemetry)
+    assert third["copied"] == 0
+    assert telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 3
+    telemetry.close()
+
+
+def test_invalid_payload_advances_watermark_without_wedging(db, tmp_path):
+    _insert_event(db, "telemetry", {"temp": 20.0}, 1_800_000_000.0)
+    _insert_event(db, "telemetry", "not json at all", 1_800_000_001.0)
+    _insert_event(db, "telemetry", {"temp": 22.0}, 1_800_000_002.0)
+    db.commit()
+
+    telemetry = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(telemetry)
+
+    result = backfill_sensor_events(db, telemetry)
+    assert result["copied"] == 2
+    assert result["skipped"] == 1
+    assert result["last_id"] == 3
+    assert telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 2
+
+    watermark = telemetry.execute(
+        "SELECT value FROM telemetry_meta WHERE key = 'backfill_last_id'"
+    ).fetchone()[0]
+    assert watermark == "3"
+
+    # The bad row must not make the watermark stall before it and loop forever.
+    again = backfill_sensor_events(db, telemetry)
+    assert again["scanned"] == 0
+    assert again["copied"] == 0
+    telemetry.close()
+
+
+def test_failed_batch_rolls_back_samples_and_watermark(db, tmp_path):
+    _insert_event(db, "telemetry", {"temp": 20.0}, 1_800_000_000.0)
+    _insert_event(db, "telemetry", {"temp": 999.0}, 1_800_000_001.0)
+    db.commit()
+
+    telemetry = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(telemetry)
+    telemetry.execute(
+        "CREATE TRIGGER reject_hot BEFORE INSERT ON sensor_samples"
+        " WHEN NEW.temp_c > 100 BEGIN SELECT RAISE(ABORT, 'too hot'); END"
+    )
+    telemetry.commit()
+
+    # batch_size=1: the first (good) batch commits, the second batch aborts.
+    with pytest.raises(sqlite3.IntegrityError):
+        backfill_sensor_events(db, telemetry, batch_size=1)
+
+    row = telemetry.execute(
+        "SELECT value FROM telemetry_meta WHERE key = 'backfill_last_id'"
+    ).fetchone()
+    assert row[0] == "1"  # the failed batch did not advance the watermark
+    assert telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 1
+
+    telemetry.execute("DROP TRIGGER reject_hot")
+    telemetry.commit()
+
+    resumed = backfill_sensor_events(db, telemetry, batch_size=1)
+    assert resumed["resumed_from"] == 1
+    assert resumed["copied"] == 1
+    assert telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 2
+    telemetry.close()
+
+
+def test_invalid_watermark_is_an_error_not_a_silent_reset(db, tmp_path):
+    _insert_event(db, "telemetry", {"temp": 20.0}, 1_800_000_000.0)
+    db.commit()
+
+    telemetry = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(telemetry)
+    telemetry.execute(
+        "INSERT INTO telemetry_meta (key, value) VALUES ('backfill_last_id', 'garbage')"
+    )
+    telemetry.commit()
+
+    with pytest.raises(ValueError, match="backfill_last_id"):
+        backfill_sensor_events(db, telemetry)
+
+    assert telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 0
+    stored = telemetry.execute(
+        "SELECT value FROM telemetry_meta WHERE key = 'backfill_last_id'"
+    ).fetchone()[0]
+    assert stored == "garbage"
     telemetry.close()

@@ -268,6 +268,22 @@ if [[ -z "$HOST_DEST" ]]; then
 	HOST_DEST="$DEST_DIR/host.db"
 fi
 
+# Read the schema versions this checkout expects so a sidecar from an older or
+# newer build produces a warning instead of a silent mismatch. When the app
+# package is not next to this script (installed layout), the check is skipped.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+REPO_ROOT="$(dirname "$SCRIPT_DIR")"
+expected_schema_version() {
+	local module="$1" constant="$2" value=""
+	if [[ -n "$PYTHON_BIN" ]]; then
+		value="$(PYTHONPATH="$REPO_ROOT/apps/orchestrator" "$PYTHON_BIN" -c \
+			"from $module import $constant; print($constant)" 2>/dev/null)" || value=""
+	fi
+	printf '%s' "$value"
+}
+EXPECTED_TELEMETRY_VERSION="$(expected_schema_version app.telemetry.schema TELEMETRY_SCHEMA_VERSION)"
+EXPECTED_HOST_VERSION="$(expected_schema_version app.telemetry.host_schema HOST_SCHEMA_VERSION)"
+
 # Validate a telemetry/host archive completely before writing anything:
 # gzip integrity, database integrity, foreign keys, required tables, and the
 # meta-table schema version. Sets PREPARED_TMP and SIDE_VERSION for the caller;
@@ -275,8 +291,8 @@ fi
 PREPARED_TMP=""
 SIDE_VERSION=""
 prepare_sidecar() {
-	local label="$1" archive="$2" meta_table="$3"
-	shift 3
+	local label="$1" archive="$2" meta_table="$3" expected_version="$4"
+	shift 4
 	local tmp integrity fk tables version tbl
 	PREPARED_TMP=""
 	SIDE_VERSION=""
@@ -312,6 +328,9 @@ prepare_sidecar() {
 		rm -f "$tmp"
 		return 1
 	fi
+	if [[ -n "$expected_version" && "$version" != "$expected_version" ]]; then
+		echo "restore: warning: $label schema_version $version differs from this checkout's $expected_version" >&2
+	fi
 	PREPARED_TMP="$tmp"
 	SIDE_VERSION="$version"
 	return 0
@@ -320,14 +339,14 @@ prepare_sidecar() {
 TELEMETRY_VERSION=""
 HOST_VERSION=""
 if [[ -n "$TELEMETRY_BACKUP" ]]; then
-	prepare_sidecar telemetry "$TELEMETRY_BACKUP" telemetry_meta sensor_samples
+	prepare_sidecar telemetry "$TELEMETRY_BACKUP" telemetry_meta "$EXPECTED_TELEMETRY_VERSION" sensor_samples
 	TMP_TELEMETRY="$PREPARED_TMP"
 	TELEMETRY_VERSION="$SIDE_VERSION"
 else
 	echo "restore: no telemetry database archive beside $BACKUP (app database only for telemetry)"
 fi
 if [[ -n "$HOST_BACKUP" ]]; then
-	prepare_sidecar host "$HOST_BACKUP" host_meta host_samples
+	prepare_sidecar host "$HOST_BACKUP" host_meta "$EXPECTED_HOST_VERSION" host_samples
 	TMP_HOST="$PREPARED_TMP"
 	HOST_VERSION="$SIDE_VERSION"
 else
@@ -440,14 +459,10 @@ if [[ "$RESTORE_RAW" == 1 && -n "$RAW_ARCHIVE" ]]; then
 	echo "restore: $RAW_COUNT raw track files restored to $RAW_DEST (mode 0600)"
 fi
 
-if [[ -f "$DEST" ]]; then
-	mv -f "$DEST" "$DEST.bak"
-	rm -f "$DEST-wal" "$DEST-shm"
-	echo "restore: existing database moved to $DEST.bak"
-fi
-
-# Sidecar databases are installed before the app database swap. They are
-# separate files, so a failure here still leaves the live app database intact.
+# Sidecar databases are installed before the app database swap, while the live
+# app database is still in place. If a sidecar install fails, the app restore
+# has not started and the operator can re-run; the sidecars keep their own
+# .bak files, so a half-swapped sidecar set is recoverable too.
 install_sidecar() {
 	local src="$1" dest="$2" label="$3" version="$4"
 	local dir
@@ -469,6 +484,12 @@ fi
 if [[ -n "$HOST_BACKUP" ]]; then
 	install_sidecar "$TMP_HOST" "$HOST_DEST" host "$HOST_VERSION"
 	TMP_HOST=""
+fi
+
+if [[ -f "$DEST" ]]; then
+	mv -f "$DEST" "$DEST.bak"
+	rm -f "$DEST-wal" "$DEST-shm"
+	echo "restore: existing database moved to $DEST.bak"
 fi
 
 mv -f "$TMP_RESTORE" "$DEST"

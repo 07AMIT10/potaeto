@@ -6,6 +6,9 @@ import subprocess
 from pathlib import Path
 
 from app.db.connection import connect_db, run_migrations
+from app.telemetry.connection import connect_host_db, connect_telemetry_db
+from app.telemetry.host_schema import ensure_host_schema
+from app.telemetry.schema import ensure_telemetry_schema
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 BACKUP_SCRIPT = PROJECT_ROOT / "scripts" / "backup.sh"
@@ -145,7 +148,9 @@ def test_backup_and_restore_cycle(tmp_path: Path):
     source_conn = sqlite3.connect(source_db)
     for table in tables:
         src_count = source_conn.execute(f"SELECT COUNT(*) FROM {table};").fetchone()[0]
-        rst_count = restored_conn.execute(f"SELECT COUNT(*) FROM {table};").fetchone()[0]
+        rst_count = restored_conn.execute(f"SELECT COUNT(*) FROM {table};").fetchone()[
+            0
+        ]
         assert src_count == rst_count
         assert src_count > 0
 
@@ -296,3 +301,278 @@ def test_restore_validations(tmp_path: Path):
     )
     assert res4.returncode != 0
     assert "missing core table" in res4.stderr
+
+
+def _populate_sidecar_dbs(root: Path) -> None:
+    """Create telemetry.db and host.db beside the app database."""
+    telemetry = connect_telemetry_db(root / "telemetry.db")
+    try:
+        ensure_telemetry_schema(telemetry)
+        telemetry.execute(
+            "INSERT INTO sensor_samples"
+            " (ts_ms, source, temp_c, quality, extra_json)"
+            " VALUES (?, 'usb', 21.5, 0, '{}')",
+            (1_800_000_000_000,),
+        )
+        telemetry.commit()
+    finally:
+        telemetry.close()
+
+    host = connect_host_db(root / "host.db")
+    try:
+        ensure_host_schema(host)
+        host.execute(
+            "INSERT INTO host_samples (ts_ms, cpu_pct, extra_json)"
+            " VALUES (?, 12.5, '{}')",
+            (1_800_000_000_000,),
+        )
+        host.commit()
+    finally:
+        host.close()
+
+
+def _run_backup(source_db: Path, backup_dir: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            "bash",
+            str(BACKUP_SCRIPT),
+            "--db",
+            str(source_db),
+            "--dest",
+            str(backup_dir),
+            "--no-memory-git",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _run_restore(*args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(RESTORE_SCRIPT), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _mode(path: Path) -> int:
+    return path.stat().st_mode & 0o777
+
+
+def test_backup_and_restore_all_three_databases(tmp_path: Path):
+    source_db = tmp_path / "potaeto.db"
+    backup_dir = tmp_path / "backups"
+    _populate_sample_db(source_db)
+    _populate_sidecar_dbs(tmp_path)
+
+    backup = _run_backup(source_db, backup_dir)
+    assert backup.returncode == 0, backup.stderr
+
+    daily = backup_dir / "daily"
+    app_archive = next(daily.glob("potaeto-*.db.gz"))
+    stamp = app_archive.name.removeprefix("potaeto-").removesuffix(".db.gz")
+    telemetry_archive = daily / f"telemetry-{stamp}.db.gz"
+    host_archive = daily / f"host-{stamp}.db.gz"
+
+    # Sidecar discovery naming and mode 0600 on every new artifact.
+    assert telemetry_archive.is_file()
+    assert host_archive.is_file()
+    for archive in (app_archive, telemetry_archive, host_archive):
+        assert _mode(archive) == 0o600, archive
+
+    # Restoring only the app archive auto-discovers and installs both sidecars.
+    dest = tmp_path / "restored" / "potaeto.db"
+    restore = _run_restore("--backup", str(app_archive), "--dest", str(dest))
+    assert restore.returncode == 0, restore.stderr
+    restored_telemetry = dest.parent / "telemetry.db"
+    restored_host = dest.parent / "host.db"
+    assert dest.is_file()
+    assert restored_telemetry.is_file()
+    assert restored_host.is_file()
+    assert _mode(dest) == 0o600
+    assert _mode(restored_telemetry) == 0o600
+    assert _mode(restored_host) == 0o600
+
+    telemetry = sqlite3.connect(restored_telemetry)
+    try:
+        assert (
+            telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 1
+        )
+        assert (
+            telemetry.execute(
+                "SELECT value FROM telemetry_meta WHERE key = 'schema_version'"
+            ).fetchone()[0]
+            == "1"
+        )
+    finally:
+        telemetry.close()
+    host = sqlite3.connect(restored_host)
+    try:
+        assert host.execute("SELECT COUNT(*) FROM host_samples").fetchone()[0] == 1
+    finally:
+        host.close()
+
+    # A second restore preserves the previous sidecar and app databases as .bak.
+    telemetry = sqlite3.connect(restored_telemetry)
+    telemetry.execute("DELETE FROM sensor_samples")
+    telemetry.commit()
+    telemetry.close()
+
+    restore = _run_restore("--backup", str(app_archive), "--dest", str(dest))
+    assert restore.returncode == 0, restore.stderr
+
+    bak = dest.parent / "telemetry.db.bak"
+    assert bak.is_file()
+    bak_conn = sqlite3.connect(bak)
+    try:
+        assert (
+            bak_conn.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 0
+        )
+    finally:
+        bak_conn.close()
+    telemetry = sqlite3.connect(restored_telemetry)
+    try:
+        assert (
+            telemetry.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 1
+        )
+    finally:
+        telemetry.close()
+    assert (dest.parent / "potaeto.db.bak").is_file()
+
+
+def test_backup_skips_missing_sidecar_databases(tmp_path: Path):
+    source_db = tmp_path / "potaeto.db"
+    backup_dir = tmp_path / "backups"
+    _populate_sample_db(source_db)
+
+    backup = _run_backup(source_db, backup_dir)
+    assert backup.returncode == 0, backup.stderr
+    assert "skipping missing telemetry database" in backup.stdout
+    assert "skipping missing host database" in backup.stdout
+
+    daily = backup_dir / "daily"
+    assert len(list(daily.glob("potaeto-*.db.gz"))) == 1
+    assert not list(daily.glob("telemetry-*.db.gz"))
+    assert not list(daily.glob("host-*.db.gz"))
+
+
+def test_sidecar_retention_keeps_seven_daily_and_one_weekly(tmp_path: Path):
+    source_db = tmp_path / "potaeto.db"
+    backup_dir = tmp_path / "backups"
+    _populate_sample_db(source_db)
+    _populate_sidecar_dbs(tmp_path)
+
+    for _ in range(9):
+        backup = _run_backup(source_db, backup_dir)
+        assert backup.returncode == 0, backup.stderr
+
+    daily = backup_dir / "daily"
+    weekly = backup_dir / "weekly"
+    for pattern in ("potaeto-*.db.gz", "telemetry-*.db.gz", "host-*.db.gz"):
+        assert len(list(daily.glob(pattern))) == 7, pattern
+        assert len(list(weekly.glob(pattern))) == 1, pattern
+
+
+def test_sidecar_failure_keeps_other_completed_backups(tmp_path: Path):
+    source_db = tmp_path / "potaeto.db"
+    backup_dir = tmp_path / "backups"
+    _populate_sample_db(source_db)
+    _populate_sidecar_dbs(tmp_path)
+
+    # Corrupt only the host database: telemetry must still be archived, the app
+    # archive must survive, and the failure must be reported.
+    (tmp_path / "host.db").write_bytes(b"not a sqlite database")
+
+    backup = _run_backup(source_db, backup_dir)
+    assert backup.returncode != 0
+    assert "host database backup did not complete" in backup.stderr
+
+    daily = backup_dir / "daily"
+    assert len(list(daily.glob("potaeto-*.db.gz"))) == 1
+    assert len(list(daily.glob("telemetry-*.db.gz"))) == 1
+    assert not list(daily.glob("host-*.db.gz"))
+
+    telemetry_archive = next(daily.glob("telemetry-*.db.gz"))
+    with gzip.open(telemetry_archive, "rb") as source:
+        payload = source.read()
+    check_db = tmp_path / "check-telemetry.db"
+    check_db.write_bytes(payload)
+    conn = sqlite3.connect(check_db)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def _write_gzip_db(path: Path, db_path: Path) -> None:
+    with gzip.open(path, "wb") as target:
+        target.write(db_path.read_bytes())
+
+
+def test_restore_rejects_sidecar_without_schema_version(tmp_path: Path):
+    source_db = tmp_path / "potaeto.db"
+    backup_dir = tmp_path / "backups"
+    _populate_sample_db(source_db)
+    _populate_sidecar_dbs(tmp_path)
+    backup = _run_backup(source_db, backup_dir)
+    assert backup.returncode == 0, backup.stderr
+    app_archive = next((backup_dir / "daily").glob("potaeto-*.db.gz"))
+
+    broken = sqlite3.connect(tmp_path / "telemetry-broken.db")
+    try:
+        ensure_telemetry_schema(broken)
+        broken.execute("DELETE FROM telemetry_meta WHERE key = 'schema_version'")
+        broken.commit()
+    finally:
+        broken.close()
+    broken_archive = tmp_path / "telemetry-broken.db.gz"
+    _write_gzip_db(broken_archive, tmp_path / "telemetry-broken.db")
+
+    restore = _run_restore(
+        "--backup",
+        str(app_archive),
+        "--telemetry-backup",
+        str(broken_archive),
+        "--dest",
+        str(tmp_path / "restored.db"),
+        "--dry-run",
+    )
+    assert restore.returncode != 0
+    assert "no valid schema_version" in restore.stderr
+    assert not (tmp_path / "restored.db").exists()
+
+
+def test_restore_warns_on_schema_version_mismatch(tmp_path: Path):
+    source_db = tmp_path / "potaeto.db"
+    backup_dir = tmp_path / "backups"
+    _populate_sample_db(source_db)
+    _populate_sidecar_dbs(tmp_path)
+    backup = _run_backup(source_db, backup_dir)
+    assert backup.returncode == 0, backup.stderr
+    app_archive = next((backup_dir / "daily").glob("potaeto-*.db.gz"))
+
+    odd = sqlite3.connect(tmp_path / "telemetry-odd.db")
+    try:
+        ensure_telemetry_schema(odd)
+        odd.execute(
+            "UPDATE telemetry_meta SET value = '999' WHERE key = 'schema_version'"
+        )
+        odd.commit()
+    finally:
+        odd.close()
+    odd_archive = tmp_path / "telemetry-odd.db.gz"
+    _write_gzip_db(odd_archive, tmp_path / "telemetry-odd.db")
+
+    restore = _run_restore(
+        "--backup",
+        str(app_archive),
+        "--telemetry-backup",
+        str(odd_archive),
+        "--dest",
+        str(tmp_path / "restored.db"),
+        "--dry-run",
+    )
+    assert restore.returncode == 0, restore.stderr
+    assert "schema_version 999 differs" in restore.stderr

@@ -173,8 +173,10 @@ VERIFY_DB="$(mktemp "$DEST/.verify.XXXXXX.db")"
 RAW_TARGET=""
 RAW_TMP=""
 RAW_WEEKLY=""
-SIDECAR_TARGETS=()
-SIDECAR_WEEKLY=()
+#: Artifacts created by *this* run. A failed sidecar removes only its own
+#: incomplete files; a later failure must never delete another database's
+#: completed, verified archive.
+RUN_ARTIFACTS=()
 SIDECAR_TMP=()
 SUCCESS=0
 cleanup() {
@@ -183,11 +185,7 @@ cleanup() {
 	# Do not leave a partial/corrupt archive behind after a failed run.
 	if [[ "$SUCCESS" != 1 ]]; then
 		rm -f "$TARGET" "$TARGET.tmp" "$RAW_TARGET" "$RAW_WEEKLY"
-		local f
-		for f in ${SIDECAR_TARGETS[@]+"${SIDECAR_TARGETS[@]}"}; do
-			rm -f "$f" "$f.tmp"
-		done
-		rm -f ${SIDECAR_WEEKLY[@]+"${SIDECAR_WEEKLY[@]}"}
+		rm -f ${RUN_ARTIFACTS[@]+"${RUN_ARTIFACTS[@]}"}
 	fi
 }
 trap cleanup EXIT
@@ -230,6 +228,29 @@ if result is None or result[0] != "ok":
 PY
 }
 
+verify_db_tables() {
+	local path="$1"
+	shift
+	"$PYTHON_BIN" - "$path" "$@" <<'PY'
+import sqlite3
+import sys
+
+connection = sqlite3.connect(sys.argv[1])
+try:
+    names = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+finally:
+    connection.close()
+missing = [table for table in sys.argv[2:] if table not in names]
+if missing:
+    raise SystemExit(f"backup: missing tables: {', '.join(missing)}")
+PY
+}
+
 # 1. Consistent snapshot, never a raw copy of a live WAL database.
 snapshot_db "$DB" "$STAGE"
 
@@ -266,36 +287,93 @@ fi
 # 6. Secondary databases: telemetry.db (sensor samples + rollups) and host.db
 #    (host samples + rollups). Either file may not exist yet when the older
 #    core has never run; skip it rather than failing the whole backup. Each
-#    snapshot gets the same integrity check, mode 0600, and daily/weekly
-#    retention as the app database.
+#    sidecar registers only the artifacts it actually created, so a failure in
+#    one database can never erase another database's completed backup. Each
+#    snapshot gets an integrity check, a required-table check, mode 0600, and
+#    the same daily/weekly retention as the app database.
 backup_sidecar() {
-	local label="$1" src="$2"
+	local label="$1" src="$2" required_table="$3"
+	local target="$DAILY/$label-$STAMP.db.gz"
+	local weekly="$WEEKLY/$label-$WEEK.db.gz"
+	local stage verify weekly_created=0
 	if [[ ! -f "$src" ]]; then
 		echo "backup: skipping missing $label database at $src"
 		return 0
 	fi
-	local target="$DAILY/$label-$STAMP.db.gz"
-	local weekly="$WEEKLY/$label-$WEEK.db.gz"
-	local stage verify
-	stage="$(mktemp "$DEST/.$label.XXXXXX.db")"
-	verify="$(mktemp "$DEST/.$label-verify.XXXXXX.db")"
-	SIDECAR_TARGETS+=("$target")
-	SIDECAR_WEEKLY+=("$weekly")
+	if ! stage="$(mktemp "$DEST/.$label.XXXXXX.db")"; then
+		echo "backup: error: $label: cannot create a staging file" >&2
+		return 1
+	fi
+	if ! verify="$(mktemp "$DEST/.$label-verify.XXXXXX.db")"; then
+		rm -f "$stage"
+		echo "backup: error: $label: cannot create a verify file" >&2
+		return 1
+	fi
 	SIDECAR_TMP+=("$stage" "$verify")
-	snapshot_db "$src" "$stage"
-	gzip -c "$stage" >"$target.tmp"
-	mv -f "$target.tmp" "$target"
-	chmod 600 "$target"
-	gzip -t "$target"
-	gzip -dc "$target" >"$verify"
-	verify_db_file "$verify"
+
+	if ! snapshot_db "$src" "$stage"; then
+		rm -f "$stage" "$verify"
+		echo "backup: error: $label: snapshot failed for $src" >&2
+		return 1
+	fi
+	if ! gzip -c "$stage" >"$target.tmp"; then
+		rm -f "$stage" "$verify" "$target.tmp"
+		echo "backup: error: $label: compression failed for $src" >&2
+		return 1
+	fi
+	if ! mv -f "$target.tmp" "$target"; then
+		rm -f "$stage" "$verify" "$target.tmp"
+		echo "backup: error: $label: cannot install $target" >&2
+		return 1
+	fi
+	RUN_ARTIFACTS+=("$target")
+	if ! chmod 600 "$target"; then
+		rm -f "$target"
+		echo "backup: error: $label: cannot set mode 0600 on $target" >&2
+		return 1
+	fi
+	if ! gzip -t "$target" || ! gzip -dc "$target" >"$verify"; then
+		rm -f "$target" "$verify"
+		echo "backup: error: $label: gzip verification failed: $target" >&2
+		return 1
+	fi
+	if ! verify_db_file "$verify"; then
+		rm -f "$target" "$verify"
+		echo "backup: error: $label: integrity check failed: $target" >&2
+		return 1
+	fi
+	if ! verify_db_tables "$verify" "$required_table"; then
+		rm -f "$target" "$verify"
+		echo "backup: error: $label: missing table $required_table in $target" >&2
+		return 1
+	fi
 	rm -f "$stage" "$verify"
-	cp -f "$target" "$weekly"
-	chmod 600 "$weekly"
+
+	if [[ ! -f "$weekly" ]]; then
+		weekly_created=1
+	fi
+	if ! cp -f "$target" "$weekly"; then
+		echo "backup: error: $label: weekly copy failed; daily archive kept at $target" >&2
+		return 1
+	fi
+	if [[ "$weekly_created" == 1 ]]; then
+		RUN_ARTIFACTS+=("$weekly")
+	fi
+	if ! chmod 600 "$weekly"; then
+		echo "backup: warning: $label: cannot set mode 0600 on $weekly" >&2
+	fi
 	echo "backup: $target ($(du -h "$target" | cut -f1), integrity ok)"
 }
-backup_sidecar telemetry "$TELEMETRY_DB"
-backup_sidecar host "$HOST_DB"
+
+SIDECAR_FAILED=0
+if ! backup_sidecar telemetry "$TELEMETRY_DB" sensor_samples; then
+	SIDECAR_FAILED=1
+	echo "backup: error: telemetry database backup did not complete" >&2
+fi
+if ! backup_sidecar host "$HOST_DB" host_samples; then
+	SIDECAR_FAILED=1
+	echo "backup: error: host database backup did not complete" >&2
+fi
 
 # 7. Retention: newest 7 daily, newest 4 weekly, per archive kind.
 prune() {
@@ -337,4 +415,11 @@ if [[ "$MEMORY_GIT" == 1 && -d "$MEMORY_DIR/.git" ]]; then
 	else
 		echo "backup: warning: agent-memory commit failed" >&2
 	fi
+fi
+
+# Keep the app backup even when a sidecar failed: it is complete and verified.
+# The nonzero exit is what tells cron/ops that the set is incomplete.
+if [[ "$SIDECAR_FAILED" == 1 ]]; then
+	echo "backup: app database archived; one or more secondary databases failed" >&2
+	exit 1
 fi
