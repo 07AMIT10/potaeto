@@ -1,3 +1,4 @@
+import dataclasses
 import json
 import sqlite3
 import time
@@ -45,6 +46,13 @@ def test_writer_drops_oldest_when_queue_is_full(tmp_path):
     stats = writer.stats()
     assert stats["dropped"] == 1
     assert stats["written"] == 2
+    conn = sqlite3.connect(tmp_path / "telemetry.db")
+    # The oldest frame (device_ms 0) was evicted; 1 and 2 survived in order.
+    assert conn.execute("SELECT device_ms FROM sensor_samples ORDER BY device_ms").fetchall() == [
+        (1,),
+        (2,),
+    ]
+    conn.close()
 
 
 def test_writer_dedupes_same_device_ms_within_two_seconds(tmp_path):
@@ -56,6 +64,106 @@ def test_writer_dedupes_same_device_ms_within_two_seconds(tmp_path):
     writer.stop()
     assert writer.stats()["duplicates"] == 1
     assert writer.stats()["written"] == 1
+
+
+def test_writer_dedupes_device_ms_across_transports(tmp_path):
+    writer = TelemetryWriter(tmp_path / "telemetry.db", flush_interval_s=0.05)
+    writer.start()
+    usb = canonicalize_sample(
+        "telemetry", {"temp": 21.0, "t": 700}, ts_ms=1_800_000_000_000
+    )
+    ble = canonicalize_sample(
+        "ble_telemetry", {"temp": 21.0, "t": 700}, ts_ms=1_800_000_000_050
+    )
+    assert usb.source == "usb"
+    assert ble.source == "ble"
+    assert writer.submit(usb) is True
+    assert writer.submit(ble) is False
+    time.sleep(0.2)
+    writer.stop()
+    stats = writer.stats()
+    assert stats["duplicates"] == 1
+    assert stats["written"] == 1
+    conn = sqlite3.connect(tmp_path / "telemetry.db")
+    assert conn.execute("SELECT source, device_ms FROM sensor_samples").fetchall() == [
+        ("usb", 700)
+    ]
+    conn.close()
+
+
+def test_writer_survives_unserializable_extra(tmp_path):
+    writer = TelemetryWriter(tmp_path / "telemetry.db", batch_size=10, flush_interval_s=0.05)
+    writer.submit(
+        canonicalize_sample(
+            "telemetry",
+            {"temp": 21.0, "t": 900, "blob": b"\x00\x01"},  # bytes are not JSON
+            ts_ms=1_800_000_000_000,
+        )
+    )
+    writer.start()
+    time.sleep(0.2)
+    # The TypeError is not a sqlite3.Error; the writer must still be running.
+    assert writer.stats()["written"] == 0
+    writer.submit(_sample(9))
+    time.sleep(0.2)
+    # Asserted before stop(): stop() flushes on the calling thread, which would
+    # hide a writer thread that died on the bad frame.
+    assert writer.stats()["written"] == 1
+    writer.stop()
+    assert writer.stats()["written"] == 1
+    conn = sqlite3.connect(tmp_path / "telemetry.db")
+    assert conn.execute("SELECT device_ms FROM sensor_samples").fetchall() == [(9,)]
+    conn.close()
+
+
+def test_failed_batch_rolls_back_partial_rows(tmp_path):
+    writer = TelemetryWriter(tmp_path / "telemetry.db", batch_size=10, flush_interval_s=0.05)
+    writer.submit(_sample(1))
+    # source is NOT NULL, so executemany inserts row 1 and then fails on row 2.
+    writer.submit(dataclasses.replace(_sample(2), source=None))
+    writer.submit(_sample(3))
+    writer.start()
+    time.sleep(0.2)
+    assert writer.stats()["written"] == 0
+    writer.submit(_sample(4))
+    time.sleep(0.2)
+    assert writer.stats()["written"] == 1
+    writer.stop()
+    assert writer.stats()["written"] == 1
+    conn = sqlite3.connect(tmp_path / "telemetry.db")
+    # The partial batch was rolled back, not committed by the next batch.
+    assert conn.execute("SELECT device_ms FROM sensor_samples").fetchall() == [(4,)]
+    conn.close()
+
+
+def test_stop_keeps_a_live_thread_and_start_refuses_to_duplicate_it(
+    tmp_path, monkeypatch
+):
+    writer = TelemetryWriter(
+        tmp_path / "telemetry.db", batch_size=100, flush_interval_s=60
+    )
+    writer.start()
+    thread = writer._thread
+    assert thread is not None
+    # A join that times out leaves the worker alive; stop() must keep the
+    # reference so start() cannot spawn a second writer over the same queue.
+    monkeypatch.setattr(thread, "join", lambda timeout=None: None)
+    monkeypatch.setattr(thread, "is_alive", lambda: True)
+    writer.stop()
+    assert writer._thread is thread
+    writer.start()
+    assert writer._thread is thread
+    monkeypatch.undo()
+    writer.stop()
+
+
+def test_stop_closes_the_flush_connection(tmp_path):
+    writer = TelemetryWriter(tmp_path / "telemetry.db", flush_interval_s=60)
+    writer.submit(_sample(1))
+    assert writer.flush() == 1
+    assert writer._flush_conn is not None
+    writer.stop()
+    assert writer._flush_conn is None
 
 
 def test_submit_payload_serializes_extra_and_reports_stats(tmp_path):

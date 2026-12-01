@@ -12,9 +12,14 @@ still observe them through :meth:`TelemetryWriter.stats`:
 
 * **Backpressure** — a full queue drops the oldest queued frame rather than
   blocking the bridge. ``dropped`` counts those frames.
-* **Duplicates** — a frame whose ``device_ms`` matches one accepted for the
-  same source within ``dedupe_window_ms`` is discarded. ``duplicates`` counts
-  them and :meth:`submit` returns ``False``.
+* **Duplicates** — a frame whose ``device_ms`` matches one accepted within
+  ``dedupe_window_ms`` is discarded. The window is one dict shared by every
+  transport: the bridges see the same firmware frame on USB and BLE, so
+  deduplicating per source would store it twice. The first accepted copy wins
+  and ``duplicates`` counts the rest. The drop is deliberately *not* stamped on
+  a row: a discarded duplicate has no row to carry
+  ``normalize.QUALITY_DUPLICATE``, so ``stats()["duplicates"]`` is the only
+  record of it.
 * **Batching** — up to ``batch_size`` rows are committed together, either when
   the batch fills or after ``flush_interval_s`` of quiet.
 """
@@ -47,6 +52,9 @@ class _StopMarker:
 
 
 _SENTINEL: Final = _StopMarker()
+
+#: How many stop markers one eviction pass may step over before giving up.
+_MAX_MARKERS_STEPPED: Final = 16
 
 #: The writer owns JSON serialization of ``SensorSample.extra``.
 _EXTRA_COLUMN: Final = "extra_json"
@@ -123,8 +131,9 @@ class TelemetryWriter:
         # Serializes batch commits between the writer thread and flush().
         self._write_lock = threading.Lock()
         self._flush_conn: sqlite3.Connection | None = None
-        # ``(source, device_ms) -> ts_ms`` of frames accepted recently.
-        self._seen: dict[tuple[str, int], int] = {}
+        # ``device_ms -> ts_ms`` of frames accepted recently, across all
+        # transports: the same firmware frame arrives on USB and BLE.
+        self._seen: dict[int, int] = {}
         self._stats: dict[str, int | float] = {
             "received": 0,
             "written": 0,
@@ -137,9 +146,16 @@ class TelemetryWriter:
     # -- lifecycle ---------------------------------------------------------
 
     def start(self) -> None:
-        """Spawn the daemon writer thread. Calling twice is a no-op."""
-        if self._thread is not None and self._thread.is_alive():
-            return
+        """Spawn the daemon writer thread.
+
+        Refuses to spawn a second thread while one is alive. That matters after
+        a :meth:`stop` whose join timed out: the old thread is still draining
+        and a second writer would double-commit the same queue.
+        """
+        if self._thread is not None:
+            if self._thread.is_alive():
+                return
+            self._thread = None
         self._stop.clear()
         self._thread = threading.Thread(
             target=self._run,
@@ -165,13 +181,18 @@ class TelemetryWriter:
             pass
 
         thread = self._thread
-        self._thread = None
         if thread is not None:
             thread.join(timeout)
+            # Keep the reference while it is alive so start() cannot spawn a
+            # second writer over the same queue.
+            if not thread.is_alive():
+                self._thread = None
         try:
             self.flush()
         except Exception as exc:  # noqa: BLE001 - shutdown must still return
             print(f"telemetry-writer: flush on stop failed: {exc}", file=sys.stderr)
+        finally:
+            self._close_flush_connection()
 
     # -- producer side -----------------------------------------------------
 
@@ -179,8 +200,9 @@ class TelemetryWriter:
         """Enqueue one sample.
 
         Returns ``False`` when the frame duplicates one already accepted within
-        the dedupe window. A full queue never blocks: the oldest queued frame
-        is dropped and counted instead.
+        the dedupe window, or when the queue holds nothing but stop markers and
+        a slot cannot be freed. A full queue otherwise never blocks: the oldest
+        queued frame is dropped and counted instead.
         """
         with self._lock:
             self._stats["received"] += 1
@@ -193,12 +215,35 @@ class TelemetryWriter:
                 self._queue.put_nowait(sample)
                 return True
             except queue.Full:
-                try:
-                    self._queue.get_nowait()
-                except queue.Empty:  # pragma: no cover - raced with the writer
-                    continue
+                if not self._evict_oldest_sample():
+                    # Only stop markers are queued; those are never dropped.
+                    with self._lock:
+                        self._stats["dropped"] += 1
+                    return False
                 with self._lock:
                     self._stats["dropped"] += 1
+
+    def _evict_oldest_sample(self) -> bool:
+        """Free one queue slot by dropping the oldest queued sample.
+
+        Stop markers met on the way are put straight back at the tail, so a
+        concurrent :meth:`stop` keeps its wake-up signal. Re-queueing also
+        guarantees forward progress through the deque. Returns ``False`` when
+        only markers were queued and nothing safe could be evicted.
+        """
+        for _ in range(_MAX_MARKERS_STEPPED):
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:  # pragma: no cover - raced with the writer
+                return False
+            if isinstance(item, _StopMarker):
+                try:
+                    self._queue.put_nowait(item)
+                except queue.Full:  # pragma: no cover - transient
+                    return False
+                continue
+            return True
+        return False  # pragma: no cover - a queue full of stop markers
 
     def submit_payload(
         self,
@@ -218,10 +263,15 @@ class TelemetryWriter:
     def _is_duplicate(self, sample: SensorSample) -> bool:
         """Record ``sample`` in the dedupe window; ``True`` if already seen.
 
-        Callers must hold ``self._lock``. Frames without a firmware timestamp
-        cannot be compared, so they are always accepted. The window is pruned
-        against the sample's own receive time, not the wall clock, so replaying
-        an archived stream behaves the same as live traffic.
+        Callers must hold ``self._lock``. The key is ``device_ms`` alone: the
+        USB and BLE bridges both receive the same firmware frame, so a
+        per-source window would let the second transport through and store the
+        frame twice. The first accepted copy wins.
+
+        Frames without a firmware timestamp cannot be compared, so they are
+        always accepted. The window is pruned against the sample's own receive
+        time, not the wall clock, so replaying an archived stream behaves the
+        same as live traffic.
         """
         device_ms = sample.device_ms
         if device_ms is None:
@@ -236,20 +286,25 @@ class TelemetryWriter:
         for key in stale:
             del self._seen[key]
 
-        key = (sample.source, device_ms)
-        previous = self._seen.get(key)
+        previous = self._seen.get(device_ms)
         if previous is not None and abs(sample.ts_ms - previous) <= window:
             return True
-        self._seen[key] = sample.ts_ms
+        self._seen[device_ms] = sample.ts_ms
         return False
 
     # -- writer side -------------------------------------------------------
 
     def flush(self) -> int:
-        """Drain the queue from the calling thread. Returns rows committed."""
+        """Drain queued frames from the calling thread. Returns rows committed.
+
+        Shutdown-and-tests only, not a hot path: the writer thread is the
+        normal consumer, and a live producer could keep this loop fed forever.
+        Each call therefore stops after one queue capacity worth of rows, which
+        is every frame a stopped writer can have left behind.
+        """
         written = 0
         conn: sqlite3.Connection | None = None
-        while True:
+        while written < self._queue.maxsize:
             batch = self._take_batch(block=False)
             if not batch:
                 return written
@@ -257,6 +312,7 @@ class TelemetryWriter:
                 conn = self._flush_connection()
             self._write_batch(conn, batch)
             written += len(batch)
+        return written
 
     def stats(self) -> dict[str, int | float]:
         """Return a copy of the counters plus the current queue depth."""
@@ -313,15 +369,26 @@ class TelemetryWriter:
         return batch
 
     def _commit(self, conn: sqlite3.Connection, batch: list[SensorSample]) -> None:
-        """Write a batch, logging a database error instead of killing the thread.
+        """Write a batch, surviving any failure instead of killing the thread.
 
-        A failed batch is lost, but the thread survives so the next batch still
-        lands; dropping telemetry forever because one write hit a locked or
-        full disk would be the worse trade.
+        The catch is deliberately broad: a non-serializable ``extra`` raises
+        ``TypeError`` from the row builder, which is not a ``sqlite3.Error``.
+        Either way the batch is lost, but the thread keeps running so the next
+        batch still lands; losing telemetry forever because one frame was odd
+        would be the worse trade.
+
+        ``executemany`` leaves an implicit transaction open when it fails
+        partway, so the rollback is what stops the next commit from persisting
+        the partial batch.
         """
         try:
             self._write_batch(conn, batch)
-        except sqlite3.Error as exc:
+        except Exception as exc:  # noqa: BLE001 - the writer must outlive a bad row
+            with self._write_lock:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:  # pragma: no cover - connection already bad
+                    pass
             print(
                 f"telemetry-writer: dropped a batch of {len(batch)}: {exc}",
                 file=sys.stderr,
@@ -347,3 +414,15 @@ class TelemetryWriter:
                 ensure_telemetry_schema(conn)
                 self._flush_conn = conn
             return self._flush_conn
+
+    def _close_flush_connection(self) -> None:
+        """Close the caller-thread connection opened by :meth:`flush`, if any."""
+        with self._write_lock:
+            conn = self._flush_conn
+            self._flush_conn = None
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except sqlite3.Error:  # pragma: no cover - close on a broken handle
+            pass
