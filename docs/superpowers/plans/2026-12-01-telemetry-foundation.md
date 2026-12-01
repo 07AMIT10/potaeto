@@ -564,7 +564,10 @@ git commit -m "feat(telemetry): add rollups and batched retention"
 - Produces: `compute_cpu_pct(prev: HostSampleState, *, cpu_total: int, cpu_idle: int) -> float | None`.
 - Produces: `load_state(path: Path) -> HostSampleState | None`, `save_state(path: Path, state: HostSampleState) -> None`.
 - Produces: `write_host_sample(conn, sample: Mapping[str, Any]) -> None`.
-- Produces: `main(argv: list[str] | None = None) -> int`.
+- Produces: `maintain_host_rollups(conn, *, now_ms: int | None = None) -> dict[str, int]` — rebuilds the last two closed `host_1h`/`host_1d` buckets from `host_samples`/`host_1h`.
+- Produces: `prune_host(conn, *, now_ms: int | None = None, raw_days: int = 30, one_h_days: int = 730) -> dict[str, int]` — batched; 1d is never pruned.
+- Produces: `main(argv: list[str] | None = None) -> int` — after writing the sample, runs `maintain_host_rollups` and (at most hourly, tracked in `host_meta`) `prune_host`. The sampler is the only writer of `host.db`; no separate maintenance process.
+- `idle_s` semantics: emit `0.0` when `IdleHint=no` (the session is active), and compute `now - IdleSinceHintMonotonic` only when `IdleHint=yes`; otherwise the value becomes a “time since idle state last changed” counter that overstates idleness.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -583,7 +586,7 @@ from app.telemetry.host_schema import ensure_host_schema
 
 def test_cpu_percent_from_deltas():
     prev = HostSampleState(ts_ms=1_000, cpu_total=1000, cpu_idle=800)
-    assert compute_cpu_pct(prev, cpu_total=1400, cpu_idle=900) == 66.67
+    assert compute_cpu_pct(prev, cpu_total=1300, cpu_idle=900) == 66.67
     assert compute_cpu_pct(prev, cpu_total=1000, cpu_idle=800) is None
 
 

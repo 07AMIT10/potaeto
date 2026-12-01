@@ -739,7 +739,7 @@ pattern scripting, or a chart builder.
 | Sensor ingest | continuous | `TelemetryWriter` thread |
 | 1m rollup | every 60 s | writer/maintenance task |
 | 1h/1d rollup | every 5 min / daily | maintenance job |
-| Host sample | every 60 s | systemd timer in the core's install mode (`scripts/host-sample.py`) |
+| Host sample | every 60 s | systemd timer in the core's install mode (`scripts/host-sample.py`); the sampler also maintains host 1h/1d rollups and prunes in batches, so `host.db` keeps one writer |
 | Episode detection | every 5 min | scheduler job `patterns.detect` |
 | Matcher + notify | every 5 min | same job |
 | Daily features | 00:15 local | scheduler job `patterns.daily` |
