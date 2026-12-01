@@ -12,13 +12,58 @@ from app.telemetry.schema import ensure_telemetry_schema
 
 MINUTE_MS = 60_000
 BASE_MS = 1_800_000_000_000
+LIGHT_UP = [SignalSpec("light", "up", 20, 180)]
+SOUND_UP = [SignalSpec("sound", "up", 4, 300)]
+
+
+def _insert_room(
+    conn, bucket_ms, *, light=None, sound=None, press=None, n=60
+):
+    """Insert one 1m bucket; a ``None`` metric is absent, not zero."""
+    conn.execute(
+        "INSERT INTO telemetry_1m (bucket_ms, n, light_avg, light_max, n_light,"
+        " sound_avg, sound_max, n_sound, press_avg, press_min, press_max, n_press)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            bucket_ms,
+            n,
+            light,
+            light,
+            n if light is not None else 0,
+            sound,
+            sound,
+            n if sound is not None else 0,
+            press,
+            press,
+            press,
+            n if press is not None else 0,
+        ),
+    )
 
 
 def _insert_1m(conn, bucket_ms, light, sound, n=60):
-    conn.execute(
-        "INSERT INTO telemetry_1m (bucket_ms, n, light_avg, light_max, sound_avg, sound_max, n_light, n_sound) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (bucket_ms, n, light, light, sound, sound, n, n),
+    _insert_room(conn, bucket_ms, light=light, sound=sound, n=n)
+
+
+def _fill(conn, minutes, *, light=None, sound=None, press=None, n=60):
+    for minute in minutes:
+        _insert_room(
+            conn,
+            BASE_MS + minute * MINUTE_MS,
+            light=light(minute) if callable(light) else light,
+            sound=sound(minute) if callable(sound) else sound,
+            press=press(minute) if callable(press) else press,
+            n=n,
+        )
+    conn.commit()
+
+
+def _detect(conn, *, since_min=0, until_min, specs=LIGHT_UP):
+    return detect_episodes(
+        conn,
+        since_ms=BASE_MS + since_min * MINUTE_MS,
+        until_ms=BASE_MS + until_min * MINUTE_MS,
+        specs=specs,
     )
 
 
@@ -54,7 +99,9 @@ def test_gap_produces_low_quality_and_no_notification(tmp_path):
         until_ms=BASE_MS + 80 * MINUTE_MS,
         specs=[SignalSpec("light", "up", 20, 180)],
     )
-    assert episodes == [] or all(e.quality < 0.8 for e in episodes)
+    assert len(episodes) == 1
+    assert episodes[0].evidence["gap_count"] > 0
+    assert episodes[0].quality < 0.8
     conn.close()
 
 
@@ -89,11 +136,18 @@ def test_episode_carries_signals_evidence_and_dedupe_key(tmp_path):
         specs=[SignalSpec("light", "up", 20, 180)],
     )[0]
     assert episode.kind == "light_step"
-    assert episode.signals["light"]["before"] == 0
-    assert episode.signals["light"]["during"] == 80
-    assert episode.signals["light"]["delta"] == 80
+    signal = episode.signals["light"]
+    assert signal["before"] == 0
+    assert signal["during"] == 80
+    assert signal["delta"] == 80
+    assert isinstance(signal["start_ms"], int)
+    assert isinstance(signal["end_ms"], int)
+    assert signal["coverage"] == 1.0
+    assert signal["density"] == 1.0
+    assert signal["gap_count"] == 0
     assert episode.evidence["coverage"] == 1.0
     assert episode.evidence["gap_count"] == 0
+    assert episode.evidence["signals"]["light"]["stuck"] is True
     assert episode.dedupe_key == (
         f"room:light_step:{episode.start_ms}:{episode.end_ms}"
     )
@@ -159,4 +213,177 @@ def test_host_wifi_drop_is_detected(tmp_path):
     assert episodes[0].scope == "system"
     assert episodes[0].kind == "wifi_drop"
     assert episodes[0].signals["wifi"]["delta"] == -30
+    conn.close()
+
+
+def test_trailing_gap_after_the_run_is_counted(tmp_path):
+    """A sensor that stops when the run ends must not score a clean 1.0."""
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    for minute in range(101):
+        _insert_1m(conn, BASE_MS + minute * MINUTE_MS, 0 if minute < 60 else 80, 12)
+    conn.commit()
+    episodes = _detect(conn, until_min=200)
+    assert len(episodes) == 1
+    assert episodes[0].end_ms == BASE_MS + 101 * MINUTE_MS
+    assert episodes[0].evidence["gap_count"] > 0
+    assert episodes[0].evidence["adjacent_gap"] is True
+    assert episodes[0].quality < 0.8
+    conn.close()
+
+
+def test_run_continues_across_a_ten_minute_gap(tmp_path):
+    """High before and after a short gap is one episode, not two."""
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    for minute in range(101):
+        _insert_1m(conn, BASE_MS + minute * MINUTE_MS, 0 if minute < 60 else 80, 12)
+    for minute in range(111, 130):
+        _insert_1m(conn, BASE_MS + minute * MINUTE_MS, 80, 12)
+    conn.commit()
+    episodes = _detect(conn, until_min=130)
+    assert len(episodes) == 1
+    assert episodes[0].start_ms == BASE_MS + 60 * MINUTE_MS
+    assert episodes[0].end_ms == BASE_MS + 130 * MINUTE_MS
+    assert episodes[0].evidence["gap_count"] == 10
+    assert episodes[0].quality < 0.8
+    conn.close()
+
+
+def test_stuck_plateau_gets_a_quality_discount(tmp_path):
+    """A perfectly flat run is indistinguishable from a pinned sensor."""
+    flat = connect_telemetry_db(tmp_path / "flat.db")
+    ensure_telemetry_schema(flat)
+    varied = connect_telemetry_db(tmp_path / "varied.db")
+    ensure_telemetry_schema(varied)
+    _fill(flat, range(120), light=lambda m: 0 if m < 60 else 80)
+    _fill(
+        varied,
+        range(120),
+        light=lambda m: 0 if m < 60 else (80 if m % 2 else 85),
+    )
+    flat_episode = _detect(flat, until_min=120)[0]
+    varied_episode = _detect(varied, until_min=120)[0]
+    assert flat_episode.evidence["stuck"] is True
+    assert varied_episode.evidence["stuck"] is False
+    assert flat_episode.quality < varied_episode.quality
+    assert flat_episode.quality < 1.0
+    flat.close()
+    varied.close()
+
+
+def test_secondary_signal_outage_lowers_merged_quality(tmp_path):
+    """One signal's outage must discount the whole multi-signal episode."""
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    for minute in range(120):
+        light = 0 if minute < 60 else 80
+        sound = 12 if minute < 70 else 40
+        if 80 <= minute < 90:
+            sound = None
+        _insert_room(
+            conn,
+            BASE_MS + minute * MINUTE_MS,
+            light=light,
+            sound=sound,
+        )
+    conn.commit()
+    episodes = _detect(conn, until_min=120, specs=LIGHT_UP + SOUND_UP)
+    assert len(episodes) == 1
+    assert set(episodes[0].signals) == {"light", "sound"}
+    assert episodes[0].signals["sound"]["gap_count"] == 10
+    assert episodes[0].evidence["gap_count"] == 10
+    assert episodes[0].quality < 0.8
+    conn.close()
+
+
+def test_light_and_sound_merge_into_one_episode(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    for minute in range(120):
+        _insert_room(
+            conn,
+            BASE_MS + minute * MINUTE_MS,
+            light=0 if minute < 60 else 80,
+            sound=12 if minute < 70 else 40,
+        )
+    conn.commit()
+    episodes = _detect(conn, until_min=120, specs=LIGHT_UP + SOUND_UP)
+    assert len(episodes) == 1
+    assert set(episodes[0].signals) == {"light", "sound"}
+    assert episodes[0].signals["sound"]["before"] == 12
+    # Light starts first and has the larger effect size, so it owns the kind.
+    assert episodes[0].kind == "light_step"
+    conn.close()
+
+
+def test_baseline_lead_in_finds_an_onset_just_after_since(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    _fill(conn, range(120), light=lambda m: 0 if m < 62 else 80)
+    # ``since`` is minute 60; the onset is two minutes later and still needs
+    # the 30-minute baseline that sits before the requested window.
+    episodes = _detect(conn, since_min=60, until_min=120)
+    assert len(episodes) == 1
+    assert episodes[0].start_ms == BASE_MS + 62 * MINUTE_MS
+    conn.close()
+
+
+def test_episode_in_progress_at_since_is_not_lost(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    _fill(conn, range(120), light=lambda m: 0 if m < 50 else 80)
+    episodes = _detect(conn, since_min=60, until_min=120)
+    assert len(episodes) == 1
+    assert episodes[0].start_ms == BASE_MS + 50 * MINUTE_MS
+    conn.close()
+
+
+def test_a_sparse_minute_is_discounted(tmp_path):
+    clean = connect_telemetry_db(tmp_path / "clean.db")
+    ensure_telemetry_schema(clean)
+    sparse = connect_telemetry_db(tmp_path / "sparse.db")
+    ensure_telemetry_schema(sparse)
+    _fill(clean, range(120), light=lambda m: 0 if m < 60 else 80)
+    for minute in range(120):
+        _insert_room(
+            sparse,
+            BASE_MS + minute * MINUTE_MS,
+            light=0 if minute < 60 else 80,
+            n=1 if minute == 70 else 60,
+        )
+    sparse.commit()
+    clean_episode = _detect(clean, until_min=120)[0]
+    sparse_episode = _detect(sparse, until_min=120)[0]
+    assert clean_episode.signals["light"]["density"] == 1.0
+    assert sparse_episode.signals["light"]["density"] < 1.0
+    assert sparse_episode.quality < clean_episode.quality
+    clean.close()
+    sparse.close()
+
+
+def test_pressure_respects_the_thirty_minute_minimum(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    _fill(conn, range(200), press=1000)
+    for minute in range(60, 80):
+        conn.execute(
+            "UPDATE telemetry_1m SET press_avg = 1003 WHERE bucket_ms = ?",
+            (BASE_MS + minute * MINUTE_MS,),
+        )
+    for minute in range(120, 160):
+        conn.execute(
+            "UPDATE telemetry_1m SET press_avg = 1003 WHERE bucket_ms = ?",
+            (BASE_MS + minute * MINUTE_MS,),
+        )
+    conn.commit()
+    episodes = _detect(
+        conn,
+        until_min=200,
+        specs=[SignalSpec("press", "up", 1, 1800)],
+    )
+    # The 20-minute rise is below the 30-minute minimum; the 40-minute one
+    # is a real episode.
+    assert [e.start_ms for e in episodes] == [BASE_MS + 120 * MINUTE_MS]
+    assert episodes[0].kind == "pressure_change"
     conn.close()

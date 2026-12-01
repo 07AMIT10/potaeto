@@ -10,14 +10,28 @@ minutes back within 50% of the spec delta. A run shorter than the spec's
 minimum duration is dropped.
 
 Missing minutes are never zero-filled. Absence of a rollup bucket is absence
-of evidence, so it ends a run, counts towards the gap count, and lowers
-episode quality. That is what keeps a sensor outage from becoming a light
-step or a loud room.
+of evidence: it discounts coverage and quality and, when the value resumes
+still beyond the pre-gap baseline within 15 minutes, the same run continues
+across the gap instead of starting a second episode. A sensor outage therefore
+cannot turn into a clean light step or a clean loud room.
+
+Coverage is density-weighted: every bucket contributes at most ``1`` and only
+``n / median(n)`` of it when the rollup holds fewer frames than usual, so a
+one-frame minute does not score like a full one. Each signal in a merged
+episode carries its own coverage, density, and gap count, and the episode
+quality is the worst of them. A perfectly flat run cannot be told apart from a
+sensor pinned at one value, so it gets a confidence discount (but not a
+disqualification: a real light step is flat too).
 
 Runs of different signals that overlap, or sit within 15 minutes of each
-other, are merged into one multi-signal episode. The primary (highest-scoring)
-run supplies the episode ``kind``; each signal keeps its own before/during
-delta and its own start/end.
+other, merge into one multi-signal episode. The primary (highest-scoring) run
+supplies the episode ``kind``; each signal keeps its own before/during delta
+and its own start/end.
+
+The read starts :data:`LEAD_IN_MINUTES` before ``since_ms`` so a step that
+starts just after the requested boundary still has a baseline. Detected
+episodes are returned when they overlap ``[since_ms, until_ms)``, including one
+already in progress at ``since_ms``.
 
 Everything here is pure read-only analysis; persistence lives in
 ``app.db.repositories.patterns`` and orchestration in
@@ -28,7 +42,7 @@ from __future__ import annotations
 
 import sqlite3
 import statistics
-from collections.abc import Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -39,6 +53,11 @@ MINUTE_MS = 60_000
 #: the recent transition does not contaminate its own baseline.
 BASELINE_MINUTES = 30
 BASELINE_EXCLUDE_MINUTES = 5
+
+#: How far before ``since_ms`` the series is read: a full baseline plus the
+#: excluded tail, so an onset just after the boundary is still detectable.
+LEAD_IN_MINUTES = BASELINE_MINUTES + BASELINE_EXCLUDE_MINUTES
+LEAD_IN_MS = LEAD_IN_MINUTES * MINUTE_MS
 
 #: A baseline built from fewer minutes than this is not trusted; detection
 #: waits until the window refills. Five is the smallest sample for a median
@@ -56,14 +75,18 @@ MAD_SCALE = 3.0
 RETURN_FRACTION = 0.5
 RETURN_MINUTES = 5
 
-#: Runs closer than this merge into one episode.
+#: Runs closer than this merge into one episode, and a run may continue across
+#: a data gap up to this long when the value resumes beyond the baseline.
 MERGE_GAP_MS = 15 * MINUTE_MS
+MAX_RUN_GAP_MS = MERGE_GAP_MS
 
 #: Quality penalties. Coverage is already multiplicative, so these only
-#: discount the cases coverage alone misses.
+#: discount the cases coverage alone misses. The stuck discount is mild
+#: because every genuine light step is a flat plateau too; the brief keeps a
+#: clean step above the 0.8 notification gate, so the discount must as well.
 GAP_PENALTY_ADJACENT = 0.6
 GAP_PENALTY_INSIDE = 0.5
-STUCK_PENALTY = 0.5
+STUCK_PENALTY = 0.85
 
 #: Metric -> rollup column and episode kind, per scope. Only metrics with a
 #: catalogue kind are listed; an unknown metric is a programming error.
@@ -106,13 +129,18 @@ class SignalSpec:
 
 @dataclass(frozen=True)
 class EpisodeDraft:
-    """A detected occurrence, ready to be upserted as an ``episodes`` row."""
+    """A detected occurrence, ready to be upserted as an ``episodes`` row.
+
+    ``signals`` is keyed by metric and holds JSON numbers: ``before``,
+    ``during``, ``delta``, ``start_ms``/``end_ms`` (ints) plus this signal's
+    ``coverage``, ``density``, and ``gap_count`` (missing minutes).
+    """
 
     scope: str
     kind: str
     start_ms: int
     end_ms: int
-    signals: dict[str, dict[str, float]]
+    signals: dict[str, dict[str, float | int]]
     evidence: dict[str, Any]
     score: float
     quality: float
@@ -141,6 +169,14 @@ DEFAULT_HOST_SPECS: tuple[SignalSpec, ...] = (
 
 
 @dataclass(frozen=True)
+class _MetricSeries:
+    """One metric's values and per-bucket sample density."""
+
+    points: list[tuple[int, float]]
+    density: dict[int, float]
+
+
+@dataclass(frozen=True)
 class _Run:
     """One signal's uninterrupted excursion above its onset baseline."""
 
@@ -152,12 +188,30 @@ class _Run:
     baseline: float
     mad: float
     during: float
+    during_values: tuple[float, ...]
     delta: float
     score: float
 
 
-def _median(values: list[float]) -> float:
+@dataclass(frozen=True)
+class _SignalStats:
+    """Per-signal quality inputs, all measured on the same episode span."""
+
+    coverage: float
+    density: float
+    gap_count: int
+    adjacent: bool
+    inside: bool
+    stuck: bool
+    quality: float
+
+
+def _median(values: Sequence[float]) -> float:
     return float(statistics.median(values))
+
+
+def _floor_minute(value: int) -> int:
+    return (value // MINUTE_MS) * MINUTE_MS
 
 
 def _baseline(
@@ -192,9 +246,7 @@ def _is_beyond(
     return baseline - value > threshold
 
 
-def _still_beyond(
-    value: float, baseline: float, spec: SignalSpec
-) -> bool:
+def _still_beyond(value: float, baseline: float, spec: SignalSpec) -> bool:
     """Hysteresis test: stay inside 50% of the spec delta."""
     margin = RETURN_FRACTION * spec.delta
     if spec.direction == "up":
@@ -203,12 +255,12 @@ def _still_beyond(
 
 
 def _find_onset(
-    points: list[tuple[int, float]],
+    points: Sequence[tuple[int, float]],
     index: dict[int, float],
     spec: SignalSpec,
     start_index: int,
 ) -> int | None:
-    """Return the index of the first minute of a 3-minute qualifying run."""
+    """Return the index of the first minute of a qualifying run."""
     streak_start: int | None = None
     streak_length = 0
     previous_ms: int | None = None
@@ -230,8 +282,21 @@ def _find_onset(
         if streak_start is None:
             streak_start = position
         streak_length += 1
-        if streak_length >= MIN_TRIGGER_MINUTES:
+        if streak_length >= MIN_TRIGGER_MINUTES and streak_start is not None:
             return streak_start
+    return None
+
+
+def _find_resume(
+    index: dict[int, float], from_ms: int, until_ms: int
+) -> int | None:
+    """Return the first present bucket after ``from_ms`` inside the gap cap."""
+    limit = min(until_ms, from_ms + MAX_RUN_GAP_MS)
+    minute = from_ms
+    while minute <= limit:
+        if minute in index:
+            return minute
+        minute += MINUTE_MS
     return None
 
 
@@ -242,9 +307,16 @@ def _extend_run(
     onset_ms: int,
     onset_value: float,
     baseline: float,
+    mad: float,
     until_ms: int,
-) -> tuple[int, float]:
-    """Walk forward under hysteresis; return ``(end_ms, during_median)``."""
+) -> tuple[int, float, tuple[float, ...]]:
+    """Walk forward under hysteresis across gaps.
+
+    Returns ``(end_ms, during_median, during_values)``. A missing bucket ends
+    the run unless the value resumes within :data:`MAX_RUN_GAP_MS` still
+    beyond the onset threshold relative to the pinned baseline, in which case
+    the same run continues and the gap is recorded by quality.
+    """
     last_beyond = onset_ms
     returning = 0
     during: list[float] = [onset_value]
@@ -258,6 +330,15 @@ def _extend_run(
             break
         value = index.get(ms)
         if value is None:
+            resume_ms = _find_resume(index, ms, until_ms)
+            if resume_ms is not None:
+                resumed = index[resume_ms]
+                if _is_beyond(resumed, baseline, mad, spec):
+                    ms = resume_ms
+                    last_beyond = resume_ms
+                    returning = 0
+                    during.append(resumed)
+                    continue
             # A missing bucket is a gap, not a zero: the run stops here.
             end_ms = last_beyond + MINUTE_MS
             break
@@ -274,20 +355,21 @@ def _extend_run(
     # The onset minute necessarily belongs to the run; keep it even if the
     # loop stopped immediately at a gap.
     end_ms = max(end_ms, onset_ms + MINUTE_MS)
-    return end_ms, _median(during)
+    return end_ms, _median(during), tuple(during)
 
 
 def _detect_runs(
-    series: dict[str, list[tuple[int, float]]],
+    series: dict[str, _MetricSeries],
     spec: SignalSpec,
     kind: str,
     *,
     until_ms: int,
 ) -> list[_Run]:
     """Scan one metric for every qualifying step inside the window."""
-    points = series.get(spec.metric)
-    if not points:
+    checked = series.get(spec.metric)
+    if checked is None or not checked.points:
         return []
+    points = checked.points
     index = dict(points)
     runs: list[_Run] = []
 
@@ -299,16 +381,18 @@ def _detect_runs(
         onset_ms = points[onset_position][0]
         onset_value = points[onset_position][1]
         baseline = _baseline(index, onset_ms)
-        # ``_find_onset`` only returns minutes whose baseline was trusted.
-        assert baseline is not None
+        if baseline is None:  # pragma: no cover - _find_onset contract
+            position = onset_position + 1
+            continue
         median, mad = baseline
 
-        end_ms, during = _extend_run(
+        end_ms, during, during_values = _extend_run(
             index,
             spec,
             onset_ms=onset_ms,
             onset_value=onset_value,
             baseline=median,
+            mad=mad,
             until_ms=until_ms,
         )
         duration_ms = end_ms - onset_ms
@@ -325,6 +409,7 @@ def _detect_runs(
                     baseline=median,
                     mad=mad,
                     during=during,
+                    during_values=during_values,
                     delta=delta,
                     score=min(1.0, max(0.0, abs(delta) / denominator)),
                 )
@@ -339,7 +424,12 @@ def _detect_runs(
 
 
 def _merge_runs(runs: list[_Run]) -> list[list[_Run]]:
-    """Group runs that overlap or sit within 15 minutes of each other."""
+    """Group runs that overlap or sit within 15 minutes of each other.
+
+    Chaining is transitive: A-B and B-C may all land in one group even when
+    A and C are more than 15 minutes apart, because the group end is carried
+    forward as each run is absorbed.
+    """
     groups: list[list[_Run]] = []
     group_end_ms: int | None = None
     for run in sorted(runs, key=lambda item: (item.start_ms, item.end_ms)):
@@ -354,68 +444,82 @@ def _merge_runs(runs: list[_Run]) -> list[list[_Run]]:
     return groups
 
 
-def _quality(
-    index: dict[int, float],
+def _signal_stats(
+    series: _MetricSeries,
     *,
     start_ms: int,
     end_ms: int,
-    since_ms: int,
-) -> tuple[float, int, bool, bool, bool]:
-    """Return ``(coverage, gap_count, adjacent, inside, stuck)``.
+    until_ms: int,
+    data_start_ms: int,
+    during_values: tuple[float, ...],
+) -> _SignalStats:
+    """Measure coverage, density, gaps, and stuck for one signal in one pass.
 
-    Coverage counts minutes with a real value over the baseline-plus-episode
-    window (clamped to the requested range). A missing minute is a gap.
+    The window is the 30-minute baseline plus the episode, plus up to 15
+    minutes after the episode when the read reaches that far, so a trailing
+    outage is observable instead of being cut off at ``end_ms``.
     """
-    window_start = max(since_ms, start_ms - BASELINE_MINUTES * MINUTE_MS)
-    # Align to the UTC minute grid the rollups use, so a caller's arbitrary
-    # ``since_ms`` cannot shift every lookup by a partial minute.
-    window_start = (window_start // MINUTE_MS) * MINUTE_MS
-    window_end = max(end_ms, window_start + MINUTE_MS)
+    window_start = _floor_minute(
+        max(data_start_ms, start_ms - BASELINE_MINUTES * MINUTE_MS)
+    )
+    window_end = end_ms
+    if until_ms > end_ms:
+        window_end = min(until_ms, end_ms + MERGE_GAP_MS)
+    window_end = max(window_end, window_start + MINUTE_MS)
 
-    missing: list[int] = []
-    present = 0
     expected = 0
+    density_total = 0.0
+    present = 0
+    gap_count = 0
+    adjacent = False
+    inside = False
     for minute in range(window_start, window_end, MINUTE_MS):
         expected += 1
-        if index.get(minute) is None:
-            missing.append(minute)
-        else:
-            present += 1
+        bucket_density = series.density.get(minute)
+        if bucket_density is None:
+            gap_count += 1
+            if start_ms <= minute < end_ms:
+                inside = True
+            elif (
+                start_ms - MERGE_GAP_MS <= minute < start_ms
+                or end_ms <= minute < end_ms + MERGE_GAP_MS
+            ):
+                adjacent = True
+            continue
+        density_total += bucket_density
+        present += 1
 
-    coverage = 1.0 if expected == 0 else min(1.0, present / expected)
-
-    inside = any(start_ms <= minute < end_ms for minute in missing)
-    adjacent_window_start = start_ms - MERGE_GAP_MS
-    adjacent_window_end = end_ms + MERGE_GAP_MS
-    adjacent = any(
-        adjacent_window_start <= minute < start_ms
-        or end_ms <= minute < adjacent_window_end
-        for minute in missing
+    coverage = min(1.0, density_total / expected) if expected else 1.0
+    density = density_total / present if present else 0.0
+    stuck = (
+        len(during_values) >= 2 and min(during_values) == max(during_values)
     )
 
-    gap_count = 0
-    previous_missing = False
-    for minute in range(window_start, window_end, MINUTE_MS):
-        is_missing = index.get(minute) is None
-        if is_missing and not previous_missing:
-            gap_count += 1
-        previous_missing = is_missing
-
-    values = [
-        index[minute]
-        for minute in range(window_start, window_end, MINUTE_MS)
-        if minute in index
-    ]
-    stuck = len(values) >= 2 and min(values) == max(values)
-    return coverage, gap_count, adjacent, inside, stuck
+    gap_penalty = 1.0
+    if inside:
+        gap_penalty = GAP_PENALTY_INSIDE
+    elif adjacent:
+        gap_penalty = GAP_PENALTY_ADJACENT
+    stuck_penalty = STUCK_PENALTY if stuck else 1.0
+    quality = min(1.0, max(0.0, coverage * gap_penalty * stuck_penalty))
+    return _SignalStats(
+        coverage=coverage,
+        density=density,
+        gap_count=gap_count,
+        adjacent=adjacent,
+        inside=inside,
+        stuck=stuck,
+        quality=quality,
+    )
 
 
 def _build_episode(
     group: list[_Run],
-    series: dict[str, list[tuple[int, float]]],
+    series: dict[str, _MetricSeries],
     *,
     scope: str,
-    since_ms: int,
+    data_start_ms: int,
+    until_ms: int,
 ) -> EpisodeDraft:
     """Collapse one group of runs into a single episode draft."""
     primary = max(
@@ -427,49 +531,59 @@ def _build_episode(
 
     # One entry per metric: the strongest run wins when both directions of
     # the same metric landed in the group.
-    signals: dict[str, dict[str, float]] = {}
+    signals: dict[str, dict[str, float | int]] = {}
     baselines: dict[str, float] = {}
     mads: dict[str, float] = {}
+    stats: dict[str, _SignalStats] = {}
     for run in sorted(
         group, key=lambda item: (-item.score, -abs(item.delta), item.start_ms)
     ):
         if run.metric in signals:
             continue
+        signal_stats = _signal_stats(
+            series[run.metric],
+            start_ms=start_ms,
+            end_ms=end_ms,
+            until_ms=until_ms,
+            data_start_ms=data_start_ms,
+            during_values=run.during_values,
+        )
         signals[run.metric] = {
             "before": run.baseline,
             "during": run.during,
             "delta": run.delta,
-            "start_ms": float(run.start_ms),
-            "end_ms": float(run.end_ms),
+            "start_ms": run.start_ms,
+            "end_ms": run.end_ms,
+            "coverage": signal_stats.coverage,
+            "density": signal_stats.density,
+            "gap_count": signal_stats.gap_count,
         }
         baselines[run.metric] = run.baseline
         mads[run.metric] = run.mad
+        stats[run.metric] = signal_stats
 
-    index = dict(series.get(primary.metric, []))
-    coverage, gap_count, adjacent, inside, stuck = _quality(
-        index,
-        start_ms=start_ms,
-        end_ms=end_ms,
-        since_ms=since_ms,
-    )
-
-    gap_penalty = 1.0
-    if inside:
-        gap_penalty = GAP_PENALTY_INSIDE
-    elif adjacent:
-        gap_penalty = GAP_PENALTY_ADJACENT
-    stuck_penalty = STUCK_PENALTY if stuck else 1.0
-    quality = min(1.0, max(0.0, coverage * gap_penalty * stuck_penalty))
-
+    coverage = min(item.coverage for item in stats.values())
+    quality = min(item.quality for item in stats.values())
     evidence: dict[str, Any] = {
         "baseline": baselines,
         "mad": mads,
         "coverage": coverage,
-        "gap_count": gap_count,
-        "adjacent_gap": adjacent,
-        "inside_gap": inside,
-        "stuck": stuck,
+        "gap_count": max(item.gap_count for item in stats.values()),
+        "adjacent_gap": any(item.adjacent for item in stats.values()),
+        "inside_gap": any(item.inside for item in stats.values()),
+        "stuck": any(item.stuck for item in stats.values()),
         "primary_metric": primary.metric,
+        "signals": {
+            metric: {
+                "coverage": item.coverage,
+                "density": item.density,
+                "gap_count": item.gap_count,
+                "adjacent_gap": item.adjacent,
+                "inside_gap": item.inside,
+                "stuck": item.stuck,
+            }
+            for metric, item in stats.items()
+        },
     }
 
     return EpisodeDraft(
@@ -485,66 +599,103 @@ def _build_episode(
     )
 
 
-def _read_room_series(
-    conn: sqlite3.Connection, *, since_ms: int, until_ms: int
-) -> dict[str, list[tuple[int, float]]]:
-    """Read ``telemetry_1m`` averages, skipping null metrics per bucket."""
-    columns = [column for column, _kind in _ROOM_METRICS.values()]
-    metric_names = list(_ROOM_METRICS)
-    rows = conn.execute(
-        f"SELECT bucket_ms, {', '.join(columns)} FROM telemetry_1m"
-        " WHERE bucket_ms >= ? AND bucket_ms < ?"
-        " ORDER BY bucket_ms",
-        (since_ms, until_ms),
-    ).fetchall()
-
-    series: dict[str, list[tuple[int, float]]] = {
+def _to_series(
+    rows: Iterable[Any],
+    metric_names: Sequence[str],
+    *,
+    value_index: Callable[[int], int],
+    count_index: Callable[[int], int],
+) -> dict[str, list[tuple[int, float, int]]]:
+    """Turn SQL rows into ``(bucket, value, sample_count)`` per metric."""
+    series: dict[str, list[tuple[int, float, int]]] = {
         metric: [] for metric in metric_names
     }
     for row in rows:
         bucket_ms = int(row[0])
-        for offset, metric in enumerate(metric_names, start=1):
-            value = row[offset]
-            if value is not None:
-                series[metric].append((bucket_ms, float(value)))
+        for position, metric in enumerate(metric_names):
+            value = row[value_index(position)]
+            if value is None:
+                continue
+            count = row[count_index(position)]
+            series[metric].append(
+                (bucket_ms, float(value), max(0, int(count or 0)))
+            )
     return series
+
+
+def _build_series(
+    raw: dict[str, list[tuple[int, float, int]]],
+) -> dict[str, _MetricSeries]:
+    """Attach a per-bucket density, relative to the metric's usual count.
+
+    ``median_n`` is the median frame/sample count of the buckets that carried
+    a value for that metric; a bucket with fewer frames scores proportionally
+    lower. It is computed per read, not hardcoded, so it follows the sensor's
+    actual cadence.
+    """
+    series: dict[str, _MetricSeries] = {}
+    for metric, samples in raw.items():
+        counts = [count for _bucket, _value, count in samples if count > 0]
+        median_n = _median(counts) if counts else 0.0
+        density: dict[int, float] = {}
+        points: list[tuple[int, float]] = []
+        for bucket_ms, value, count in samples:
+            points.append((bucket_ms, value))
+            if median_n <= 0:
+                density[bucket_ms] = 1.0
+            else:
+                density[bucket_ms] = min(1.0, max(0.0, count / median_n))
+        series[metric] = _MetricSeries(points=points, density=density)
+    return series
+
+
+def _read_room_series(
+    conn: sqlite3.Connection, *, since_ms: int, until_ms: int
+) -> dict[str, _MetricSeries]:
+    """Read ``telemetry_1m`` averages and frame counts, skipping null values."""
+    metric_names = list(_ROOM_METRICS)
+    columns = [column for column, _kind in _ROOM_METRICS.values()]
+    rows = conn.execute(
+        f"SELECT bucket_ms, {', '.join(columns)}, n FROM telemetry_1m"
+        " WHERE bucket_ms >= ? AND bucket_ms < ?"
+        " ORDER BY bucket_ms",
+        (since_ms, until_ms),
+    ).fetchall()
+    raw = _to_series(
+        rows,
+        metric_names,
+        value_index=lambda position: 1 + position,
+        count_index=lambda _position: 1 + len(metric_names),
+    )
+    return _build_series(raw)
 
 
 def _read_host_series(
     conn: sqlite3.Connection, *, since_ms: int, until_ms: int
-) -> dict[str, list[tuple[int, float]]]:
+) -> dict[str, _MetricSeries]:
     """Aggregate raw host samples into 1-minute buckets per metric."""
     metric_names = list(_HOST_METRICS)
-    selected = ", ".join(
-        f"AVG({column})" for column, _kind in _HOST_METRICS.values()
+    aggregates = ", ".join(
+        f"AVG({column}), COUNT({column})"
+        for column, _kind in _HOST_METRICS.values()
     )
     rows = conn.execute(
         f"""
-        SELECT (ts_ms / ?) * ? AS bucket_ms, {selected}
+        SELECT (ts_ms / ?) * ? AS bucket_ms, {aggregates}
           FROM host_samples
          WHERE ts_ms >= ? AND ts_ms < ?
          GROUP BY (ts_ms / ?)
          ORDER BY bucket_ms
         """,
-        (
-            MINUTE_MS,
-            MINUTE_MS,
-            since_ms,
-            until_ms,
-            MINUTE_MS,
-        ),
+        (MINUTE_MS, MINUTE_MS, since_ms, until_ms, MINUTE_MS),
     ).fetchall()
-
-    series: dict[str, list[tuple[int, float]]] = {
-        metric: [] for metric in metric_names
-    }
-    for row in rows:
-        bucket_ms = int(row[0])
-        for offset, metric in enumerate(metric_names, start=1):
-            value = row[offset]
-            if value is not None:
-                series[metric].append((bucket_ms, float(value)))
-    return series
+    raw = _to_series(
+        rows,
+        metric_names,
+        value_index=lambda position: 1 + 2 * position,
+        count_index=lambda position: 2 + 2 * position,
+    )
+    return _build_series(raw)
 
 
 def _metric_kinds(scope: str) -> dict[str, tuple[str, str]]:
@@ -563,11 +714,16 @@ def detect_episodes(
     specs: Sequence[SignalSpec] | None = None,
     scope: str = "room",
 ) -> list[EpisodeDraft]:
-    """Detect episodes in ``[since_ms, until_ms)`` from rollups.
+    """Detect episodes overlapping ``[since_ms, until_ms)`` from rollups.
 
     ``scope="room"`` reads ``telemetry_1m``; ``scope="system"`` reads
     ``host_samples`` aggregated to 1-minute buckets. Both connections are
     expected to be read-only; nothing here writes.
+
+    The series is read from ``since_ms - 35 minutes`` so a step starting just
+    after the boundary has a full baseline, and an episode already in progress
+    at the boundary is still found. Only episodes whose span overlaps the
+    requested range are returned.
 
     Raises:
         ValueError: if ``scope`` is unknown or a spec names a metric that
@@ -588,10 +744,15 @@ def detect_episodes(
                 f"metric {spec.metric!r} has no {scope} signal definition"
             )
 
+    data_start_ms = _floor_minute(since_ms - LEAD_IN_MS)
     if scope == "room":
-        series = _read_room_series(conn, since_ms=since_ms, until_ms=until_ms)
+        series = _read_room_series(
+            conn, since_ms=data_start_ms, until_ms=until_ms
+        )
     else:
-        series = _read_host_series(conn, since_ms=since_ms, until_ms=until_ms)
+        series = _read_host_series(
+            conn, since_ms=data_start_ms, until_ms=until_ms
+        )
 
     runs: list[_Run] = []
     for spec in selected_specs:
@@ -599,10 +760,21 @@ def detect_episodes(
         runs.extend(_detect_runs(series, spec, kind, until_ms=until_ms))
 
     episodes = [
-        _build_episode(group, series, scope=scope, since_ms=since_ms)
+        _build_episode(
+            group,
+            series,
+            scope=scope,
+            data_start_ms=data_start_ms,
+            until_ms=until_ms,
+        )
         for group in _merge_runs(runs)
     ]
-    return sorted(episodes, key=lambda episode: episode.start_ms)
+    overlapping = [
+        episode
+        for episode in episodes
+        if episode.start_ms < until_ms and episode.end_ms > since_ms
+    ]
+    return sorted(overlapping, key=lambda episode: episode.start_ms)
 
 
 def detect_host_episodes(
