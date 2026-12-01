@@ -9,6 +9,8 @@ the writer in a later task.
 
 import json
 
+import pytest
+
 from app.hardware.arduino import ArduinoBridge
 from app.hardware.ble_bridge import BleBridge
 
@@ -22,6 +24,23 @@ class _FakeWriter:
     def submit(self, sample):
         self.samples.append(sample)
         return True
+
+
+class _ExplodingWriter:
+    """Writer stand-in whose sink fails on every frame."""
+
+    def submit(self, sample):
+        raise RuntimeError("queue exploded")
+
+
+class _AlertSpy:
+    """Stand-in alert manager recording the telemetry frames it receives."""
+
+    def __init__(self):
+        self.calls = []
+
+    def check_telemetry(self, telemetry):
+        self.calls.append(telemetry)
 
 
 def _serial_event_count(db):
@@ -77,7 +96,8 @@ def test_ble_telemetry_goes_to_writer(db):
     bridge.record_event("telemetry", {"temp": 21.5, "t": 123})
     assert len(writer.samples) == 1
     assert writer.samples[0].temp_c == 21.5
-    # BLE frames must not be mistaken for USB frames by the dedupe window.
+    # The prefix only records the transport in ``source``; dedupe remains
+    # cross-source (keyed on device_ms alone), so BLE frames are not exempt.
     assert writer.samples[0].source == "ble"
     assert _serial_event_count(db) == 0
 
@@ -96,3 +116,41 @@ def test_ble_without_writer_legacy_path_is_unchanged(db):
     rows = db.execute("SELECT event_type FROM serial_events").fetchall()
     assert len(rows) == 1
     assert rows[0][0] == "ble_telemetry"
+
+
+# -- Sink robustness ------------------------------------------------------
+
+BRIDGE_CLASSES = [
+    pytest.param(ArduinoBridge, id="arduino"),
+    pytest.param(BleBridge, id="ble"),
+]
+
+
+@pytest.mark.parametrize("bridge_cls", BRIDGE_CLASSES)
+def test_writer_failure_is_contained_and_frame_dropped(db, caplog, bridge_cls):
+    """A broken sink must not escape into the reader loop or the legacy table."""
+    bridge = bridge_cls(db=db, telemetry_writer=_ExplodingWriter())
+
+    with caplog.at_level("WARNING"):
+        bridge.record_event("telemetry", {"temp": 21.5})
+
+    assert "Failed to enqueue" in caplog.text
+    assert _serial_event_count(db) == 0
+
+
+@pytest.mark.parametrize("bridge_cls", BRIDGE_CLASSES)
+def test_alert_manager_still_sees_telemetry_when_writer_is_set(
+    db, monkeypatch, bridge_cls
+):
+    """Wiring the writer must not bypass the in-process alert manager."""
+    spy = _AlertSpy()
+    monkeypatch.setattr("app.hardware.alerts.get_alert_manager", lambda: spy)
+    writer = _FakeWriter()
+    bridge = bridge_cls(db=db, telemetry_writer=writer)
+
+    bridge.record_event("telemetry", {"temp": 21.5, "t": 123})
+
+    assert len(spy.calls) == 1
+    assert spy.calls[0]["temp"] == 21.5
+    assert len(writer.samples) == 1
+    assert _serial_event_count(db) == 0

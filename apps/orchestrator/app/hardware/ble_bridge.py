@@ -434,8 +434,10 @@ class BleBridge:
 
         When a ``telemetry_writer`` is configured, telemetry is canonicalized
         and enqueued there instead of being inserted into ``serial_events``.
-        BLE frames are tagged with the ``ble_`` prefix so the writer never
-        confuses them with USB frames from the same robot.
+        The event type is tagged with the ``ble_`` prefix so the sample records
+        its transport (``source="ble"``). Dedupe stays cross-source by design:
+        the writer keys on the firmware timestamp alone and keeps the first
+        accepted copy, so the tag does not exempt BLE frames from it.
         """
         is_telemetry = event_type in ("telemetry", "ble_telemetry")
         if is_telemetry:
