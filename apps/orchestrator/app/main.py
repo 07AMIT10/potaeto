@@ -40,6 +40,7 @@ from app.api.models import router as models_router
 from app.api.monitor import router as monitor_router
 from app.api.movement import router as movement_router
 from app.api.notes import router as notes_router
+from app.api.patterns import router as patterns_router
 from app.api.polestar import router as polestar_router
 from app.api.reading import router as reading_router
 from app.api.robot import router as robot_router
@@ -312,6 +313,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(hardware_router)
     app.include_router(robot_router)
     app.include_router(monitor_router)
+    app.include_router(patterns_router)
     app.include_router(workflows_router)
     app.include_router(executive_router)
     app.include_router(tasks_router)
