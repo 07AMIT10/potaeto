@@ -1,17 +1,24 @@
-"""End-to-end proof of the Insights awareness loop.
+"""End-to-end proof of the Insights awareness loop on production-shape data.
 
 The flow is the product promise: detect a recurring room routine from the
 rollups, let the user name it, notice the next occurrence, deliver one
 proactive note, and let feedback move confidence without a detector run
 clobbering the user's decision. Every store here is a temp file, every clock is
-explicit, and the timezone is UTC so the test cannot depend on the machine's
-zone or on the wall-clock hour the suite happens to run at.
+a fixed epoch, and the timezone is UTC so the test cannot depend on the
+machine's zone or on the wall-clock hour the suite happens to run at.
 
-The plateau cycles through three values whose median is the design's 80/25.
-That keeps the circular baseline's MAD wide enough that the return to 0 is not
-also detected as a downward step; a flat plateau would merge the up and down
-runs into one low-quality episode. The median remains exactly 80 light / 25
-sound, so the asserted evidence is the routine the task describes.
+The seed is deliberately continuous rather than a short evening window: every
+one of the 14 days carries a full 1440 minutes of ``telemetry_1m``, with light
+0 everywhere except an 80 plateau from 19:40 to 21:10 and sound 12 rising to
+25 for the same span. A short window leaves a gap from 23:00 to 18:50 and hides
+the production failure mode: on continuous data the lights-off return sits
+immediately behind the lights-on step, so an unwary merge chains the entire
+fortnight into one episode and no night ever closes. With the detector's
+up-only light/sound specs, direction-aware merge, and four-hour run cap, the
+continuous store yields exactly one finished episode per evening. The flat
+plateau is intentional: it is what a real lights-on routine looks like, and it
+earns only the documented stuck discount (0.85), still above the 0.8 notify
+gate.
 """
 
 from __future__ import annotations
@@ -42,21 +49,25 @@ from app.telemetry.schema import ensure_telemetry_schema
 MINUTE_MS = 60_000
 DAY_MS = 86_400_000
 
-#: 21:16 UTC: the evening routine ended at 21:10 and six minutes back at the
-#: baseline satisfy the detector's five-minute return hysteresis, so today is a
-#: completed occurrence rather than an open run.
-NOW = datetime(2026, 12, 1, 21, 16, tzinfo=UTC)
-NOW_MS = int(NOW.timestamp() * 1000)
+#: 2026-11-01T00:00:00Z. A fixed, past epoch keeps the app's rollup maintenance
+#: (which rebuilds the two most recent real-time minutes) from rewriting the
+#: seeded store, and makes every local minute below a UTC minute.
+BASE_MS = 1_793_491_200_000
+SEED_DAYS = 14
+
+#: Day 15, 12:00 UTC: after all 14 continuous days, before day 15's routine.
+NOW = datetime(2026, 11, 15, 12, 0, tzinfo=UTC)
+NOW_MS = 1_794_744_000_000
 
 ONSET_MINUTE = 19 * 60 + 40
 END_MINUTE = 21 * 60 + 10
-SEED_START_MINUTE = 18 * 60 + 50
-SEED_END_MINUTE = 23 * 60
 
-#: Median 80 for light and 25 for sound; the spread suppresses a mirror-image
-#: downward step when the routine returns to baseline.
-LIGHT_CYCLE = (40.0, 80.0, 120.0)
-SOUND_CYCLE = (16.65, 25.0, 33.35)
+#: The design's routine: light 0 baseline, an 80 plateau; sound 12 baseline,
+#: 25 during. Flat on purpose, matching a real lights-on / fan-on evening.
+LIGHT_BASELINE = 0.0
+LIGHT_DURING = 80.0
+SOUND_BASELINE = 12.0
+SOUND_DURING = 25.0
 
 PATTERN_FIELDS = {
     "id",
@@ -92,10 +103,13 @@ EPISODE_FIELDS = {
 }
 
 
-def _day_start_ms(now: datetime) -> int:
-    return int(
-        datetime(now.year, now.month, now.day, tzinfo=UTC).timestamp() * 1000
-    )
+def _day_start_ms(day_index: int) -> int:
+    """Start of the ``day_index``-th seeded day (0 is 2026-11-01)."""
+    return BASE_MS + day_index * DAY_MS
+
+
+def _onset_ms(day_index: int) -> int:
+    return _day_start_ms(day_index) + ONSET_MINUTE * MINUTE_MS
 
 
 def _room_row(
@@ -146,33 +160,34 @@ INSERT OR REPLACE INTO telemetry_1m (
 """
 
 
-def _seed_telemetry(path, *, now: datetime = NOW, days: int = 14) -> None:
-    """Seed ``days`` calendar days of the evening routine into a 1m store.
-
-    Days are counted backwards from ``now``'s UTC date, so ``days=14`` includes
-    today. Today is truncated at ``now`` so ``_signal_stats`` never sees a
-    trailing gap that would silently discount the episode quality.
-    """
-    conn = connect_telemetry_db(path)
-    ensure_telemetry_schema(conn)
-    now_ms = int(now.timestamp() * 1000)
-    day_start = _day_start_ms(now)
+def _seed_day(conn, day_start_ms: int) -> None:
+    """Seed one continuous 24-hour day, all 1440 minute buckets, no gaps."""
     rows: list[tuple[object, ...]] = []
-    for offset in range(days):
-        day = day_start - offset * DAY_MS
-        for minute in range(SEED_START_MINUTE, SEED_END_MINUTE + 1):
-            bucket_ms = day + minute * MINUTE_MS
-            if bucket_ms > now_ms:
-                continue
-            if ONSET_MINUTE <= minute < END_MINUTE:
-                index = (minute - ONSET_MINUTE) % len(LIGHT_CYCLE)
-                light = LIGHT_CYCLE[index]
-                sound = SOUND_CYCLE[index]
-            else:
-                light, sound = 0.0, 12.0
-            rows.append(_room_row(bucket_ms, light=light, sound=sound))
+    for minute in range(24 * 60):
+        if ONSET_MINUTE <= minute < END_MINUTE:
+            light, sound = LIGHT_DURING, SOUND_DURING
+        else:
+            light, sound = LIGHT_BASELINE, SOUND_BASELINE
+        rows.append(
+            _room_row(day_start_ms + minute * MINUTE_MS, light=light, sound=sound)
+        )
     conn.executemany(_ROOM_INSERT, rows)
     conn.commit()
+
+
+def _seed_continuous(path, *, days: int = SEED_DAYS) -> None:
+    """Seed ``days`` full calendar days of the evening routine, back to back."""
+    conn = connect_telemetry_db(path)
+    ensure_telemetry_schema(conn)
+    for day_index in range(days):
+        _seed_day(conn, _day_start_ms(day_index))
+    conn.close()
+
+
+def _add_day(path, day_index: int) -> None:
+    """Append one more continuous day to an already seeded store."""
+    conn = connect_telemetry_db(path)
+    _seed_day(conn, _day_start_ms(day_index))
     conn.close()
 
 
@@ -182,22 +197,16 @@ def _ensure_host_store(path) -> None:
     conn.close()
 
 
-def _today_onset_ms(now: datetime) -> int:
-    return _day_start_ms(now) + ONSET_MINUTE * MINUTE_MS
-
-
 def _prepare_flow(tmp_path):
-    """Build isolated app/telemetry/host stores with one named routine."""
+    """Build isolated app/telemetry/host stores with a continuous 14-day seed."""
     app_db_path = tmp_path / "app.db"
     conn = connect_db(app_db_path)
     run_migrations(conn)
-    ConversationRepo(conn).ensure_conversation(
-        LOCAL_USER_ID, PRIMARY_ENTITY_ID
-    )
+    ConversationRepo(conn).ensure_conversation(LOCAL_USER_ID, PRIMARY_ENTITY_ID)
     telemetry_path = tmp_path / "telemetry.db"
     host_path = tmp_path / "host.db"
     _ensure_host_store(host_path)
-    _seed_telemetry(telemetry_path, now=NOW, days=14)
+    _seed_continuous(telemetry_path, days=SEED_DAYS)
     service = PatternService(
         conn,
         telemetry_db_path=telemetry_path,
@@ -207,52 +216,83 @@ def _prepare_flow(tmp_path):
     return conn, service, telemetry_path, host_path, app_db_path
 
 
-def test_evening_light_pattern_end_to_end(tmp_path):
-    conn, service, telemetry_path, _host_path, _app_db_path = _prepare_flow(
-        tmp_path
-    )
+def test_continuous_evening_light_end_to_end(tmp_path):
+    conn, service, telemetry_path, _host_path, _app_db_path = _prepare_flow(tmp_path)
 
-    # 1. Detect the routine: one candidate built from 14 clean occurrences.
+    # 1. Detect from 14 continuous days. Exactly one finished episode per
+    #    evening proves the lights-off return did not chain the fortnight.
     first = service.run_detection(now_ms=NOW_MS, notify=False)
     assert first == {
-        "episodes": 14,
+        "episodes": SEED_DAYS,
         "candidates": 1,
         "matched": 0,
         "notified": 0,
     }
+    starts = [
+        row[0]
+        for row in conn.execute("SELECT start_ms FROM episodes ORDER BY start_ms")
+    ]
+    assert starts == [_onset_ms(day) for day in range(SEED_DAYS)]
+    for row in conn.execute("SELECT evidence_json FROM episodes"):
+        evidence = json.loads(row[0])
+        assert evidence["gap_count"] == 0
+        assert evidence["coverage"] == 1.0
+
     candidates = service.candidates()
     assert len(candidates) == 1
     candidate = candidates[0]
     assert candidate.status == "candidate"
-    assert candidate.occurrence_count >= 5
-    assert candidate.occurrence_count == 14
+    assert candidate.occurrence_count >= SEED_DAYS
+    assert candidate.occurrence_count == SEED_DAYS
     variant = (candidate.signature_json or {})["variants"][0]
     assert variant["time_of_day"]["median_local"] == "19:40"
     assert {
-        (signal["metric"], signal["direction"])
-        for signal in variant["signals"]
+        (signal["metric"], signal["direction"]) for signal in variant["signals"]
     } == {("light", "up"), ("sound", "up")}
+    assert {signal["direction"] for signal in variant["signals"]} == {"up"}
     assert candidate.confidence >= 0.5
 
-    # 2. Name it. Naming is the user's signal, so confidence restarts at 0.5.
-    named = service.name_pattern(
-        candidate.id, "evening lights", notes="desk lamp"
-    )
+    # Name it. Naming is the user's signal, so confidence restarts at 0.5.
+    named = service.name_pattern(candidate.id, "evening lights", notes="desk lamp")
     assert named.status == "named"
     assert named.confidence == 0.5
     assert named.created_by == "user"
 
-    # Today's episode is already part of the 14-day seed. Re-running the seed
-    # is the plan's explicit "seed today's episode" step and must stay
-    # idempotent (no duplicate episode rows).
-    _seed_telemetry(telemetry_path, now=NOW, days=1)
-    assert conn.execute("SELECT COUNT(*) FROM episodes").fetchone()[0] == 14
+    # 2. Day 15 arrives as another fully continuous day. While the routine is
+    #    still running (20:00), it is one open episode row: not linked, not
+    #    counted, not announced, and it does not fork a new row on re-scan.
+    _add_day(telemetry_path, SEED_DAYS)
+    open_start = _onset_ms(SEED_DAYS)
+    open_now = _day_start_ms(SEED_DAYS) + 20 * 60 * MINUTE_MS
+    opened = service.run_detection(now_ms=open_now, notify=True)
+    assert opened["notified"] == 0
+    rows = conn.execute(
+        "SELECT id, ended, truncated, notified_at FROM episodes WHERE start_ms = ?",
+        (open_start,),
+    ).fetchall()
+    assert len(rows) == 1
+    assert rows[0]["ended"] == 0
+    assert rows[0]["truncated"] == 0
+    assert rows[0]["notified_at"] is None
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM sync_changes").fetchone()[0] == 0
 
-    # 3. Recur: the named pattern matches today's episode and one note lands.
-    second = service.run_detection(now_ms=NOW_MS, notify=True)
-    assert second["episodes"] == 14
-    assert second["matched"] == 14
-    assert second["notified"] == 1
+    rescanned = service.run_detection(now_ms=open_now + 5 * MINUTE_MS, notify=True)
+    assert rescanned["notified"] == 0
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM episodes WHERE start_ms = ?",
+            (open_start,),
+        ).fetchone()[0]
+        == 1
+    )
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+
+    # 3. The routine ended at 21:10. At 21:15 it is a completed occurrence
+    #    inside the recency gate, so exactly one proactive note lands.
+    closed_now = _day_start_ms(SEED_DAYS) + 21 * 60 * MINUTE_MS + 15 * MINUTE_MS
+    closed = service.run_detection(now_ms=closed_now, notify=True)
+    assert closed["notified"] == 1
 
     messages = conn.execute(
         "SELECT id, role, channel, content, meta_json FROM messages"
@@ -272,16 +312,18 @@ def test_evening_light_pattern_end_to_end(tmp_path):
     )
 
     today = conn.execute(
-        "SELECT id, notified_at FROM episodes WHERE start_ms = ?",
-        (_today_onset_ms(NOW),),
+        "SELECT id, ended, truncated, notified_at FROM episodes WHERE start_ms = ?",
+        (open_start,),
     ).fetchone()
     assert today is not None
+    assert today["ended"] == 1
+    assert today["truncated"] == 0
     assert today["notified_at"] is not None
     assert json.loads(message["meta_json"])["episode_id"] == today["id"]
 
-    # A second run must not duplicate the note or its sync row.
-    third = service.run_detection(now_ms=NOW_MS, notify=True)
-    assert third["notified"] == 0
+    # A second closed-run scan must not duplicate the note or its sync row.
+    again = service.run_detection(now_ms=closed_now + 5 * MINUTE_MS, notify=True)
+    assert again["notified"] == 0
     assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
     assert (
         conn.execute(
@@ -290,14 +332,25 @@ def test_evening_light_pattern_end_to_end(tmp_path):
         == 1
     )
 
-    # 4. Feedback: rejection lowers confidence, and a detector run must keep it.
+    # 4. Day 16 has no new episode. Running at 19:00 must not replay yesterday
+    #    as a fresh note.
+    next_day_now = _day_start_ms(SEED_DAYS + 1) + 19 * 60 * MINUTE_MS
+    backlog = service.run_detection(now_ms=next_day_now, notify=True)
+    assert backlog["notified"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 1
+    notified = conn.execute(
+        "SELECT start_ms FROM episodes WHERE notified_at IS NOT NULL"
+    ).fetchall()
+    assert [row[0] for row in notified] == [open_start]
+
+    # 5. Feedback: a rejection lowers confidence and survives a detector run.
     service.record_feedback(today["id"], "rejected")
     rejected = PatternRepo(conn).get(candidate.id)
     assert rejected.confidence == 0.4
     assert rejected.status == "named"
     assert rejected.name == "evening lights"
 
-    service.run_detection(now_ms=NOW_MS, notify=False)
+    service.run_detection(now_ms=next_day_now, notify=False)
     preserved = PatternRepo(conn).get(candidate.id)
     assert preserved.confidence == 0.4
     assert preserved.status == "named"
@@ -310,7 +363,7 @@ def test_evening_light_pattern_end_to_end(tmp_path):
     assert PatternRepo(conn).get(candidate.id).confidence == 0.6
     assert PatternRepo(conn).get(candidate.id).status == "named"
 
-    # 5. Quiet hours suppress a 23:30 local note.
+    # 6. Quiet hours suppress a 23:30 local note.
     notifier = ProactiveNotifier(
         conn,
         user_id=LOCAL_USER_ID,
@@ -324,17 +377,40 @@ def test_evening_light_pattern_end_to_end(tmp_path):
         notifier.notify(
             pattern,
             episode,
-            now=datetime(2026, 12, 1, 23, 30, tzinfo=UTC),
+            now=datetime(2026, 11, 16, 23, 30, tzinfo=UTC),
         )
         is None
     )
     conn.close()
 
 
-def test_patterns_api_end_to_end_wire_contract(tmp_path):
-    conn, service, telemetry_path, host_path, app_db_path = _prepare_flow(
-        tmp_path
+def test_recency_gate_blocks_a_backlog_note(tmp_path):
+    """An old, un-notified occurrence must not arrive as "it happened today"."""
+    conn, service, _telemetry_path, _host_path, _app_db_path = _prepare_flow(tmp_path)
+    service.run_detection(now_ms=NOW_MS, notify=False)
+    candidate = service.candidates()[0]
+    service.name_pattern(candidate.id, "evening lights")
+
+    # Next day at 19:00, before the routine starts. Every matched occurrence
+    # (the most recent ended yesterday at 21:10) is hours outside the 15-minute
+    # recency window, so the run links them but sends nothing.
+    backlog_now = _day_start_ms(SEED_DAYS) + 19 * 60 * MINUTE_MS
+    result = service.run_detection(now_ms=backlog_now, notify=True)
+
+    assert result["matched"] >= SEED_DAYS - 1
+    assert result["notified"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM episodes WHERE notified_at IS NOT NULL"
+        ).fetchone()[0]
+        == 0
     )
+    conn.close()
+
+
+def test_patterns_api_end_to_end_wire_contract(tmp_path):
+    conn, service, telemetry_path, host_path, app_db_path = _prepare_flow(tmp_path)
     counts = service.run_detection(now_ms=NOW_MS, notify=False)
     assert counts["candidates"] == 1
     candidate = service.candidates()[0]
@@ -363,9 +439,7 @@ def test_patterns_api_end_to_end_wire_contract(tmp_path):
         assert client.get("/v1/patterns/candidates").status_code == 401
 
         pairing = PairingService(client.app.state.db)
-        token = pairing.exchange(
-            pairing.create_code(LOCAL_USER_ID), "e2e-device"
-        ).token
+        token = pairing.exchange(pairing.create_code(LOCAL_USER_ID), "e2e-device").token
         headers = {"Authorization": f"Bearer {token}"}
 
         listed = client.get("/v1/patterns", headers=headers)
@@ -408,7 +482,7 @@ def test_patterns_api_end_to_end_wire_contract(tmp_path):
             timezone="UTC",
         )
         relinked = bridge.run_detection(now_ms=NOW_MS, notify=False)
-        assert relinked["matched"] == 14
+        assert relinked["matched"] == SEED_DAYS
 
         detail = client.get(f"/v1/patterns/{candidate.id}", headers=headers)
         assert detail.status_code == 200
@@ -419,11 +493,10 @@ def test_patterns_api_end_to_end_wire_contract(tmp_path):
         }
         assert detail.json()["pattern"]["id"] == candidate.id
         occurrences = detail.json()["occurrences"]
-        assert len(occurrences) == 14
+        assert len(occurrences) == SEED_DAYS
         assert set(occurrences[0]) == EPISODE_FIELDS
         assert all(
-            occurrence["pattern_id"] == candidate.id
-            for occurrence in occurrences
+            occurrence["pattern_id"] == candidate.id for occurrence in occurrences
         )
         assert isinstance(detail.json()["what_else_changed"], list)
 
@@ -440,10 +513,7 @@ def test_patterns_api_end_to_end_wire_contract(tmp_path):
         refreshed = client.get(f"/v1/patterns/{candidate.id}", headers=headers)
         assert refreshed.json()["pattern"]["confidence"] == 0.6
 
-        assert (
-            client.get("/v1/patterns/p_missing", headers=headers).status_code
-            == 404
-        )
+        assert client.get("/v1/patterns/p_missing", headers=headers).status_code == 404
 
 
 def test_pattern_jobs_context_and_prompt_wiring(db, tmp_path):
@@ -570,16 +640,14 @@ def test_pattern_jobs_context_and_prompt_wiring(db, tmp_path):
     assert "Room:" in prompt
 
 
-def test_shadow_run_on_fourteen_days_reports_one_candidate(tmp_path):
-    """Notifications disabled: the synthetic 14-day store yields one candidate."""
-    conn, service, _telemetry_path, _host_path, _app_db_path = _prepare_flow(
-        tmp_path
-    )
+def test_shadow_run_on_continuous_fourteen_days_reports_one_candidate(tmp_path):
+    """Notifications disabled: the continuous 14-day store yields one candidate."""
+    conn, service, _telemetry_path, _host_path, _app_db_path = _prepare_flow(tmp_path)
 
     counts = service.run_detection(now_ms=NOW_MS, notify=False)
 
     assert counts == {
-        "episodes": 14,
+        "episodes": SEED_DAYS,
         "candidates": 1,
         "matched": 0,
         "notified": 0,
@@ -587,32 +655,17 @@ def test_shadow_run_on_fourteen_days_reports_one_candidate(tmp_path):
     candidates = service.candidates()
     assert len(candidates) == 1
     candidate = candidates[0]
-    assert candidate.occurrence_count == 14
+    assert candidate.occurrence_count == SEED_DAYS
     assert candidate.first_seen_ms < candidate.last_seen_ms
-    assert (
-        conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
-    )
-    conn.close()
-
-
-def test_named_pattern_with_no_new_occurrence_does_not_notify(tmp_path):
-    """A day with no new episode must not announce yesterday's occurrence."""
-    conn, service, _telemetry_path, _host_path, _app_db_path = _prepare_flow(
-        tmp_path
-    )
-    service.run_detection(now_ms=NOW_MS, notify=False)
-    candidate = service.candidates()[0]
-    service.name_pattern(candidate.id, "evening lights")
-
-    counts = service.run_detection(now_ms=NOW_MS + DAY_MS, notify=True)
-
-    assert counts["matched"] >= 13
-    assert counts["notified"] == 0
     assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
-    assert (
-        conn.execute(
-            "SELECT COUNT(*) FROM episodes WHERE notified_at IS NOT NULL"
-        ).fetchone()[0]
-        == 0
+    # One finished episode per seeded evening, zero false chains.
+    starts = [
+        row[0]
+        for row in conn.execute("SELECT start_ms FROM episodes ORDER BY start_ms")
+    ]
+    assert starts == [_onset_ms(day) for day in range(SEED_DAYS)]
+    assert all(
+        json.loads(row[0])["gap_count"] == 0
+        for row in conn.execute("SELECT evidence_json FROM episodes")
     )
     conn.close()
