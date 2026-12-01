@@ -22,7 +22,8 @@ PATTERN_STATUSES = ("candidate", "named", "ignored", "paused", "merged")
 EPISODE_STATUSES = ("detected", "confirmed", "rejected")
 CREATED_BY_VALUES = ("system", "user")
 
-#: Upper bound for one history read; callers page by moving ``since_ms``.
+#: Hard upper bound for one history read; larger ``limit`` values are clamped
+#: to this, so callers page by moving ``since_ms`` instead.
 MAX_LIST_LIMIT = 100
 
 _PATTERN_JSON_FIELDS = ("signature_json", "schedule_json")
@@ -66,6 +67,28 @@ def _now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat()
 
 
+def _utc_iso(value: str, field: str) -> str:
+    """Normalize an ISO-8601 instant to UTC with second precision.
+
+    ``notified_at`` is compared lexicographically, so every stored value must
+    share one form. A caller's offset or microsecond precision would otherwise
+    make ``notified_at >= ?`` compare the wrong instants. A naive value is
+    treated as UTC.
+
+    Raises:
+        ValueError: if ``value`` is not a parseable ISO-8601 instant.
+    """
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be an ISO-8601 instant")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(f"{field} must be an ISO-8601 instant") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC).replace(microsecond=0).isoformat()
+
+
 def _choice(value: str, allowed: Sequence[str], field: str) -> str:
     """Validate an enum-like value before it reaches the database."""
     if value not in allowed:
@@ -74,12 +97,25 @@ def _choice(value: str, allowed: Sequence[str], field: str) -> str:
 
 
 def _values(fields: dict[str, Any], allowed: Sequence[str]) -> dict[str, Any]:
-    """Validate a patch payload against a column whitelist and encode JSON."""
+    """Validate a patch payload against a column whitelist and encode JSON.
+
+    ``None`` is rejected for JSON columns: ``dump_json(None)`` would store the
+    literal text ``null``, which ``json.loads`` returns as ``None`` and every
+    reader would then have to special-case.
+
+    Raises:
+        ValueError: if a column is not updatable or a JSON value is ``None``.
+    """
     values: dict[str, Any] = {}
     for column, value in fields.items():
         if column not in allowed:
             raise ValueError(f"column {column!r} is not updatable")
-        values[column] = dump_json(value) if column.endswith("_json") else value
+        if column.endswith("_json"):
+            if value is None:
+                raise ValueError(f"{column} must be a JSON object, not None")
+            values[column] = dump_json(value)
+        else:
+            values[column] = value
     return values
 
 
@@ -159,9 +195,15 @@ class PatternRepo(BaseRepo):
     ) -> Pattern:
         """Insert one pattern and return it.
 
+        ``schedule_json`` defaults to an empty schedule; JSON columns never
+        store the literal ``null``.
+
         Raises:
-            ValueError: if ``status`` or ``created_by`` is not a known value.
+            ValueError: if a JSON value is ``None`` or ``status``/``created_by``
+                is not a known value.
         """
+        if signature_json is None:
+            raise ValueError("signature_json must be a JSON object, not None")
         _choice(status, PATTERN_STATUSES, "status")
         _choice(created_by, CREATED_BY_VALUES, "created_by")
         identifier = new_id("pat")
@@ -268,7 +310,9 @@ class PatternRepo(BaseRepo):
         A rerun updates the analysis columns (signature, schedule, counts, seen
         range) but leaves the user-owned columns -- ``name``, ``status``,
         ``created_by``, and ``notes`` -- untouched, so re-clustering cannot
-        rename a pattern or resurrect an ignored one.
+        rename a pattern or resurrect an ignored one. ``first_seen_ms`` keeps
+        the earliest value and ``last_seen_ms`` the latest, so a rerun cannot
+        drift a candidate out of the weekly-cap window.
 
         Raises:
             ValueError: if a required field is missing or an enum is invalid.
@@ -310,8 +354,10 @@ class PatternRepo(BaseRepo):
                     schedule_json = excluded.schedule_json,
                     confidence = excluded.confidence,
                     occurrence_count = excluded.occurrence_count,
-                    first_seen_ms = excluded.first_seen_ms,
-                    last_seen_ms = excluded.last_seen_ms,
+                    first_seen_ms = MIN(
+                        patterns.first_seen_ms, excluded.first_seen_ms
+                    ),
+                    last_seen_ms = MAX(patterns.last_seen_ms, excluded.last_seen_ms),
                     next_expected_ms = excluded.next_expected_ms,
                     updated_at = excluded.updated_at
                 """,
@@ -379,8 +425,15 @@ class EpisodeRepo(BaseRepo):
         """Insert one episode and return it.
 
         Raises:
-            ValueError: if ``status`` is not a known value.
+            ValueError: if a JSON value is ``None`` or ``status`` is not a
+                known value.
         """
+        if signals_json is None:
+            raise ValueError("signals_json must be a JSON object, not None")
+        if evidence_json is None:
+            raise ValueError("evidence_json must be a JSON object, not None")
+        if notified_at is not None:
+            notified_at = _utc_iso(notified_at, "notified_at")
         _choice(status, EPISODE_STATUSES, "status")
         identifier = new_id("ep")
         with self.write_transaction():
@@ -421,7 +474,11 @@ class EpisodeRepo(BaseRepo):
     def list_recent(
         self, limit: int = 100, since_ms: int | None = None
     ) -> list[Episode]:
-        """List episodes newest-start first, optionally from ``since_ms``."""
+        """List episodes newest-start first, optionally from ``since_ms``.
+
+        ``limit`` is clamped to :data:`MAX_LIST_LIMIT` (100); a larger request
+        gets 100 rows, so page with ``since_ms`` for older history.
+        """
         clauses: list[str] = []
         params: list[Any] = []
         if since_ms is not None:
@@ -442,7 +499,10 @@ class EpisodeRepo(BaseRepo):
         ]
 
     def list_for_pattern(self, pattern_id: str, limit: int = 50) -> list[Episode]:
-        """List one pattern's linked occurrences, newest first."""
+        """List one pattern's linked occurrences, newest first.
+
+        ``limit`` is clamped to :data:`MAX_LIST_LIMIT` (100).
+        """
         safe_limit = max(1, min(MAX_LIST_LIMIT, int(limit)))
         rows = self._all(
             """
@@ -482,6 +542,10 @@ class EpisodeRepo(BaseRepo):
         }
         record.update(values)
         _choice(str(record["status"]), EPISODE_STATUSES, "status")
+        if record["notified_at"] is not None:
+            record["notified_at"] = _utc_iso(
+                str(record["notified_at"]), "notified_at"
+            )
 
         identifier = new_id("ep")
         with self.write_transaction():
@@ -546,21 +610,34 @@ class EpisodeRepo(BaseRepo):
     def mark_notified(self, episode_id: str, at: str) -> None:
         """Record when the proactive note for this episode was sent.
 
+        ``at`` is normalized to UTC with second precision so
+        :meth:`count_notified_since` can compare stored values lexicographically.
+
         Raises:
             LookupError: if the episode does not exist.
+            ValueError: if ``at`` is not a parseable ISO-8601 instant.
         """
+        notified_at = _utc_iso(at, "at")
         with self.write_transaction():
             cursor = self.conn.execute(
                 "UPDATE episodes SET notified_at = ? WHERE id = ?",
-                (at, episode_id),
+                (notified_at, episode_id),
             )
             if cursor.rowcount == 0:
                 raise LookupError(f"episode {episode_id!r} not found")
 
     def count_notified_since(self, iso_ts: str) -> int:
-        """Count episodes notified at or after an ISO-8601 instant (daily cap)."""
+        """Count episodes notified at or after an ISO-8601 instant (daily cap).
+
+        The cutoff is normalized to the same UTC form used by
+        :meth:`mark_notified`.
+
+        Raises:
+            ValueError: if ``iso_ts`` is not a parseable ISO-8601 instant.
+        """
+        cutoff = _utc_iso(iso_ts, "iso_ts")
         value = self._scalar(
-            "SELECT COUNT(*) FROM episodes WHERE notified_at >= ?", (iso_ts,)
+            "SELECT COUNT(*) FROM episodes WHERE notified_at >= ?", (cutoff,)
         )
         return int(value or 0)
 

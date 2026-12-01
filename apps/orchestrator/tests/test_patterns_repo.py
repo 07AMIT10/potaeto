@@ -1,3 +1,5 @@
+import pytest
+
 from app.db.repositories.patterns import EpisodeRepo, PatternRepo
 
 
@@ -55,3 +57,155 @@ def test_episode_upsert_and_status(db):
     assert episodes.set_status(episode.id, "confirmed").status == "confirmed"
     assert episodes.list_for_pattern(pattern.id)[0].id == episode.id
     assert episodes.list_recent(limit=10)[0].id == episode.id
+
+
+def test_upsert_candidate_keeps_first_seen_floor(db):
+    repo = PatternRepo(db)
+    repo.upsert_candidate(
+        "room:light_step:evening", scope="room", kind="light_step",
+        signature_json={"version": 1}, schedule_json={},
+        confidence=0.5, occurrence_count=5, first_seen_ms=50, last_seen_ms=200,
+    )
+    updated = repo.upsert_candidate(
+        "room:light_step:evening", scope="room", kind="light_step",
+        signature_json={"version": 1}, schedule_json={},
+        confidence=0.5, occurrence_count=6, first_seen_ms=100, last_seen_ms=300,
+    )
+    assert updated.first_seen_ms == 50
+    assert updated.last_seen_ms == 300
+    # A candidate older than the cap window must not count against it.
+    assert repo.count_candidates_since(51) == 0
+    assert repo.count_candidates_since(50) == 1
+
+
+def test_count_candidates_since_only_candidates_in_window(db):
+    repo = PatternRepo(db)
+    repo.create(
+        scope="room", kind="light_step", status="candidate",
+        signature_json={"version": 1}, first_seen_ms=100, last_seen_ms=200,
+        dedupe_key="candidate-in",
+    )
+    repo.create(
+        scope="room", kind="light_step", status="named",
+        signature_json={"version": 1}, first_seen_ms=100, last_seen_ms=200,
+        dedupe_key="named-in",
+    )
+    repo.create(
+        scope="room", kind="light_step", status="candidate",
+        signature_json={"version": 1}, first_seen_ms=50, last_seen_ms=200,
+        dedupe_key="candidate-out",
+    )
+    assert repo.count_candidates_since(100) == 1
+    assert repo.count_candidates_since(101) == 0
+
+
+def test_delete_pattern_unlinks_episodes(db):
+    patterns = PatternRepo(db)
+    episodes = EpisodeRepo(db)
+    pattern = patterns.create(
+        scope="room", kind="light_step",
+        signature_json={"version": 1}, first_seen_ms=1, last_seen_ms=2,
+        dedupe_key="p-delete",
+    )
+    episode = episodes.create(
+        pattern_id=pattern.id, scope="room", kind="light_step",
+        start_ms=1, end_ms=2, signals_json={}, evidence_json={},
+        dedupe_key="e-delete",
+    )
+    patterns.delete(pattern.id)
+    assert patterns.get(pattern.id) is None
+    orphan = episodes.get(episode.id)
+    assert orphan is not None
+    assert orphan.pattern_id is None
+
+
+def test_mark_notified_normalizes_and_counts_since(db):
+    episodes = EpisodeRepo(db)
+    marked = episodes.create(
+        scope="room", kind="light_step", start_ms=1, end_ms=2,
+        signals_json={}, evidence_json={}, dedupe_key="e-marked",
+    )
+    episodes.create(
+        scope="room", kind="light_step", start_ms=3, end_ms=4,
+        signals_json={}, evidence_json={}, dedupe_key="e-unmarked",
+    )
+    episodes.mark_notified(marked.id, "2026-12-01T17:30:00+05:30")
+    assert episodes.get(marked.id).notified_at == "2026-12-01T12:00:00+00:00"
+    assert episodes.count_notified_since("2026-12-01T00:00:00+00:00") == 1
+    assert episodes.count_notified_since("2026-12-01T13:00:00+00:00") == 0
+
+
+def test_upsert_candidate_preserves_user_fields(db):
+    repo = PatternRepo(db)
+    created = repo.upsert_candidate(
+        "room:light_step:evening", scope="room", kind="light_step",
+        signature_json={"version": 1}, schedule_json={},
+        confidence=0.5, occurrence_count=5, first_seen_ms=1, last_seen_ms=2,
+    )
+    repo.update(
+        created.id, name="evening lights", status="named", notes="desk lamp"
+    )
+    refreshed = repo.upsert_candidate(
+        "room:light_step:evening", scope="room", kind="light_step",
+        signature_json={"version": 1}, schedule_json={},
+        confidence=0.6, occurrence_count=6, first_seen_ms=1, last_seen_ms=3,
+    )
+    assert refreshed.id == created.id
+    assert refreshed.name == "evening lights"
+    assert refreshed.status == "named"
+    assert refreshed.notes == "desk lamp"
+    assert refreshed.occurrence_count == 6
+
+
+def test_update_and_delete_round_trip(db):
+    repo = PatternRepo(db)
+    pattern = repo.create(
+        scope="room", kind="light_step",
+        signature_json={"version": 1}, first_seen_ms=1, last_seen_ms=2,
+        dedupe_key="p-update",
+    )
+    updated = repo.update(
+        pattern.id, name="evening lights", status="named", notes="desk lamp"
+    )
+    assert (updated.name, updated.status, updated.notes) == (
+        "evening lights",
+        "named",
+        "desk lamp",
+    )
+    cleared = repo.update(pattern.id, name=None)
+    assert cleared.name is None
+    repo.delete(pattern.id)
+    assert repo.get(pattern.id) is None
+    repo.delete(pattern.id)  # repeating a delete is a no-op success
+
+
+def test_json_columns_reject_none(db):
+    patterns = PatternRepo(db)
+    with pytest.raises(ValueError):
+        patterns.create(
+            scope="room", kind="light_step", signature_json=None,
+            first_seen_ms=1, last_seen_ms=2, dedupe_key="p-null",
+        )
+    pattern = patterns.create(
+        scope="room", kind="light_step", signature_json={"version": 1},
+        first_seen_ms=1, last_seen_ms=2, dedupe_key="p-json",
+    )
+    with pytest.raises(ValueError):
+        patterns.update(pattern.id, schedule_json=None)
+    with pytest.raises(ValueError):
+        patterns.upsert_candidate(
+            "p-json", scope="room", kind="light_step", signature_json=None,
+            schedule_json={}, first_seen_ms=1, last_seen_ms=2,
+        )
+
+    episodes = EpisodeRepo(db)
+    with pytest.raises(ValueError):
+        episodes.create(
+            scope="room", kind="light_step", start_ms=1, end_ms=2,
+            signals_json=None, evidence_json={}, dedupe_key="e-null",
+        )
+    with pytest.raises(ValueError):
+        episodes.upsert(
+            "e-null", scope="room", kind="light_step", start_ms=1, end_ms=2,
+            signals_json={}, evidence_json=None,
+        )
