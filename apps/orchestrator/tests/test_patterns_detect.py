@@ -1,5 +1,6 @@
 """Episode detection reads rollups and must never invent data for a gap."""
 
+from app.patterns.cluster import cluster_episodes
 from app.patterns.detect import (
     EpisodeDraft,
     SignalSpec,
@@ -11,7 +12,11 @@ from app.telemetry.host_schema import ensure_host_schema
 from app.telemetry.schema import ensure_telemetry_schema
 
 MINUTE_MS = 60_000
+DAY_MS = 24 * 60 * MINUTE_MS
 BASE_MS = 1_800_000_000_000
+#: 2027-01-15T00:00:00Z: a midnight-aligned base so ``minute`` is also the
+#: UTC local minute-of-day for cluster assertions.
+MIDNIGHT_MS = 1_799_971_200_000
 LIGHT_UP = [SignalSpec("light", "up", 20, 180)]
 SOUND_UP = [SignalSpec("sound", "up", 4, 300)]
 
@@ -148,9 +153,9 @@ def test_episode_carries_signals_evidence_and_dedupe_key(tmp_path):
     assert episode.evidence["coverage"] == 1.0
     assert episode.evidence["gap_count"] == 0
     assert episode.evidence["signals"]["light"]["stuck"] is True
-    assert episode.dedupe_key == (
-        f"room:light_step:{episode.start_ms}:{episode.end_ms}"
-    )
+    # The key deliberately omits ``end_ms``: an open run grows every scan and
+    # must update this row rather than insert a new one.
+    assert episode.dedupe_key == f"room:light_step:{episode.start_ms}"
     assert isinstance(episode, EpisodeDraft)
     conn.close()
 
@@ -386,4 +391,108 @@ def test_pressure_respects_the_thirty_minute_minimum(tmp_path):
     # is a real episode.
     assert [e.start_ms for e in episodes] == [BASE_MS + 120 * MINUTE_MS]
     assert episodes[0].kind == "pressure_change"
+    conn.close()
+
+
+def test_run_still_open_at_until_is_not_ended(tmp_path):
+    """An episode still beyond baseline when the read ends is not finished."""
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    _fill(conn, range(120), light=lambda minute: 0 if minute < 60 else 80)
+    episode = _detect(conn, until_min=120)[0]
+    assert episode.start_ms == BASE_MS + 60 * MINUTE_MS
+    assert episode.end_ms == BASE_MS + 120 * MINUTE_MS
+    assert episode.ended is False
+    assert episode.truncated is False
+    conn.close()
+
+
+def test_a_plateau_with_no_return_is_capped_and_truncated(tmp_path):
+    """A step that never returns must not run forever; the cap closes it."""
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    _fill(conn, range(400), light=lambda minute: 0 if minute < 60 else 80)
+    episode = _detect(
+        conn,
+        until_min=400,
+        specs=[SignalSpec("light", "up", 20, 180, 2 * 3600)],
+    )[0]
+    assert episode.start_ms == BASE_MS + 60 * MINUTE_MS
+    assert episode.end_ms - episode.start_ms == 2 * 3600 * 1000
+    assert episode.ended is False
+    assert episode.truncated is True
+    conn.close()
+
+
+def test_opposite_direction_light_runs_stay_separate(tmp_path):
+    """The lights-off step is its own run, never appended to lights-on."""
+    days = 2
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    for minute in range(days * 24 * 60):
+        minute_of_day = minute % (24 * 60)
+        light = 80 if 19 * 60 + 40 <= minute_of_day < 21 * 60 + 10 else 0
+        _insert_1m(conn, BASE_MS + minute * MINUTE_MS, light, 12)
+    conn.commit()
+    episodes = detect_episodes(
+        conn,
+        since_ms=BASE_MS,
+        until_ms=BASE_MS + days * DAY_MS,
+        specs=[
+            SignalSpec("light", "up", 20, 180),
+            SignalSpec("light", "down", 20, 180),
+        ],
+    )
+    ups = [e for e in episodes if e.signals["light"]["delta"] > 0]
+    downs = [e for e in episodes if e.signals["light"]["delta"] < 0]
+    assert len(ups) == days
+    assert len(downs) == days
+    assert all(episode.ended for episode in ups)
+    assert all(not episode.ended for episode in downs)
+    for day, episode in enumerate(ups):
+        assert episode.start_ms == (BASE_MS + day * DAY_MS + (19 * 60 + 40) * MINUTE_MS)
+        assert episode.end_ms - episode.start_ms == 90 * MINUTE_MS
+    conn.close()
+
+
+def test_continuous_fortnight_detects_one_evening_episode_per_day(tmp_path):
+    """Continuous 24h data must not chain a fortnight into one episode.
+
+    Reproduces the merge-blocker: a flat 80 plateau from 19:40 to 21:10 every
+    day, light 0 otherwise, with no gaps at all. The lights-off step is the
+    end of the up episode, so the up-only default light spec plus the duration
+    cap and direction-aware merge must yield one finished episode per evening.
+    """
+    days = 14
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    for minute in range(days * 24 * 60):
+        minute_of_day = minute % (24 * 60)
+        light = 80 if 19 * 60 + 40 <= minute_of_day < 21 * 60 + 10 else 0
+        _insert_1m(conn, MIDNIGHT_MS + minute * MINUTE_MS, light, 12)
+    conn.commit()
+    until_ms = MIDNIGHT_MS + days * DAY_MS
+    episodes = detect_episodes(conn, since_ms=MIDNIGHT_MS, until_ms=until_ms)
+
+    assert len(episodes) == days
+    assert all(episode.kind == "light_step" for episode in episodes)
+    assert all(episode.signals["light"]["delta"] > 0 for episode in episodes)
+    assert all(episode.ended for episode in episodes)
+    assert all(not episode.truncated for episode in episodes)
+
+    expected_onsets = [
+        MIDNIGHT_MS + day * DAY_MS + (19 * 60 + 40) * MINUTE_MS for day in range(days)
+    ]
+    assert [episode.start_ms for episode in episodes] == expected_onsets
+    durations = [episode.end_ms - episode.start_ms for episode in episodes]
+    assert all(85 * MINUTE_MS <= duration <= 95 * MINUTE_MS for duration in durations)
+    # No episode may approach the 4h room cap, let alone span days.
+    assert max(durations) < 4 * 60 * MINUTE_MS
+
+    candidates = cluster_episodes(episodes, now_ms=until_ms, timezone="UTC")
+    assert len(candidates) == 1
+    candidate = candidates[0]
+    assert candidate.occurrence_count == days
+    variant = candidate.signature["variants"][0]
+    assert variant["time_of_day"]["median_local"] == "19:40"
     conn.close()

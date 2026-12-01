@@ -24,9 +24,20 @@ sensor pinned at one value, so it gets a confidence discount (but not a
 disqualification: a real light step is flat too).
 
 Runs of different signals that overlap, or sit within 15 minutes of each
-other, merge into one multi-signal episode. The primary (highest-scoring) run
-supplies the episode ``kind``; each signal keeps its own before/during delta
-and its own start/end.
+other, merge into one multi-signal episode. Same-metric runs merge only when
+they share a direction: an up step and a down step on the same sensor are
+different behaviours, and chaining them would let one open run swallow every
+following day. A run is also capped at the spec's ``max_duration_s`` (four
+hours for room, two for host) so a plateau that never returns toward baseline
+cannot span days. The primary (highest-scoring) run supplies the episode
+``kind``; each signal keeps its own before/during delta and its own start/end.
+
+An episode is ``ended`` only when every contributing run returned toward its
+baseline before ``until_ms``. A run still open at the end of the read, cut off
+by a data gap, or truncated at the duration cap is ``ended=False`` so callers
+can distinguish a completed routine from one still in progress. The dedupe key
+is ``scope:kind:start_ms`` with no end, so a growing open episode refreshes the
+same row instead of forking a new one every scan.
 
 The read starts :data:`LEAD_IN_MINUTES` before ``since_ms`` so a step that
 starts just after the requested boundary still has a baseline. Detected
@@ -80,6 +91,12 @@ RETURN_MINUTES = 5
 MERGE_GAP_MS = 15 * MINUTE_MS
 MAX_RUN_GAP_MS = MERGE_GAP_MS
 
+#: A step that never returns toward baseline is closed at this cap. A room
+#: routine (lights, a fan, a window) runs for minutes to a couple of hours,
+#: never for a whole day; host load and thermal peaks are shorter still.
+MAX_ROOM_RUN_S = 4 * 3600
+MAX_HOST_RUN_S = 2 * 3600
+
 #: Quality penalties. Coverage is already multiplicative, so these only
 #: discount the cases coverage alone misses. The stuck discount is mild
 #: because every genuine light step is a flat plateau too; the brief keeps a
@@ -113,6 +130,7 @@ class SignalSpec:
     direction: str
     delta: float
     min_duration_s: int
+    max_duration_s: int = MAX_ROOM_RUN_S
 
     def __post_init__(self) -> None:
         if self.direction not in ("up", "down"):
@@ -125,6 +143,15 @@ class SignalSpec:
             raise ValueError(
                 f"min_duration_s must be positive, got {self.min_duration_s!r}"
             )
+        if self.max_duration_s <= 0:
+            raise ValueError(
+                f"max_duration_s must be positive, got {self.max_duration_s!r}"
+            )
+        if self.max_duration_s < self.min_duration_s:
+            raise ValueError(
+                "max_duration_s must not be shorter than min_duration_s, got"
+                f" {self.max_duration_s!r} < {self.min_duration_s!r}"
+            )
 
 
 @dataclass(frozen=True)
@@ -134,6 +161,10 @@ class EpisodeDraft:
     ``signals`` is keyed by metric and holds JSON numbers: ``before``,
     ``during``, ``delta``, ``start_ms``/``end_ms`` (ints) plus this signal's
     ``coverage``, ``density``, and ``gap_count`` (missing minutes).
+
+    ``ended`` is true only when every run returned toward its baseline inside
+    the read; an open, gap-terminated, or duration-capped run is false.
+    ``truncated`` marks a run closed by the duration cap rather than a return.
     """
 
     scope: str
@@ -145,26 +176,31 @@ class EpisodeDraft:
     score: float
     quality: float
     dedupe_key: str
+    ended: bool = False
+    truncated: bool = False
 
 
 #: Starting room thresholds from the design (validated against 28 days).
+#: Light is deliberately up-only. The lights-off return is the end of the
+#: evening up episode, not a separate multi-hour down episode; on continuous
+#: data a down run stays "beyond" the pinned high baseline until the next
+#: evening's lights-on, which used to chain a whole fortnight into one episode.
 DEFAULT_ROOM_SPECS: tuple[SignalSpec, ...] = (
-    SignalSpec("light", "up", 20, 180),
-    SignalSpec("light", "down", 20, 180),
-    SignalSpec("sound", "up", 4, 300),
-    SignalSpec("temp", "up", 0.5, 600),
-    SignalSpec("temp", "down", 0.5, 600),
-    SignalSpec("hum", "up", 3, 600),
-    SignalSpec("hum", "down", 3, 600),
-    SignalSpec("press", "up", 1, 1800),
-    SignalSpec("press", "down", 1, 1800),
+    SignalSpec("light", "up", 20, 180, MAX_ROOM_RUN_S),
+    SignalSpec("sound", "up", 4, 300, MAX_ROOM_RUN_S),
+    SignalSpec("temp", "up", 0.5, 600, MAX_ROOM_RUN_S),
+    SignalSpec("temp", "down", 0.5, 600, MAX_ROOM_RUN_S),
+    SignalSpec("hum", "up", 3, 600, MAX_ROOM_RUN_S),
+    SignalSpec("hum", "down", 3, 600, MAX_ROOM_RUN_S),
+    SignalSpec("press", "up", 1, 1800, MAX_ROOM_RUN_S),
+    SignalSpec("press", "down", 1, 1800, MAX_ROOM_RUN_S),
 )
 
 #: Starting host thresholds; sampled once a minute already.
 DEFAULT_HOST_SPECS: tuple[SignalSpec, ...] = (
-    SignalSpec("cpu", "up", 30, 300),
-    SignalSpec("cpu_temp", "up", 8, 300),
-    SignalSpec("wifi", "down", 10, 300),
+    SignalSpec("cpu", "up", 30, 300, MAX_HOST_RUN_S),
+    SignalSpec("cpu_temp", "up", 8, 300, MAX_HOST_RUN_S),
+    SignalSpec("wifi", "down", 10, 300, MAX_HOST_RUN_S),
 )
 
 
@@ -191,6 +227,8 @@ class _Run:
     during_values: tuple[float, ...]
     delta: float
     score: float
+    ended: bool
+    truncated: bool
 
 
 @dataclass(frozen=True)
@@ -309,38 +347,47 @@ def _extend_run(
     baseline: float,
     mad: float,
     until_ms: int,
-) -> tuple[int, float, tuple[float, ...]]:
-    """Walk forward under hysteresis across gaps.
+) -> tuple[int, float, tuple[float, ...], bool, bool]:
+    """Walk forward under hysteresis across gaps, bounded by a duration cap.
 
-    Returns ``(end_ms, during_median, during_values)``. A missing bucket ends
-    the run unless the value resumes within :data:`MAX_RUN_GAP_MS` still
-    beyond the onset threshold relative to the pinned baseline, in which case
-    the same run continues and the gap is recorded by quality.
+    Returns ``(end_ms, during_median, during_values, ended, truncated)``. A
+    missing bucket ends the run unless the value resumes within
+    :data:`MAX_RUN_GAP_MS` still beyond the onset threshold relative to the
+    pinned baseline, in which case the same run continues and the gap is
+    recorded by quality.
+
+    ``ended`` is true only when hysteresis saw the value return toward the
+    baseline. A run still beyond at ``until_ms`` is open, and one that reaches
+    ``spec.max_duration_s`` while still beyond is truncated; both report
+    ``ended=False`` so a plateau cannot masquerade as a completed episode.
     """
     last_beyond = onset_ms
     returning = 0
+    ended = False
+    truncated = False
     during: list[float] = [onset_value]
-    end_ms = onset_ms + MINUTE_MS
+    cap_ms = onset_ms + spec.max_duration_s * 1000
 
-    ms = onset_ms
-    while True:
-        ms += MINUTE_MS
-        if ms >= until_ms:
-            end_ms = min(last_beyond + MINUTE_MS, until_ms)
+    ms = onset_ms + MINUTE_MS
+    while ms < until_ms:
+        if ms >= cap_ms:
+            truncated = True
             break
         value = index.get(ms)
         if value is None:
             resume_ms = _find_resume(index, ms, until_ms)
             if resume_ms is not None:
+                if resume_ms >= cap_ms:
+                    truncated = True
+                    break
                 resumed = index[resume_ms]
                 if _is_beyond(resumed, baseline, mad, spec):
-                    ms = resume_ms
                     last_beyond = resume_ms
                     returning = 0
                     during.append(resumed)
+                    ms = resume_ms + MINUTE_MS
                     continue
             # A missing bucket is a gap, not a zero: the run stops here.
-            end_ms = last_beyond + MINUTE_MS
             break
         if _still_beyond(value, baseline, spec):
             last_beyond = ms
@@ -349,13 +396,19 @@ def _extend_run(
         else:
             returning += 1
             if returning >= RETURN_MINUTES:
-                end_ms = last_beyond + MINUTE_MS
+                ended = True
                 break
+        ms += MINUTE_MS
 
+    end_ms = last_beyond + MINUTE_MS
+    if not ended:
+        end_ms = min(end_ms, until_ms)
+    if truncated:
+        end_ms = min(end_ms, cap_ms)
     # The onset minute necessarily belongs to the run; keep it even if the
     # loop stopped immediately at a gap.
     end_ms = max(end_ms, onset_ms + MINUTE_MS)
-    return end_ms, _median(during), tuple(during)
+    return end_ms, _median(during), tuple(during), ended, truncated
 
 
 def _detect_runs(
@@ -386,7 +439,7 @@ def _detect_runs(
             continue
         median, mad = baseline
 
-        end_ms, during, during_values = _extend_run(
+        end_ms, during, during_values, ended, truncated = _extend_run(
             index,
             spec,
             onset_ms=onset_ms,
@@ -412,6 +465,8 @@ def _detect_runs(
                     during_values=during_values,
                     delta=delta,
                     score=min(1.0, max(0.0, abs(delta) / denominator)),
+                    ended=ended,
+                    truncated=truncated,
                 )
             )
 
@@ -429,18 +484,31 @@ def _merge_runs(runs: list[_Run]) -> list[list[_Run]]:
     Chaining is transitive: A-B and B-C may all land in one group even when
     A and C are more than 15 minutes apart, because the group end is carried
     forward as each run is absorbed.
+
+    Merge eligibility is direction-aware per metric. Runs of different metrics
+    merge freely, but an up and a down step on the *same* sensor never do: on
+    continuous data the lights-off down run sits right behind the lights-on up
+    run, and merging them would chain a whole fortnight of evenings together.
     """
     groups: list[list[_Run]] = []
     group_end_ms: int | None = None
+    group_directions: dict[str, set[str]] = {}
     for run in sorted(runs, key=lambda item: (item.start_ms, item.end_ms)):
-        if groups and group_end_ms is not None and (
-            run.start_ms <= group_end_ms + MERGE_GAP_MS
+        known = group_directions.get(run.metric)
+        opposite = known is not None and run.direction not in known
+        if (
+            groups
+            and group_end_ms is not None
+            and not opposite
+            and run.start_ms <= group_end_ms + MERGE_GAP_MS
         ):
             groups[-1].append(run)
             group_end_ms = max(group_end_ms, run.end_ms)
+            group_directions.setdefault(run.metric, set()).add(run.direction)
         else:
             groups.append([run])
             group_end_ms = run.end_ms
+            group_directions = {run.metric: {run.direction}}
     return groups
 
 
@@ -595,7 +663,11 @@ def _build_episode(
         evidence=evidence,
         score=primary.score,
         quality=quality,
-        dedupe_key=f"{scope}:{primary.kind}:{start_ms}:{end_ms}",
+        # No ``end_ms``: an open episode grows with every scan, and a stable
+        # key lets persistence update that row instead of inserting a new one.
+        dedupe_key=f"{scope}:{primary.kind}:{start_ms}",
+        ended=all(run.ended for run in group),
+        truncated=any(run.truncated for run in group),
     )
 
 
