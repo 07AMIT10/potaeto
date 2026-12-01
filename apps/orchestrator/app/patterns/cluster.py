@@ -2,16 +2,21 @@
 
 Clustering is a robust time-of-day group, not a classifier. Episodes below
 ``MIN_QUALITY`` or older than the analysis window are dropped first. The rest
-are grouped by ``(scope, kind, sorted signal metrics)`` and each group's local
-start minutes-of-day are summarised with a circular median and circular MAD, so
-a routine that straddles midnight (23:55 and 00:05) does not look 24 hours
-apart.
+are grouped by ``(scope, kind, sorted (metric, direction) pairs)`` and each
+group's local start minutes-of-day are summarised with a circular median and
+circular MAD, so a routine that straddles midnight (23:55 and 00:05) does not
+look 24 hours apart. Direction is part of the group identity: the detector
+emits both up and down steps under one kind, and merging an evening lights-on
+routine with a lights-off one would make their circular spread (and MAD)
+meaningless.
 
 A group becomes a candidate only when it has at least ``min_occurrences``
-episodes and a tight enough MAD: 60 minutes for a daily-ish routine, 90 for one
-whose median gap between local dates is at least five days (a weekly routine).
-The relaxed weekly bound exists because a routine seen once a week carries
-fewer samples per unit of schedule drift.
+episodes, spans at least two distinct local dates, and has a tight enough MAD:
+60 minutes for a daily-ish routine, 90 for one whose median gap between local
+dates is at least five days (a weekly routine). The relaxed weekly bound needs
+room to be observed: with weekly occurrences and the default
+``min_occurrences=5`` the caller must pass ``window_days >= 28`` (four gaps),
+and the default 14-day window cannot reach the count.
 
 Each candidate carries one signature variant (the group is the variant), a
 schedule derived from the same circular statistics, and the episodes it was
@@ -29,25 +34,37 @@ built from. The signature shape follows the plan's matching contract::
 
 ``delta`` is a magnitude and ``direction`` carries the sign, so the matching
 magnitude ratio ``min(observed/signature, signature/observed)`` stays positive
-for a downward step. ``required`` is what matching reads; ``min_duration_s``
-records the shortest observed excursion (falling back to the median episode
-duration when the detector did not keep per-signal timings).
+for a downward step. ``required`` is true for every signal, so a variant only
+matches an episode with exactly the same signal set. That brittleness is
+deliberate for now: optional signals would need a matching design change.
+
+``min_duration_s`` records the shortest observed excursion (falling back to the
+median episode duration when the detector did not keep per-signal timings).
 
 Times are converted with the caller's timezone (``timezone``, default UTC)
 rather than the host zone, so results are reproducible on any machine. An
 unknown zone raises :class:`zoneinfo.ZoneInfoNotFoundError`.
+``next_expected_ms`` is the next occurrence of the median local time-of-day
+after ``now_ms``. It deliberately ignores weekdays, so a weekly routine reports
+tomorrow rather than its next weekday; consumers must not treat it as a
+scheduled instant.
 
-Dedupe keys are ``scope:kind:sorted(metrics):round(median_minute / 30)``; metrics
-are joined with ``+`` and the minute is bucketed to 30 minutes so small jitter
-does not fork a candidate on every rerun. Candidates are ranked by
-``occurrence_count * mean(score) * mean(quality)`` and capped.
+Dedupe keys are
+``scope:kind:sorted(metric.direction):round(median_minute / 30) % 48``. The
+fold makes 23:58 and 00:02 share bucket 0 instead of forking at midnight, and
+direction is in the token so an up and a down routine at the same minute cannot
+overwrite each other. Candidates are ranked by
+``occurrence_count * mean(score) * mean(quality)`` and capped. ``confidence`` is
+``mean(score) * mean(quality)`` with a floor of 0.5, so every accepted candidate
+can clear matching's notify floor; timing drift is carried by
+``schedule["jitter_min"]`` instead of narrowing confidence.
 """
 
 from __future__ import annotations
 
 import itertools
 import statistics
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
@@ -72,8 +89,15 @@ WEEKLY_MIN_GAP_DAYS = 5.0
 #: median signal magnitude.
 CLEAN_BEFORE_FRACTION = 0.2
 
-#: Persistence keeps candidates in 30-minute time buckets.
+#: Persistence keeps candidates in 30-minute time buckets. There are 48 of
+#: them, so the bucket wraps instead of forking at midnight (23:58 and 00:02
+#: are the same bucket).
 DEDUPE_BUCKET_MIN = 30
+_DEDUPE_BUCKETS = MINUTES_PER_DAY // DEDUPE_BUCKET_MIN
+
+#: Every accepted candidate must clear matching's ``confidence >= 0.5`` notify
+#: floor; timing drift is expressed by the schedule jitter, not by confidence.
+MIN_CONFIDENCE = 0.5
 
 _DAY_FRACTIONS = {
     "daily": 1.0,
@@ -85,7 +109,11 @@ _DAY_FRACTIONS = {
 
 @dataclass(frozen=True)
 class PatternDraft:
-    """A recurring candidate ready to be upserted as a ``patterns`` row."""
+    """A recurring candidate ready to be upserted as a ``patterns`` row.
+
+    ``next_expected_ms`` is the next occurrence of the median time-of-day, not a
+    weekday-aware scheduled instant; a weekly candidate reports tomorrow.
+    """
 
     scope: str
     kind: str
@@ -155,8 +183,9 @@ def _circular_median_minute(
 
 
 def _format_minute(minute: float) -> str:
-    """Format a minute-of-day as local ``HH:MM`` (``24:00`` marks end of day)."""
-    hours, remainder = divmod(round(minute), 60)
+    """Format a minute-of-day as ``HH:MM``; 1440 wraps to ``00:00``."""
+    total = round(minute) % MINUTES_PER_DAY
+    hours, remainder = divmod(total, 60)
     return f"{hours:02d}:{remainder:02d}"
 
 
@@ -164,7 +193,7 @@ def _local_datetime(start_ms: int, tz: ZoneInfo) -> datetime:
     return datetime.fromtimestamp(start_ms / 1000, tz=tz)
 
 
-def _signal_delta(signal: dict[str, float]) -> float:
+def _signal_delta(signal: dict[str, float | int]) -> float:
     """Signed magnitude of one signal's change, with a before/during fallback."""
     delta = signal.get("delta")
     if delta is not None:
@@ -176,17 +205,34 @@ def _signal_delta(signal: dict[str, float]) -> float:
     return 0.0
 
 
+def _signal_directions(
+    episode: EpisodeDraft,
+) -> tuple[tuple[str, str], ...]:
+    """Sorted ``(metric, direction)`` pairs that identify the group.
+
+    A flat (zero) delta groups as ``up``; the detector only emits signals that
+    actually moved, so this is only a defensive default.
+    """
+    pairs = [
+        (metric, "down" if _signal_delta(payload) < 0 else "up")
+        for metric, payload in episode.signals.items()
+    ]
+    return tuple(sorted(pairs))
+
+
 def _signal_stats(
     group: Sequence[EpisodeDraft],
     metric: str,
     *,
+    direction: str,
     fallback_duration_s: float,
 ) -> tuple[dict[str, Any], float, dict[str, Any] | None]:
     """Summarise one metric across the group.
 
-    Returns the signature signal entry, its median start offset from the
-    episode start (for ``order``), and a precondition when the before-state is
-    clean.
+    ``direction`` comes from the group key, so every member agrees on it and
+    the magnitude can stay positive. Returns the signature signal entry, its
+    median start offset from the episode start (for ``order``), and a
+    precondition when the before-state is clean.
     """
     deltas: list[float] = []
     offsets: list[float] = []
@@ -214,14 +260,15 @@ def _signal_stats(
             befores.append(float(before))
 
     magnitudes = [abs(delta) for delta in deltas]
-    signed_median = _median(deltas)
     magnitude = _median(magnitudes)
-    direction = "down" if signed_median < 0 else "up"
 
     observed_duration_s = min(durations_s) if durations_s else fallback_duration_s
     min_duration_s = max(1, round(observed_duration_s))
 
     entry: dict[str, Any] = {
+        # Matching treats every signal as required, so a variant only matches
+        # an episode with exactly this metric set. That is brittle by design
+        # until optional signals are added to the matching contract.
         "metric": metric,
         "direction": direction,
         "delta": float(round(magnitude, 4)),
@@ -261,7 +308,11 @@ def _days_label(weekdays: Sequence[int]) -> str:
 
 
 def _is_weekly(group: Sequence[EpisodeDraft], tz: ZoneInfo) -> bool:
-    """True when distinct local dates are at least weekly apart on median."""
+    """True when distinct local dates are at least weekly apart on median.
+
+    With weekly occurrences and the default ``min_occurrences=5``, a caller
+    needs ``window_days >= 28`` to give this branch enough observations.
+    """
     dates = sorted({_local_datetime(episode.start_ms, tz).date() for episode in group})
     gaps = [
         float((later - earlier).days) for earlier, later in itertools.pairwise(dates)
@@ -270,7 +321,12 @@ def _is_weekly(group: Sequence[EpisodeDraft], tz: ZoneInfo) -> bool:
 
 
 def _next_expected_ms(now_ms: int, median_minute: float, tz: ZoneInfo) -> int:
-    """Next local occurrence of ``median_minute`` strictly after ``now_ms``."""
+    """Next local occurrence of ``median_minute`` strictly after ``now_ms``.
+
+    This is time-of-day only. It ignores the variant's weekdays, so for a
+    weekly routine it returns tomorrow rather than the next matching weekday;
+    it must not be treated as a scheduled instant.
+    """
     now_local = _local_datetime(now_ms, tz)
     total_minute = round(median_minute) % MINUTES_PER_DAY
     hour, minute = divmod(total_minute, 60)
@@ -293,11 +349,14 @@ def _dedupe(group: Sequence[EpisodeDraft]) -> list[EpisodeDraft]:
 
 
 def _dedupe_key(
-    scope: str, kind: str, metrics: Sequence[str], median_minute: float
+    scope: str,
+    kind: str,
+    directions: Mapping[str, str],
+    median_minute: float,
 ) -> str:
-    bucket = round(median_minute / DEDUPE_BUCKET_MIN)
-    joined = "+".join(sorted(metrics))
-    return f"{scope}:{kind}:{joined}:{bucket}"
+    bucket = round(median_minute / DEDUPE_BUCKET_MIN) % _DEDUPE_BUCKETS
+    tokens = [f"{metric}.{directions[metric]}" for metric in sorted(directions)]
+    return f"{scope}:{kind}:{'+'.join(tokens)}:{bucket}"
 
 
 def _build_candidate(
@@ -310,6 +369,8 @@ def _build_candidate(
 ) -> PatternDraft | None:
     """Build one candidate, or ``None`` when its timing is too loose."""
     locals_ = [_local_datetime(episode.start_ms, tz) for episode in group]
+    if len({local.date() for local in locals_}) < 2:
+        return None
     minutes = [local.hour * 60 + local.minute for local in locals_]
     median_minute, mad_min = _circular_median_minute(minutes)
 
@@ -321,7 +382,8 @@ def _build_candidate(
     count = len(episodes)
     scope = episodes[0].scope
     kind = episodes[0].kind
-    metrics = sorted(episodes[0].signals)
+    directions = dict(_signal_directions(episodes[0]))
+    metrics = sorted(directions)
 
     duration_s = [(episode.end_ms - episode.start_ms) / 1000.0 for episode in episodes]
     median_duration_s = _median(duration_s)
@@ -331,7 +393,10 @@ def _build_candidate(
     preconditions: list[dict[str, Any]] = []
     for metric in metrics:
         entry, offset, precondition = _signal_stats(
-            episodes, metric, fallback_duration_s=median_duration_s
+            episodes,
+            metric,
+            direction=directions[metric],
+            fallback_duration_s=median_duration_s,
         )
         signals.append(entry)
         offsets.append((offset, metric))
@@ -368,8 +433,7 @@ def _build_candidate(
 
     mean_score = sum(episode.score for episode in episodes) / count
     mean_quality = sum(episode.quality for episode in episodes) / count
-    consistency = 1.0 - 0.5 * min(1.0, mad_min / limit)
-    confidence = min(1.0, max(0.0, mean_score * mean_quality * consistency))
+    confidence = min(1.0, max(MIN_CONFIDENCE, mean_score * mean_quality))
 
     return PatternDraft(
         scope=scope,
@@ -394,7 +458,7 @@ def _build_candidate(
         last_seen_ms=episodes[-1].start_ms,
         next_expected_ms=_next_expected_ms(now_ms, median_minute, tz),
         episodes=episodes,
-        dedupe_key=_dedupe_key(scope, kind, metrics, median_minute),
+        dedupe_key=_dedupe_key(scope, kind, directions, median_minute),
     )
 
 
@@ -411,18 +475,20 @@ def cluster_episodes(
 
     Episodes with ``quality < 0.8`` or starting before
     ``now_ms - window_days * 86400000`` are ignored. Surviving episodes are
-    grouped by scope, kind, and signal set; duplicates (same detector dedupe
-    key) count once. A group needs ``min_occurrences`` members and a circular
-    MAD within 60 minutes (90 for weekly groups, whose median local-date gap is
-    at least five days).
+    grouped by scope, kind, and sorted ``(metric, direction)`` pairs; duplicates
+    (same detector dedupe key) count once. A group needs ``min_occurrences``
+    members, at least two distinct local dates, and a circular MAD within 60
+    minutes (90 when its median local-date gap is at least five days, which
+    needs a longer ``window_days``; see the module docstring).
 
     ``timezone`` is an IANA zone name used for every local conversion; it
     defaults to UTC so results do not depend on the host machine's zone. This is
     an extension to the plan's signature, kept backward compatible.
 
     Candidates are ranked by ``occurrence_count * mean(score) * mean(quality)``
-    and truncated to ``max_candidates``. ``confidence`` additionally discounts
-    timing jitter, so a boundary case cannot claim high confidence.
+    and truncated to ``max_candidates``. ``confidence`` is the mean score times
+    mean quality with a 0.5 floor, so an accepted candidate can always clear the
+    matching notify floor; ``schedule["jitter_min"]`` carries the timing drift.
 
     Raises:
         zoneinfo.ZoneInfoNotFoundError: if ``timezone`` is not a known zone.
@@ -431,7 +497,7 @@ def cluster_episodes(
     minimum = max(1, int(min_occurrences))
     cutoff_ms = now_ms - int(window_days) * MILLISECONDS_PER_DAY
 
-    groups: dict[tuple[str, str, tuple[str, ...]], list[EpisodeDraft]] = {}
+    groups: dict[tuple[str, str, tuple[tuple[str, str], ...]], list[EpisodeDraft]] = {}
     eligible = sorted(
         (
             episode
@@ -444,7 +510,7 @@ def cluster_episodes(
         key = (
             episode.scope,
             episode.kind,
-            tuple(sorted(episode.signals)),
+            _signal_directions(episode),
         )
         groups.setdefault(key, []).append(episode)
 
