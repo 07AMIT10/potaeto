@@ -240,7 +240,9 @@ Rules:
   sentinel quality bit, not zero.
 - Duplicate BLE frames are dropped by `(source, device_ms, hash)` within a short window; count
   them in the quality bit.
-- Expected size: ~85–95 B/row for the typed fields; raw 7d ≈ 180–220 MB including indexes.
+- Measured size (2026-12-02, 7 days at 3.7 Hz / 2,237,760 frames): 115.6 B/row all-in,
+  raw 7d ≈ 259 MB including both indexes. Those frames carried environment fields only
+  (`extra_json` empty, no IMU), so real payloads will be larger.
 
 **Transport duplication.** Both USB and BLE bridges can be connected at the same time; the
 unified bridge maintains reconnect loops for both. Only the **active** transport persists
@@ -800,7 +802,7 @@ optional, not a startup dependency.
 | Matcher (per pattern) | < 50 ms |
 | Chat proactive append | < 100 ms |
 | Ingest | no event-loop stalls; ≤ 1 commit/s |
-| telemetry.db size after 7d | ~180–250 MB |
+| telemetry.db size after 7d | ~180–250 MB target; 259 MB measured (7d at 3.7 Hz, compact payloads) |
 | App DB size | 15–30 MB |
 
 ---
