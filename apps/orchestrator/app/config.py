@@ -52,6 +52,14 @@ class Settings:
     """Runtime settings for the core API."""
 
     db_path: str | Path = DEFAULT_DB_PATH
+    #: Sensor-frame and rollup store. Empty resolves to ``telemetry.db`` next to
+    #: the core database; the writer and the history readers share the path.
+    telemetry_db_path: str | Path = ""
+    #: Host-metrics store, resolved the same way as ``telemetry_db_path``.
+    host_db_path: str | Path = ""
+    #: Which history reader the API prefers: ``new`` (rollups) or ``legacy``
+    #: (``serial_events``). Kept here so one settings object describes a run.
+    telemetry_source: str = "new"
     version: str = "0.1.0"
     app_name: str = "Potaeto Core"
     model: str = ""
@@ -120,6 +128,9 @@ def get_settings() -> Settings:
     """Load core settings from the environment."""
     return Settings(
         db_path=_env_str("POTAETO_DB_PATH", default=DEFAULT_DB_PATH),
+        telemetry_db_path=_env_str("POTAETO_TELEMETRY_DB_PATH"),
+        host_db_path=_env_str("POTAETO_HOST_DB_PATH"),
+        telemetry_source=_env_str("POTAETO_TELEMETRY_SOURCE", default="new").lower(),
         model=_env_str("POTAETO_MODEL"),
         provider=_env_str("POTAETO_PROVIDER"),
         max_output_tokens=_env_positive_int("POTAETO_MAX_OUTPUT_TOKENS", 4096),

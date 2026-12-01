@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import shutil
+import sqlite3
+import tempfile
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -48,6 +51,7 @@ from app.api.workflows import router as workflows_router
 from app.config import Settings, get_settings
 from app.db.connection import connect_db, run_migrations
 from app.hardware.arduino import ArduinoBridge
+from app.hardware.ble_bridge import BleBridge
 from app.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
 from app.library.runtime import run_ingest_worker, run_transcode_worker
 from app.library.settings import library_settings
@@ -61,8 +65,57 @@ from app.security.ratelimit import RateLimiter
 from app.telegram.bot import TelegramBot
 from app.telegram.client import TelegramClient
 from app.telegram.notify import send_notification
+from app.telemetry.config import resolve_telemetry_paths
+from app.telemetry.connection import connect_telemetry_db
+from app.telemetry.rollups import maintain_rollups, prune_telemetry
+from app.telemetry.schema import ensure_telemetry_schema
+from app.telemetry.writer import TelemetryWriter
 
 logger = logging.getLogger(__name__)
+
+#: Cadence of the telemetry maintenance loop. Rollups only need to catch up on
+#: closed buckets, while retention deletes batched rows and is heavier, so it
+#: runs every fifteen minutes instead of every minute.
+TELEMETRY_ROLLUP_INTERVAL_SEC = 60.0
+TELEMETRY_PRUNE_INTERVAL_SEC = 15 * 60.0
+
+#: Prefix of the scratch directory used when the core database is in memory.
+_SCRATCH_PREFIX = "potaeto-telemetry-"
+
+
+def _is_memory_db(path: str | Path) -> bool:
+    """Whether ``path`` names an in-memory SQLite database."""
+    value = str(path)
+    return value == ":memory:" or "mode=memory" in value
+
+
+def _resolve_storage_paths(
+    settings: Settings,
+) -> tuple[Path, Path, Path | None]:
+    """Resolve the telemetry and host stores for this app.
+
+    Both default to the core database's directory. When the core itself is in
+    memory there is no directory to default to, so the stores get a per-app
+    scratch directory (returned so shutdown can remove it): tests and one-off
+    ``:memory:`` runs must not drop ``telemetry.db`` into whatever directory the
+    process was started from.
+    """
+    telemetry_missing = not settings.telemetry_db_path
+    host_missing = not settings.host_db_path
+    telemetry_path, host_path = resolve_telemetry_paths(
+        settings.db_path,
+        settings.telemetry_db_path or None,
+        settings.host_db_path or None,
+    )
+    if not _is_memory_db(settings.db_path) or not (telemetry_missing or host_missing):
+        return telemetry_path, host_path, None
+
+    scratch = Path(tempfile.mkdtemp(prefix=_SCRATCH_PREFIX))
+    if telemetry_missing:
+        telemetry_path = scratch / telemetry_path.name
+    if host_missing:
+        host_path = scratch / host_path.name
+    return telemetry_path, host_path, scratch
 
 
 def _configure_logging() -> None:
@@ -78,8 +131,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     db = connect_db(settings.db_path)
     run_migrations(db)
 
+    telemetry_db_path, host_db_path, scratch_dir = _resolve_storage_paths(settings)
+    # Opened once at startup: the writer thread and the maintenance loop both
+    # use it, and a per-request handle would cost a connection per frame burst.
+    telemetry_conn = connect_telemetry_db(telemetry_db_path)
+    ensure_telemetry_schema(telemetry_conn)
+    telemetry_writer = TelemetryWriter(telemetry_db_path)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        # The writer thread starts only when the app actually serves requests:
+        # creating the app (imports, CLI one-offs, route tests) must not spawn a
+        # thread that nobody stops.
+        telemetry_writer.start()
+        maintenance_task = (
+            asyncio.create_task(
+                _telemetry_maintenance_loop(telemetry_conn),
+                name="telemetry-maintenance",
+            )
+            if settings.scheduler_enabled
+            else None
+        )
         await _initialize_agent_state(app)
         app.state.task_engine = _build_task_engine(app)
         app.state.task_engine.recover_orphans()
@@ -147,6 +219,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     await asyncio.wait_for(asyncio.shield(index_task), timeout=30)
             await _close_telegram_bot(app)
             await _close_job_notifier(app)
+            if maintenance_task is not None:
+                maintenance_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await maintenance_task
+            # Every producer (bridges in particular) is disconnected by now, so
+            # nothing new is queued; stop() drains what is left before its
+            # connection closes. The join can take a flush interval, hence the
+            # worker thread rather than blocking the loop during shutdown.
+            await asyncio.to_thread(telemetry_writer.stop)
+            telemetry_conn.close()
+            if scratch_dir is not None:
+                # The in-memory core disappears with the process, so its
+                # scratch stores have no value after shutdown.
+                shutil.rmtree(scratch_dir, ignore_errors=True)
             db.close()
 
     app = FastAPI(
@@ -186,6 +272,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.db = db
     app.state.settings = settings
+    app.state.telemetry_db_path = telemetry_db_path
+    app.state.host_db_path = host_db_path
+    app.state.telemetry_conn = telemetry_conn
+    app.state.telemetry_writer = telemetry_writer
     app.state.started_at = time.monotonic()
     app.state.providers = ProviderRegistry.from_settings(settings)
     app.state.model = settings.model
@@ -427,11 +517,54 @@ async def _close_telegram_bot(app: FastAPI) -> None:
         close()
 
 
+async def _telemetry_maintenance_loop(
+    conn: sqlite3.Connection,
+    *,
+    rollup_interval_s: float = TELEMETRY_ROLLUP_INTERVAL_SEC,
+    prune_interval_s: float = TELEMETRY_PRUNE_INTERVAL_SEC,
+) -> None:
+    """Keep the telemetry rollups fresh and old frames pruned.
+
+    Every tick rebuilds the last closed buckets; every ``prune_interval_s`` the
+    default retention windows are applied as well. Both run in a worker thread:
+    a rollup touches three tiers and a prune deletes in commits, either of which
+    would stall the event loop. Failures are logged, never raised: telemetry is
+    a monitoring sidecar, and a locked or corrupt store must not take the core
+    down with it.
+    """
+    last_prune = time.monotonic()
+    while True:
+        try:
+            await asyncio.to_thread(maintain_rollups, conn)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("telemetry maintenance: rollup failed")
+        if time.monotonic() - last_prune >= prune_interval_s:
+            try:
+                await asyncio.to_thread(prune_telemetry, conn)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("telemetry maintenance: prune failed")
+            last_prune = time.monotonic()
+        await asyncio.sleep(rollup_interval_s)
+
+
 def _start_robot_bridge(app: FastAPI) -> tuple[UnifiedRobotBridge, asyncio.Task]:
-    """Initialize the Unified Robot bridge (USB + BLE) and run its reconnect loop."""
-    usb_bridge = ArduinoBridge(db=app.state.db)
+    """Initialize the Unified Robot bridge (USB + BLE) and run its reconnect loop.
+
+    Both transports receive the same telemetry writer: firmware frames arrive
+    on whichever link is up, and the writer's dedupe window is what keeps a
+    frame seen on both from being stored twice.
+    """
+    writer = app.state.telemetry_writer
+    usb_bridge = ArduinoBridge(db=app.state.db, telemetry_writer=writer)
+    ble_bridge = BleBridge(db=app.state.db, telemetry_writer=writer)
     app.state.arduino_bridge = usb_bridge
-    unified_bridge = UnifiedRobotBridge(usb_bridge=usb_bridge, db=app.state.db)
+    unified_bridge = UnifiedRobotBridge(
+        usb_bridge=usb_bridge, ble_bridge=ble_bridge, db=app.state.db
+    )
     set_unified_bridge(unified_bridge)
     app.state.unified_robot_bridge = unified_bridge
     task = asyncio.create_task(unified_bridge.run_reconnect_loop(), name="robot-reconnect")

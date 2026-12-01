@@ -1,0 +1,275 @@
+"""Wiring tests for telemetry settings, app state, and deep health.
+
+The telemetry stores are owned by the core process: ``create_app`` resolves
+where they live and opens the writer's connection, the lifespan starts the
+batched writer thread and the rollup/prune loop, and the bridges hand frames to
+that one writer. These tests pin those seams without touching real hardware.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+from contextlib import suppress
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from app import main as main_module
+from app.config import Settings, get_settings
+from app.main import create_app
+from app.telemetry.config import resolve_telemetry_paths
+
+
+def _writer_thread_alive(writer) -> bool:
+    """Whether the writer's background thread is still running.
+
+    ``TelemetryWriter.stop`` clears its thread reference once the join
+    succeeds, so a stopped writer has either no thread or a dead one.
+    """
+    thread = writer._thread
+    return thread is not None and thread.is_alive()
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(
+        db_path=tmp_path / "potaeto.db",
+        telemetry_db_path=tmp_path / "telemetry.db",
+        host_db_path=tmp_path / "host.db",
+        cookie_secure=False,
+    )
+
+
+# -- path resolution -------------------------------------------------------
+
+
+def test_resolve_paths_defaults_to_db_parent(tmp_path):
+    telemetry, host = resolve_telemetry_paths(tmp_path / "potaeto.db")
+    assert telemetry == tmp_path / "telemetry.db"
+    assert host == tmp_path / "host.db"
+
+
+def test_resolve_paths_honours_explicit_paths(tmp_path):
+    telemetry, host = resolve_telemetry_paths(
+        tmp_path / "potaeto.db",
+        tmp_path / "elsewhere" / "sensors.db",
+        tmp_path / "elsewhere" / "machine.db",
+    )
+    assert telemetry == tmp_path / "elsewhere" / "sensors.db"
+    assert host == tmp_path / "elsewhere" / "machine.db"
+
+
+def test_settings_default_to_unset_paths_and_new_source():
+    settings = Settings(db_path="potaeto.db")
+    # Empty means "resolve next to the core database"; the app fills it in.
+    assert settings.telemetry_db_path == ""
+    assert settings.host_db_path == ""
+    assert settings.telemetry_source == "new"
+
+
+def test_settings_read_telemetry_env(monkeypatch, tmp_path):
+    monkeypatch.setenv("POTAETO_TELEMETRY_DB_PATH", str(tmp_path / "t.db"))
+    monkeypatch.setenv("POTAETO_HOST_DB_PATH", str(tmp_path / "h.db"))
+    monkeypatch.setenv("POTAETO_TELEMETRY_SOURCE", "legacy")
+    get_settings.cache_clear()
+    try:
+        settings = get_settings()
+    finally:
+        get_settings.cache_clear()
+    assert settings.telemetry_db_path == str(tmp_path / "t.db")
+    assert settings.host_db_path == str(tmp_path / "h.db")
+    assert settings.telemetry_source == "legacy"
+
+
+# -- app state and lifespan ------------------------------------------------
+
+
+def test_create_app_exposes_paths_without_starting_the_writer(tmp_path):
+    app = create_app(_settings(tmp_path))
+
+    assert app.state.telemetry_db_path == tmp_path / "telemetry.db"
+    assert app.state.host_db_path == tmp_path / "host.db"
+    assert app.state.telemetry_writer is not None
+    # Opening the lifespan starts the thread; creating the app must not.
+    assert not _writer_thread_alive(app.state.telemetry_writer)
+    assert tmp_path.joinpath("telemetry.db").exists()
+    app.state.telemetry_conn.close()
+    app.state.db.close()
+
+
+async def test_app_starts_writer_and_stops_cleanly(tmp_path):
+    app = create_app(_settings(tmp_path))
+    async with app.router.lifespan_context(app):
+        writer = app.state.telemetry_writer
+        assert writer is not None
+        assert _writer_thread_alive(writer)
+        assert writer.stats()["written"] == 0
+    assert not _writer_thread_alive(app.state.telemetry_writer)
+
+
+def test_bridges_receive_the_shared_writer(tmp_path):
+    app = create_app(_settings(tmp_path))
+    with TestClient(app) as client:
+        state = client.app.state
+        assert state.arduino_bridge.telemetry_writer is state.telemetry_writer
+        assert (
+            state.unified_robot_bridge.ble_bridge.telemetry_writer
+            is state.telemetry_writer
+        )
+
+
+def test_memory_core_keeps_telemetry_stores_out_of_the_cwd(tmp_path, monkeypatch):
+    """An in-memory core has no directory, so the stores get a temp home.
+
+    Without this, every ``:memory:`` app (most of the suite) would create
+    ``telemetry.db`` in whatever directory pytest happens to run from.
+    """
+    monkeypatch.chdir(tmp_path)
+    app = create_app(Settings(db_path=":memory:", cookie_secure=False))
+
+    telemetry_path = Path(app.state.telemetry_db_path)
+    assert telemetry_path.parent != tmp_path
+    assert telemetry_path.exists()
+    app.state.telemetry_conn.close()
+    app.state.db.close()
+
+
+# -- deep health -----------------------------------------------------------
+
+
+class FakeWriter:
+    """Stand-in writer exposing only the stats surface health consumes."""
+
+    def __init__(self, **stats) -> None:
+        self._stats = stats
+        self.stats_calls = 0
+
+    def stats(self):
+        self.stats_calls += 1
+        return dict(self._stats)
+
+
+class _UnusedConnection:
+    """SQLite stand-in that fails loudly if the health path touches it."""
+
+    def __getattr__(self, name: str):
+        raise AssertionError(f"/v1/health used the telemetry write connection: .{name}")
+
+
+def test_deep_health_reports_telemetry_stats(tmp_path):
+    app = create_app(_settings(tmp_path))
+    writer = FakeWriter(
+        received=10, written=7, dropped=2, duplicates=1, queue_depth=3
+    )
+    app.state.telemetry_writer = writer
+    store = app.state.telemetry_conn
+    # The endpoint must never touch the long-lived write connection: replacing
+    # it with a landmine turns any access into an assertion failure.
+    app.state.telemetry_conn = _UnusedConnection()
+
+    try:
+        body = TestClient(app).get("/v1/health?deep=1").json()
+    finally:
+        store.close()
+        app.state.db.close()
+
+    telemetry = body["checks"]["telemetry"]
+    assert telemetry["queue_depth"] == 3
+    assert telemetry["dropped"] == 2
+    assert telemetry["written"] == 7
+    assert telemetry["db_path"] == str(tmp_path / "telemetry.db")
+    assert telemetry["db_size_mb"] >= 0
+    assert body["checks"]["host_db_path"] == str(tmp_path / "host.db")
+    assert writer.stats_calls == 1
+
+
+def test_deep_health_survives_a_missing_telemetry_store(tmp_path):
+    """Health reports the store's size without opening a write connection."""
+    app = create_app(_settings(tmp_path))
+    app.state.telemetry_writer = None
+    app.state.telemetry_db_path = tmp_path / "missing" / "telemetry.db"
+
+    try:
+        response = TestClient(app).get("/v1/health?deep=1")
+    finally:
+        app.state.telemetry_conn.close()
+        app.state.db.close()
+
+    telemetry = response.json()["checks"]["telemetry"]
+    assert telemetry["queue_depth"] == 0
+    assert telemetry["dropped"] == 0
+    assert telemetry["written"] == 0
+    assert telemetry["db_size_mb"] == 0.0
+
+
+# -- maintenance loop ------------------------------------------------------
+
+
+async def test_maintenance_loop_rolls_up_and_prunes(monkeypatch, tmp_path):
+    from app.telemetry.connection import connect_telemetry_db
+    from app.telemetry.schema import ensure_telemetry_schema
+
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    calls: list[str] = []
+
+    def rollup(_conn):
+        calls.append("rollup")
+        return {}
+
+    def prune(_conn):
+        calls.append("prune")
+        return {}
+
+    monkeypatch.setattr(main_module, "maintain_rollups", rollup)
+    monkeypatch.setattr(main_module, "prune_telemetry", prune)
+
+    task = asyncio.create_task(
+        main_module._telemetry_maintenance_loop(
+            conn, rollup_interval_s=0.01, prune_interval_s=0.02
+        )
+    )
+    try:
+        await asyncio.sleep(0.08)
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        conn.close()
+
+    assert calls.count("rollup") >= 3
+    assert calls.count("prune") >= 1
+
+
+async def test_maintenance_loop_logs_failures_and_keeps_running(
+    monkeypatch, caplog, tmp_path
+):
+    from app.telemetry.connection import connect_telemetry_db
+    from app.telemetry.schema import ensure_telemetry_schema
+
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+
+    def boom(_conn):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(main_module, "maintain_rollups", boom)
+    monkeypatch.setattr(main_module, "prune_telemetry", boom)
+
+    task = asyncio.create_task(
+        main_module._telemetry_maintenance_loop(
+            conn, rollup_interval_s=0.01, prune_interval_s=0.02
+        )
+    )
+    try:
+        await asyncio.sleep(0.05)
+        assert not task.done()
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        conn.close()
+
+    assert any(
+        "telemetry maintenance" in record.getMessage() for record in caplog.records
+    )
