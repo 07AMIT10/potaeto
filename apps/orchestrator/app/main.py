@@ -59,7 +59,7 @@ from app.library.settings import library_settings
 from app.logging_setup import configure_logging
 from app.memory.indexer import MemoryIndexer
 from app.model_selection import read_active_selection, select_providers
-from app.patterns.jobs import ensure_pattern_jobs
+from app.patterns.jobs import disable_pattern_jobs, ensure_pattern_jobs
 from app.providers.registry import ProviderRegistry, build_provider, first_model_info
 from app.reading.settings import reading_settings
 from app.scheduler.runner import JobRunner, Notify, Scheduler
@@ -194,6 +194,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 # Never keep the app from serving because job seeding failed;
                 # the operator sees the traceback and can retry on next boot.
                 logger.exception("patterns: scheduled job seeding failed")
+        elif not settings.awareness_enabled:
+            # The kill switch also removes the pattern tools from the registry;
+            # leave the seeded jobs enabled and they fail every five minutes
+            # with "tool not found". Disable only those two jobs, keeping runs.
+            try:
+                disabled = disable_pattern_jobs(app.state.db)
+                if disabled:
+                    logger.info(
+                        "patterns: disabled %s scheduled job(s)", len(disabled)
+                    )
+            except Exception:
+                logger.exception("patterns: scheduled job disabling failed")
         runner_task = _start_job_runner(app) if settings.scheduler_enabled else None
         # Recovered/queued tasks are claimed by the same background-worker
         # switch as cron: production runs it, one-off CLI/tests do not.
@@ -295,6 +307,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
         expose_headers=[
+            # History reads report which store answered; the web client shows
+            # the fallback source, so it must be readable cross-origin.
+            "X-Telemetry-Source",
             "X-TTS-Engine",
             "X-TTS-Cache",
             "X-TTS-Words",

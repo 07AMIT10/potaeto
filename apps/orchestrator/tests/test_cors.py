@@ -37,6 +37,20 @@ def test_dev_origin_response_exposes_voice_headers(client):
     assert {name.lower() for name in VOICE_HEADERS} <= exposed
 
 
+def test_dev_origin_response_exposes_telemetry_source(client):
+    r = client.get("/v1/health", headers={"Origin": DEV_ORIGIN})
+
+    assert r.status_code == 200
+    exposed = {
+        name.strip().lower()
+        for name in r.headers.get("access-control-expose-headers", "").split(",")
+        if name.strip()
+    }
+    # Hardware history reads say whether the rollups or the legacy table
+    # answered; the cross-origin client must be able to read that header.
+    assert "x-telemetry-source" in exposed
+
+
 def test_request_without_origin_succeeds_without_cors_headers(client):
     r = client.get("/v1/health")
 
