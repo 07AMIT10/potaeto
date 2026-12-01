@@ -30,6 +30,25 @@ def test_writer_batches_and_flushes(tmp_path):
     conn.close()
 
 
+def test_writer_coalesces_paced_frames_into_few_commits(tmp_path):
+    # Steady ingest: one frame every 20 ms arrives far apart relative to a
+    # get_nowait() drain, but well inside a 0.2 s batch window.
+    writer = TelemetryWriter(
+        tmp_path / "telemetry.db", batch_size=100, flush_interval_s=0.2
+    )
+    writer.start()
+    for i in range(10):
+        assert writer.submit(_sample(i))
+        time.sleep(0.02)
+    time.sleep(0.3)
+    writer.stop()
+
+    stats = writer.stats()
+    assert stats["written"] == 10
+    assert stats["batches"] < stats["written"]
+    assert stats["batches"] <= 3
+
+
 def test_writer_flushes_on_stop(tmp_path):
     writer = TelemetryWriter(tmp_path / "telemetry.db", batch_size=100, flush_interval_s=60)
     writer.start()

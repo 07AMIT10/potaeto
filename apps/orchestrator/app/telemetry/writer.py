@@ -21,7 +21,9 @@ still observe them through :meth:`TelemetryWriter.stats`:
   ``normalize.QUALITY_DUPLICATE``, so ``stats()["duplicates"]`` is the only
   record of it.
 * **Batching** — up to ``batch_size`` rows are committed together, either when
-  the batch fills or after ``flush_interval_s`` of quiet.
+  the batch fills or when ``flush_interval_s`` has elapsed since the batch
+  started. Paced frames therefore cost at most one commit per interval instead
+  of one commit per frame.
 """
 
 from __future__ import annotations
@@ -177,8 +179,13 @@ class TelemetryWriter:
         try:
             self._queue.put_nowait(_SENTINEL)
         except queue.Full:
-            # The writer will notice the stop flag once it drains the queue.
-            pass
+            # The writer is mid-commit and the queue is at capacity. Wait for
+            # the slot it is about to free (bounded, so a wedged writer cannot
+            # hang shutdown) instead of silently skipping the wake-up.
+            try:
+                self._queue.put(_SENTINEL, timeout=min(timeout, 1.0))
+            except queue.Full:
+                pass
 
         thread = self._thread
         if thread is not None:
@@ -357,19 +364,30 @@ class TelemetryWriter:
                 conn.close()
 
     def _take_batch(self, *, block: bool) -> list[SensorSample]:
-        """Collect up to ``batch_size`` queued samples.
+        """Collect up to ``batch_size`` samples within one flush interval.
 
-        With ``block`` the first item waits up to one flush interval; the rest
-        of the batch is taken without waiting so a quiet stream still commits on
-        time. A sentinel ends the batch early.
+        With ``block`` the collector waits for the first item and then keeps
+        waiting, bounded by what is left of the interval measured from the start
+        of the batch. Draining with ``get_nowait()`` after the first item would
+        make every frame its own batch under steady ingest (one commit per
+        frame); a bounded wait lets paced frames coalesce into one commit per
+        interval while still returning as soon as ``batch_size`` is reached.
+
+        Without ``block`` (the :meth:`flush` path) only what is already queued is
+        taken, so draining never sleeps. A sentinel ends the batch immediately
+        in both modes, which is what makes ``stop`` responsive.
         """
         batch: list[SensorSample] = []
+        deadline = time.monotonic() + self._flush_interval_s
         while len(batch) < self._batch_size:
             try:
-                if batch or not block:
-                    item = self._queue.get_nowait()
+                if block:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    item = self._queue.get(timeout=remaining)
                 else:
-                    item = self._queue.get(timeout=self._flush_interval_s)
+                    item = self._queue.get_nowait()
             except queue.Empty:
                 break
             if isinstance(item, _StopMarker):
