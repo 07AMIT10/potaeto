@@ -2,6 +2,8 @@ import pytest
 
 from app.telemetry.connection import connect_telemetry_db
 from app.telemetry.rollups import (
+    ROLLUP_WATERMARK_KEY,
+    catch_up_rollups,
     maintain_rollups,
     prune_table,
     prune_telemetry,
@@ -15,6 +17,19 @@ def _insert(conn, ts_ms, temp, hum):
         "INSERT INTO sensor_samples (ts_ms, source, temp_c, hum_pct, quality, extra_json) "
         "VALUES (?, 'usb', ?, ?, 0, '{}')",
         (ts_ms, temp, hum),
+    )
+
+
+def _seed_minutes(conn, base_ms: int, minutes: int) -> None:
+    """Seed one full minute of 1 Hz frames per bucket."""
+    conn.executemany(
+        "INSERT INTO sensor_samples (ts_ms, source, temp_c, hum_pct, quality, extra_json) "
+        "VALUES (?, 'usb', ?, 50.0, 0, '{}')",
+        [
+            (base_ms + minute * 60_000 + second * 1000, 20.0 + minute)
+            for minute in range(minutes)
+            for second in range(60)
+        ],
     )
 
 
@@ -66,6 +81,61 @@ def test_late_frame_rebuilds_the_closed_bucket(tmp_path):
     row = conn.execute("SELECT n, temp_avg FROM telemetry_1m").fetchone()
     assert row["n"] == 2
     assert row["temp_avg"] == 25.0
+    conn.close()
+
+
+def test_catch_up_rebuilds_every_bucket_after_rollups_are_deleted(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    base = 1_800_000_000_000
+    _seed_minutes(conn, base, 10)
+    conn.commit()
+    rebuild_rollup(conn, "1m", since_ms=base, until_ms=base + 10 * 60_000)
+    conn.execute("DELETE FROM telemetry_1m")
+    conn.commit()
+
+    written = catch_up_rollups(conn, now_ms=base + 10 * 60_000)
+
+    rows = conn.execute(
+        "SELECT bucket_ms, n FROM telemetry_1m ORDER BY bucket_ms"
+    ).fetchall()
+    assert [row["bucket_ms"] for row in rows] == [
+        base + minute * 60_000 for minute in range(10)
+    ]
+    assert [row["n"] for row in rows] == [60] * 10
+    assert written >= 10
+    watermark = conn.execute(
+        "SELECT value FROM telemetry_meta WHERE key = ?", (ROLLUP_WATERMARK_KEY,)
+    ).fetchone()
+    assert int(watermark["value"]) == base + 10 * 60_000
+
+    # A second pass over the same instant has no new raw range to cover.
+    assert catch_up_rollups(conn, now_ms=base + 10 * 60_000) == 0
+    assert conn.execute("SELECT COUNT(*) FROM telemetry_1m").fetchone()[0] == 10
+    conn.close()
+
+
+def test_catch_up_bridges_a_restart_gap_after_two_minutes(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    base = 1_800_000_000_000
+    _seed_minutes(conn, base, 10)
+    conn.commit()
+
+    # First boot rolls up the two closed minutes it can see.
+    assert catch_up_rollups(conn, now_ms=base + 2 * 60_000) == 2
+    # Steady state keeps the watermark moving while the process is up.
+    maintain_rollups(conn, now_ms=base + 3 * 60_000)
+    # Restart seven minutes later: catch-up only fills the missing 3..9 range.
+    assert catch_up_rollups(conn, now_ms=base + 10 * 60_000) == 7
+
+    rows = conn.execute(
+        "SELECT bucket_ms, n FROM telemetry_1m ORDER BY bucket_ms"
+    ).fetchall()
+    assert [row["bucket_ms"] for row in rows] == [
+        base + minute * 60_000 for minute in range(10)
+    ]
+    assert [row["n"] for row in rows] == [60] * 10
     conn.close()
 
 

@@ -69,7 +69,11 @@ from app.telegram.client import TelegramClient
 from app.telegram.notify import send_notification
 from app.telemetry.config import resolve_telemetry_paths
 from app.telemetry.connection import connect_telemetry_db
-from app.telemetry.rollups import maintain_rollups, prune_telemetry
+from app.telemetry.rollups import (
+    catch_up_rollups,
+    maintain_rollups,
+    prune_telemetry,
+)
 from app.telemetry.schema import ensure_telemetry_schema
 from app.telemetry.writer import TelemetryWriter
 
@@ -146,14 +150,30 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # creating the app (imports, CLI one-offs, route tests) must not spawn a
         # thread that nobody stops.
         telemetry_writer.start()
-        maintenance_task = (
-            asyncio.create_task(
+        # Maintenance is part of the telemetry sidecar, not cron: whenever a
+        # durable telemetry store is in use it must keep rolling up and pruning
+        # even when the scheduler is off. An in-memory core with no explicit
+        # telemetry path only has a temporary scratch store, so tests and
+        # one-off runs skip maintenance there.
+        telemetry_active = not (
+            _is_memory_db(settings.db_path) and not settings.telemetry_db_path
+        )
+        maintenance_task = None
+        if telemetry_active:
+            # Close any restart gap before the periodic last-two-buckets pass:
+            # a rollup touches three tiers and may span days, so keep it off the
+            # event loop. A failure is logged and periodic maintenance still
+            # starts; telemetry must never keep the core from serving.
+            try:
+                await asyncio.to_thread(catch_up_rollups, telemetry_conn)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("telemetry maintenance: startup catch-up failed")
+            maintenance_task = asyncio.create_task(
                 _telemetry_maintenance_loop(telemetry_conn),
                 name="telemetry-maintenance",
             )
-            if settings.scheduler_enabled
-            else None
-        )
         await _initialize_agent_state(app)
         app.state.task_engine = _build_task_engine(app)
         app.state.task_engine.recover_orphans()

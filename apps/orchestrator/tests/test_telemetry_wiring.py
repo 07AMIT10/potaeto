@@ -16,6 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app import main as main_module
@@ -109,6 +110,37 @@ async def test_app_starts_writer_and_stops_cleanly(tmp_path):
         assert _writer_thread_alive(writer)
         assert writer.stats()["written"] == 0
     assert not _writer_thread_alive(app.state.telemetry_writer)
+
+
+async def test_lifespan_catches_up_and_starts_maintenance_without_cron(
+    monkeypatch, tmp_path
+):
+    """Telemetry maintenance is not part of the cron switch.
+
+    ``_settings`` leaves ``scheduler_enabled`` at its default of ``False``, so
+    this pins that a durable telemetry store still gets startup catch-up and a
+    periodic maintenance task.
+    """
+    events: list[str] = []
+
+    def fake_catch_up(_conn, **_kwargs):
+        events.append("catch_up")
+        return 0
+
+    async def fake_loop(_conn, **_kwargs):
+        events.append("loop")
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(main_module, "catch_up_rollups", fake_catch_up)
+    monkeypatch.setattr(main_module, "_telemetry_maintenance_loop", fake_loop)
+
+    app = create_app(_settings(tmp_path))
+    async with app.router.lifespan_context(app):
+        for _ in range(100):
+            if "loop" in events:
+                break
+            await asyncio.sleep(0.01)
+        assert events == ["catch_up", "loop"]
 
 
 def test_bridges_receive_the_shared_writer(tmp_path):
@@ -284,7 +316,7 @@ async def test_maintenance_loop_logs_failures_and_keeps_running(
 HISTORY_URL = "/v1/hardware/telemetry/history"
 
 
-def _history_client(tmp_path: Path, *, source: str) -> tuple[TestClient, dict]:
+def _history_client(tmp_path: Path, *, source: str) -> tuple[FastAPI, dict]:
     """Build a file-backed app whose history source is ``source``.
 
     The core DB, telemetry store, and host store all live under ``tmp_path`` so

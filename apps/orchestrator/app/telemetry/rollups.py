@@ -45,6 +45,16 @@ if _missing_columns:  # pragma: no cover - import-time contract check
 
 _DAY_MS = 86_400_000
 
+#: ``telemetry_meta`` key holding the end of the last contiguous rollup range.
+#: The value is the start of the first bucket that may still be incomplete, so
+#: a restart resumes at the previous open bucket rather than rescanning the
+#: whole retention window.
+ROLLUP_WATERMARK_KEY = "last_rollup_ms"
+
+#: Catch-up runs in day-sized slices. One day is a whole number of minutes,
+#: hours, and days, so chunk boundaries never split a bucket in any tier.
+_CATCH_UP_CHUNK_MS = _DAY_MS
+
 #: Bucket width in milliseconds per tier.
 _TIER_WIDTH_MS: dict[str, int] = {
     "1m": 60_000,
@@ -340,6 +350,57 @@ def _atomic(conn: sqlite3.Connection) -> Iterator[None]:
     conn.commit()
 
 
+def _read_rollup_watermark(conn: sqlite3.Connection) -> int | None:
+    """Return the stored catch-up watermark, or ``None`` when never set.
+
+    A corrupt value is a hard error, like the backfill watermark: silently
+    treating it as zero would rescan (and rewrite) the whole retention window.
+    """
+    row = conn.execute(
+        "SELECT value FROM telemetry_meta WHERE key = ?",
+        (ROLLUP_WATERMARK_KEY,),
+    ).fetchone()
+    if row is None:
+        return None
+    try:
+        watermark = int(row[0])
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"invalid {ROLLUP_WATERMARK_KEY} watermark in telemetry_meta: {row[0]!r}"
+        ) from exc
+    if watermark < 0:
+        raise ValueError(
+            f"invalid {ROLLUP_WATERMARK_KEY} watermark in telemetry_meta: {watermark}"
+        )
+    return watermark
+
+
+def _write_rollup_watermark(conn: sqlite3.Connection, watermark_ms: int) -> None:
+    """Persist a watermark, never moving it backwards."""
+    existing = _read_rollup_watermark(conn)
+    if existing is not None and existing >= watermark_ms:
+        return
+    with _atomic(conn):
+        conn.execute(
+            "INSERT INTO telemetry_meta (key, value) VALUES (?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (ROLLUP_WATERMARK_KEY, str(watermark_ms)),
+        )
+
+
+def _greatest_1m_bucket(conn: sqlite3.Connection) -> int | None:
+    row = conn.execute("SELECT MAX(bucket_ms) FROM telemetry_1m").fetchone()
+    return None if row is None or row[0] is None else int(row[0])
+
+
+def _earliest_raw_sample(conn: sqlite3.Connection, since_ms: int) -> int | None:
+    row = conn.execute(
+        "SELECT MIN(ts_ms) FROM sensor_samples WHERE ts_ms >= ?",
+        (since_ms,),
+    ).fetchone()
+    return None if row is None or row[0] is None else int(row[0])
+
+
 def rebuild_rollup(
     conn: sqlite3.Connection,
     tier: str,
@@ -404,6 +465,82 @@ def maintain_rollups(
                 until_ms=start_ms + width_ms,
             )
         written[tier] = count
+    _advance_rollup_watermark(conn, _floor_ms(now, _TIER_WIDTH_MS["1m"]))
+    return written
+
+
+def _advance_rollup_watermark(conn: sqlite3.Connection, current_bucket_ms: int) -> None:
+    """Move the watermark forward only when the steady-state pass kept up.
+
+    ``maintain_rollups`` rebuilds just the last two closed minute buckets. If
+    the watermark is older than that window a restart gap is still open, so it
+    is left alone for :func:`catch_up_rollups` to close. Once catch-up has run,
+    each minute advances the watermark by one bucket and restart catch-up only
+    has to cover the downtime.
+    """
+    existing = _read_rollup_watermark(conn)
+    if existing is None:
+        return
+    if current_bucket_ms - existing <= 2 * _TIER_WIDTH_MS["1m"]:
+        _write_rollup_watermark(conn, current_bucket_ms)
+
+
+def catch_up_rollups(
+    conn: sqlite3.Connection,
+    *,
+    now_ms: int | None = None,
+    raw_retention_days: int = 7,
+) -> int:
+    """Rebuild every missed closed bucket from the watermark to ``now_ms``.
+
+    The start is the last stored watermark (or the greatest existing ``1m``
+    bucket, or the oldest retained raw sample on a store that has never been
+    rolled up), clamped to the raw retention window. Work proceeds in
+    day-sized chunks per tier, lowest tier first, and the watermark advances
+    only after the whole range is written. A crash mid-catch-up therefore
+    repeats the range on the next start instead of skipping it.
+
+    Returns the number of rollup rows written.
+    """
+    if raw_retention_days < 0:
+        raise ValueError("raw_retention_days must not be negative")
+
+    now = _now_ms(now_ms)
+    minute_ms = _TIER_WIDTH_MS["1m"]
+    current_bucket = _floor_ms(now, minute_ms)
+    retention_floor = _floor_ms(now - raw_retention_days * _DAY_MS, minute_ms)
+
+    watermark = _read_rollup_watermark(conn)
+    if watermark is None:
+        watermark = _greatest_1m_bucket(conn)
+    if watermark is None:
+        earliest = _earliest_raw_sample(conn, retention_floor)
+        if earliest is None:
+            return 0
+        watermark = _floor_ms(earliest, minute_ms)
+
+    start_ms = max(watermark, retention_floor)
+    if start_ms >= current_bucket:
+        return 0
+
+    written = 0
+    # Dict insertion order is 1m -> 1h -> 1d, so a chunk of the upper tiers
+    # always reads rollups that this same pass just rebuilt.
+    for tier, width_ms in _TIER_WIDTH_MS.items():
+        tier_start = _floor_ms(start_ms, width_ms)
+        tier_end = _floor_ms(current_bucket, width_ms)
+        chunk_start = tier_start
+        while chunk_start < tier_end:
+            chunk_end = min(chunk_start + _CATCH_UP_CHUNK_MS, tier_end)
+            written += rebuild_rollup(
+                conn,
+                tier,
+                since_ms=chunk_start,
+                until_ms=chunk_end,
+            )
+            chunk_start = chunk_end
+
+    _write_rollup_watermark(conn, current_bucket)
     return written
 
 
