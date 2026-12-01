@@ -453,8 +453,9 @@ git commit -m "feat(patterns): add matching and confidence rules"
 - Test: `apps/orchestrator/tests/test_patterns_api.py`
 
 **Interfaces:**
-- Produces: `PatternService(db, *, telemetry_db_path, host_db_path, timezone="UTC")`.
+- Produces: `PatternService(db, *, telemetry_db_path: str | Path | None = None, host_db_path: str | Path | None = None, timezone: str | None = None)`.
 - Methods: `run_detection(now_ms: int | None = None, *, notify: bool = False) -> dict[str, int]`, `list_patterns(status=None, scope=None)`, `get_pattern(id)`, `name_pattern(id, name, notes="")`, `update_pattern(id, **fields)`, `merge_patterns(primary_id, other_id)`, `delete_pattern(id)`, `record_feedback(episode_id, verdict)`, `candidates()`.
+- The router is included in `create_app` (`app/main.py`). A dependency builds `PatternService` from `request.app.state.telemetry_db_path` and `host_db_path` (set by Plan 1 Task 9). Non-detection routes (list/name/feedback) must work when those paths are `None`; only `run_detection` requires them and returns a clear 503 if they are missing.
 - The API router `patterns_router` exposes:
   - `GET /v1/patterns?status=&scope=`
   - `GET /v1/patterns/candidates`
@@ -554,8 +555,8 @@ git commit -m "feat(patterns): add pattern service and API"
 **Interfaces:**
 - Produces: `build_awareness_context(db, *, telemetry_db_path, host_db_path, window_hours=24, timezone="UTC") -> dict`.
 - Produces: `build_prompt_summary(context: dict) -> str` — 2–3 compact lines.
-- Produces: `ProactiveNotifier(db, *, user_id, timezone="UTC", max_per_day=3, quiet_hours=("22:00", "08:00"))` with `notify(pattern, episode) -> Message | None`.
-- Produces: `PatternTools(db, service).as_tool_map()` returning `pattern_name` and `awareness_context`.
+- Produces: `ProactiveNotifier(db, *, user_id, timezone="UTC", max_per_day=3, quiet_hours=("22:00", "08:00"))` with `notify(pattern, episode, *, now: datetime | None = None) -> Message | None`.
+- Produces: `PatternTools(db, service).as_tool_map()` returning `pattern_name`, `awareness_context`, `patterns_detect`, and `patterns_daily` (the last two are used by the scheduled job workflows; they call `PatternService.run_detection(notify=True)` and return a small JSON summary).
 - Produces: `ensure_pattern_jobs(db, *, timezone) -> list[str]` creating two jobs idempotently:
   - `Patterns detect`, `*/5 * * * *`, workflow `{"steps":[{"type":"tool","tool":"patterns_detect","arguments":{}}]}`, idempotency key `patterns.detect.v1`.
   - `Patterns daily`, `15 0 * * *`, workflow `{"steps":[{"type":"tool","tool":"patterns_daily","arguments":{}}]}`, idempotency key `patterns.daily.v1`.
@@ -607,9 +608,43 @@ def test_notify_appends_message_and_sync_change(db):
     assert db.execute("SELECT COUNT(*) FROM sync_changes WHERE entity_type='message'").fetchone()[0] == 1
 
 
-def test_daily_cap_and_quiet_hours(db, monkeypatch):
-    # create 3 notified episodes today; the 4th must return None
-    ...
+def test_daily_cap_and_quiet_hours(db):
+    from datetime import UTC, datetime
+
+    pattern = PatternRepo(db).create(
+        scope="room", kind="light_step", status="named", name="evening lights",
+        signature_json={"version": 1, "variants": []}, schedule_json={},
+        confidence=0.7, occurrence_count=1, first_seen_ms=1, last_seen_ms=2,
+        dedupe_key="p1",
+    )
+    notifier = ProactiveNotifier(db, user_id="u1", timezone="UTC")
+    now = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    for i in range(3):
+        episode = EpisodeRepo(db).create(
+            pattern_id=pattern.id, scope="room", kind="light_step",
+            start_ms=1_800_000_000_000 + i * 3_600_000,
+            end_ms=1_800_000_003_000 + i * 3_600_000,
+            score=0.9, quality=0.95, signals_json={}, evidence_json={},
+            dedupe_key=f"e{i}",
+        )
+        assert notifier.notify(pattern, episode, now=now) is not None
+    fourth = EpisodeRepo(db).create(
+        pattern_id=pattern.id, scope="room", kind="light_step",
+        start_ms=1_800_000_000_000 + 4 * 3_600_000,
+        end_ms=1_800_000_003_000 + 4 * 3_600_000,
+        score=0.9, quality=0.95, signals_json={}, evidence_json={},
+        dedupe_key="e3",
+    )
+    assert notifier.notify(pattern, fourth, now=now) is None
+    quiet = datetime(2026, 12, 1, 23, 30, tzinfo=UTC)
+    fifth = EpisodeRepo(db).create(
+        pattern_id=pattern.id, scope="room", kind="light_step",
+        start_ms=1_800_000_000_000 + 5 * 3_600_000,
+        end_ms=1_800_000_003_000 + 5 * 3_600_000,
+        score=0.9, quality=0.95, signals_json={}, evidence_json={},
+        dedupe_key="e4",
+    )
+    assert notifier.notify(pattern, fifth, now=quiet) is None
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -626,7 +661,8 @@ Expected: FAIL with `ModuleNotFoundError`.
 - `PatternTools.awareness_context(window="24h")`: return `build_awareness_context`.
 - `ensure_pattern_jobs`: list jobs, skip if `idempotency_key` exists, else create with `next_run` computed by `preview_next_runs` or the scheduler. Log and continue on failure.
 - `build_system_prompt`: append `awareness_summary` under a `Current situation:` block and add a tool instruction: "When the user explains a recurring event with a time or place, call `pattern_name`; never invent a pattern name."
-- `main.py`: after app state is initialized, call `ensure_pattern_jobs` when awareness is enabled; pass telemetry/host paths to `build_tool_registry` for the job runner and the chat factory.
+- `ContextBuilder.build`: when `get_settings().awareness_enabled` is true, build the summary with `build_awareness_context`/`build_prompt_summary` using `resolve_telemetry_paths(get_settings().db_path, ...)`; pass it to `build_system_prompt`. Wrap the whole block in `try/except Exception` and log at debug: awareness must never break a chat turn.
+- `main.py`: after app state is initialized, call `ensure_pattern_jobs` when awareness is enabled; include the patterns router; pass telemetry/host paths to `build_tool_registry` for the job runner and the chat factory.
 - Jobs call `PatternService.run_detection(notify=True)`; the tool wrapper returns a small JSON summary.
 
 - [ ] **Step 4: Run test to verify it passes**
