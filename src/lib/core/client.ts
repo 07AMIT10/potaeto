@@ -13,11 +13,14 @@ import type {
   ActiveTaskItem,
   AgentEvent,
   ApprovalRequest,
+  AwarenessContext,
+  CandidateStrength,
   CatalogModel,
   ChatStreamInput,
   ConversationInfo,
   CreateJobInput,
   DagWorkflowDefinition,
+  EpisodeInfo,
   HardwareStatus,
   JobInfo,
   JobRunInfo,
@@ -26,6 +29,10 @@ import type {
   MemoryStatus,
   ModelCatalog,
   MonitorStatus,
+  PatternCandidate,
+  PatternDetail,
+  PatternInfo,
+  PatternJson,
   PrimaryAgent,
   ProviderUsageSummary,
   PushOperation,
@@ -47,6 +54,7 @@ import type {
   VisionAnalyzeFileInput,
   VisionAnalyzeInput,
   VisionAnalyzeResult,
+  WhatElseChanged,
   WorkflowExecutionResponse,
   WorkflowInfo,
 } from './types';
@@ -131,6 +139,70 @@ interface WireMemoryItem {
 }
 interface WireMemoryListResponse {
   memories: WireMemoryItem[];
+}
+
+// Awareness wire shapes; JSON blobs arrive as strings from SQLite.
+interface WirePattern {
+  id: string;
+  name?: string | null;
+  scope?: string | null;
+  kind?: string | null;
+  status?: string | null;
+  confidence?: number | null;
+  occurrence_count?: number | null;
+  first_seen_ms?: number | null;
+  last_seen_ms?: number | null;
+  next_expected_ms?: number | null;
+  summary?: string | null;
+  signature?: unknown;
+  schedule?: unknown;
+  created_by?: string | null;
+  notes?: string | null;
+  updated_at?: string | null;
+  /** Present when the backend rates the candidate itself. */
+  strength?: string | null;
+}
+interface WirePatternListResponse {
+  patterns?: WirePattern[];
+}
+interface WireCandidateListResponse {
+  candidates?: WirePattern[];
+}
+interface WireEpisode {
+  id: string;
+  pattern_id?: string | null;
+  scope?: string | null;
+  kind?: string | null;
+  start_ms?: number | null;
+  end_ms?: number | null;
+  score?: number | null;
+  quality?: number | null;
+  signals?: unknown;
+  evidence?: unknown;
+  status?: string | null;
+  notified_at?: string | null;
+}
+interface WireEpisodeListResponse {
+  episodes?: WireEpisode[];
+}
+interface WireWhatElseChanged {
+  metric: string;
+  delta: number;
+  window: string;
+}
+interface WirePatternDetail {
+  pattern: WirePattern;
+  occurrences?: WireEpisode[];
+  what_else_changed?: WireWhatElseChanged[];
+}
+interface WireAwarenessContext {
+  room?: Record<string, unknown> | null;
+  host?: Record<string, unknown> | null;
+  episodes?: WireEpisode[];
+  patterns?: WirePattern[];
+  alerts?: WireAlert[];
+  data_quality?: Record<string, unknown> | null;
+  generated_at?: string | null;
 }
 interface WireSwarmStatus {
   host_concurrency?: {
@@ -340,6 +412,96 @@ function normalizeMemory(m: WireMemoryItem): MemoryItem {
   };
 }
 
+/** `signature_json` and friends are JSON strings in SQLite but may be objects. */
+function normalizePatternJson(value: unknown): PatternJson | null {
+  if (typeof value === 'string') {
+    if (!value.trim()) return null;
+    try {
+      const parsed: unknown = JSON.parse(value);
+      return isRecord(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return isRecord(value) ? value : null;
+}
+
+function normalizePattern(wire: WirePattern): PatternInfo {
+  return {
+    id: wire.id,
+    name: wire.name ?? null,
+    scope: wire.scope ?? '',
+    kind: wire.kind ?? '',
+    status: wire.status ?? 'candidate',
+    confidence: wire.confidence ?? 0,
+    occurrenceCount: wire.occurrence_count ?? 0,
+    firstSeenMs: wire.first_seen_ms ?? null,
+    lastSeenMs: wire.last_seen_ms ?? null,
+    nextExpectedMs: wire.next_expected_ms ?? null,
+    summary: wire.summary ?? '',
+    signature: normalizePatternJson(wire.signature) ?? {},
+    schedule: normalizePatternJson(wire.schedule),
+    createdBy: wire.created_by ?? 'detector',
+    notes: wire.notes ?? null,
+    updatedAt: wire.updated_at ?? null,
+  };
+}
+
+/** Rate a candidate from the backend's strength, or derive it from confidence. */
+function candidateStrength(wire: WirePattern): CandidateStrength {
+  const strength = wire.strength;
+  if (strength === 'strong' || strength === 'moderate' || strength === 'weak') {
+    return strength;
+  }
+  const confidence = wire.confidence ?? 0;
+  if (confidence >= 0.75) return 'strong';
+  if (confidence >= 0.5) return 'moderate';
+  return 'weak';
+}
+
+function normalizeCandidate(wire: WirePattern): PatternCandidate {
+  return { ...normalizePattern(wire), strength: candidateStrength(wire) };
+}
+
+function normalizeEpisode(wire: WireEpisode): EpisodeInfo {
+  return {
+    id: wire.id,
+    patternId: wire.pattern_id ?? null,
+    scope: wire.scope ?? '',
+    kind: wire.kind ?? '',
+    startMs: wire.start_ms ?? 0,
+    endMs: wire.end_ms ?? 0,
+    score: wire.score ?? 0,
+    quality: wire.quality ?? 0,
+    signals: normalizePatternJson(wire.signals) ?? {},
+    evidence: normalizePatternJson(wire.evidence) ?? {},
+    status: wire.status ?? 'new',
+    notifiedAt: wire.notified_at ?? null,
+  };
+}
+
+function normalizeAlert(alert: WireAlert): TelemetryAlert {
+  return {
+    field: alert.field || alert.metric || 'unknown',
+    t: alert.triggered_at ? Math.round(Date.parse(alert.triggered_at) / 1000) : 0,
+    message: alert.message,
+    ...(alert.level !== undefined ? { level: alert.level } : {}),
+    ...(alert.active !== undefined ? { active: alert.active } : {}),
+  };
+}
+
+function normalizeAwarenessContext(wire: WireAwarenessContext): AwarenessContext {
+  return {
+    room: wire.room ?? null,
+    host: wire.host ?? null,
+    episodes: (wire.episodes ?? []).map(normalizeEpisode),
+    patterns: (wire.patterns ?? []).map(normalizePattern),
+    alerts: (wire.alerts ?? []).map(normalizeAlert),
+    dataQuality: wire.data_quality ?? {},
+    generatedAt: wire.generated_at ?? null,
+  };
+}
+
 export class CoreClient {
   private baseUrl: string;
 
@@ -450,6 +612,138 @@ export class CoreClient {
     await this.requestJson<unknown>(`/v1/memory/${encodeURIComponent(memoryId)}/confirm`, {
       method: 'POST',
     });
+  }
+
+  /** List patterns, optionally filtered by status and scope. */
+  async listPatterns(params: { status?: string; scope?: string } = {}): Promise<PatternInfo[]> {
+    const query = new URLSearchParams();
+    if (params.scope) query.set('scope', params.scope);
+    if (params.status) query.set('status', params.status);
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    const wire = await this.requestJson<WirePatternListResponse>(`/v1/patterns${suffix}`);
+    return (wire.patterns ?? []).map(normalizePattern);
+  }
+
+  /** List candidate patterns the detector found but nobody has named. */
+  async getCandidates(): Promise<PatternCandidate[]> {
+    const wire = await this.requestJson<WireCandidateListResponse>('/v1/patterns/candidates');
+    return (wire.candidates ?? []).map(normalizeCandidate);
+  }
+
+  /** Fetch one pattern with its occurrences and correlated metric changes. */
+  async getPattern(id: string): Promise<PatternDetail> {
+    const wire = await this.requestJson<WirePatternDetail>(
+      `/v1/patterns/${encodeURIComponent(id)}`,
+    );
+    return {
+      pattern: normalizePattern(wire.pattern),
+      occurrences: (wire.occurrences ?? []).map(normalizeEpisode),
+      whatElseChanged: (wire.what_else_changed ?? []).map(
+        (change): WhatElseChanged => ({
+          metric: change.metric,
+          delta: change.delta,
+          window: change.window,
+        }),
+      ),
+    };
+  }
+
+  /** Name a candidate pattern, promoting it to a tracked pattern. */
+  async namePattern(
+    id: string,
+    input: { name: string; notes?: string },
+  ): Promise<PatternInfo> {
+    const wire = await this.requestJson<WirePattern>(
+      `/v1/patterns/${encodeURIComponent(id)}/name`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: input.name,
+          ...(input.notes !== undefined ? { notes: input.notes } : {}),
+        }),
+      },
+    );
+    return normalizePattern(wire);
+  }
+
+  /** Rename, pause, resume, or annotate a pattern. */
+  async updatePattern(
+    id: string,
+    patch: { name?: string; status?: string; notes?: string },
+  ): Promise<PatternInfo> {
+    const wire = await this.requestJson<WirePattern>(
+      `/v1/patterns/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({
+          ...(patch.name !== undefined ? { name: patch.name } : {}),
+          ...(patch.status !== undefined ? { status: patch.status } : {}),
+          ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
+        }),
+      },
+    );
+    return normalizePattern(wire);
+  }
+
+  /** Merge another pattern into this one; the other becomes `merged`. */
+  async mergePatterns(id: string, otherId: string): Promise<PatternInfo> {
+    const wire = await this.requestJson<WirePattern>(
+      `/v1/patterns/${encodeURIComponent(id)}/merge`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ other_id: otherId }),
+      },
+    );
+    return normalizePattern(wire);
+  }
+
+  /** Delete a pattern and its occurrences. */
+  async deletePattern(id: string): Promise<void> {
+    const path = `/v1/patterns/${encodeURIComponent(id)}`;
+    const response = await this.request(path, { method: 'DELETE' });
+    if (!response.ok) {
+      throw new CoreError(
+        await serverErrorMessage(response, `${path} failed (${response.status})`),
+        response.status,
+      );
+    }
+    // The core returns `{"ok": true}`; a 204 or empty body is also acceptable.
+    await response.text();
+  }
+
+  /** Confirm or reject one occurrence, which adjusts the pattern's confidence. */
+  async recordPatternFeedback(
+    patternId: string,
+    episodeId: string,
+    verdict: 'confirmed' | 'rejected',
+  ): Promise<EpisodeInfo> {
+    const wire = await this.requestJson<WireEpisode>(
+      `/v1/patterns/${encodeURIComponent(patternId)}/occurrences/${encodeURIComponent(episodeId)}/feedback`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ verdict }),
+      },
+    );
+    return normalizeEpisode(wire);
+  }
+
+  /** List recent episodes across all patterns, newest first (`since` is epoch ms). */
+  async getEpisodes(params: { since?: number; limit?: number } = {}): Promise<EpisodeInfo[]> {
+    const query = new URLSearchParams();
+    if (params.since !== undefined) query.set('since', String(params.since));
+    if (params.limit !== undefined) query.set('limit', String(params.limit));
+    const suffix = query.toString() ? `?${query.toString()}` : '';
+    const wire = await this.requestJson<WireEpisodeListResponse>(`/v1/episodes${suffix}`);
+    return (wire.episodes ?? []).map(normalizeEpisode);
+  }
+
+  /** Fetch the room/host snapshot the agent uses to reason about the present. */
+  async getAwarenessContext(window?: string): Promise<AwarenessContext> {
+    const suffix = window ? `?window=${encodeURIComponent(window)}` : '';
+    const wire = await this.requestJson<WireAwarenessContext>(
+      `/v1/awareness/context${suffix}`,
+    );
+    return normalizeAwarenessContext(wire);
   }
 
   /**
@@ -590,13 +884,7 @@ export class CoreClient {
     const res = await this.requestJson<WireAlertsHistory>(
       `/v1/hardware/sensors/alerts/history?limit=${encodeURIComponent(String(limit))}`,
     );
-    return (res.alerts ?? []).map((alert) => ({
-      field: alert.field || alert.metric || 'unknown',
-      t: alert.triggered_at ? Math.round(Date.parse(alert.triggered_at) / 1000) : 0,
-      message: alert.message,
-      ...(alert.level !== undefined ? { level: alert.level } : {}),
-      ...(alert.active !== undefined ? { active: alert.active } : {}),
-    }));
+    return (res.alerts ?? []).map(normalizeAlert);
   }
 
   /** Set the onboard RGB LED color and optional pattern (solid, breathe, blink). */
