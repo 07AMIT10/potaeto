@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import tempfile
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -189,6 +190,40 @@ def test_backup_snapshot_workflow(test_client, tmp_path):
     assert res["data"]["integrity"] == "ok"
     assert res["data"]["tables_count"] > 0
     assert os.path.exists(res["data"]["backup_file"])
+
+
+def test_backup_snapshot_ignores_newer_telemetry_sidecar(test_client, tmp_path):
+    """A newer ``telemetry-*`` archive must not shadow the core snapshot.
+
+    ``backup.sh`` writes one archive per store into the same ``daily``
+    directory. The endpoint used to return the newest ``*.db.gz``, so a fresh
+    telemetry sidecar (or host sidecar) could be reported as the application
+    backup. Only ``potaeto-*`` is restorable as the core database.
+    """
+    client, _conn, _path = test_client
+
+    backup_dest = tmp_path / "sidecar_backups"
+    daily_dir = backup_dest / "daily"
+    daily_dir.mkdir(parents=True)
+    sidecar = daily_dir / "telemetry-29990101T000000000000Z.db.gz"
+    sidecar.write_bytes(b"not a restorable core snapshot")
+    # Newer than anything backup.sh will write during this request.
+    future = time.time() + 3600
+    os.utime(sidecar, (future, future))
+
+    resp = client.post(
+        "/v1/workflows/backup-snapshot",
+        json={"destination": str(backup_dest)},
+    )
+    assert resp.status_code == 200
+    res = resp.json()
+
+    assert res["status"] == "completed"
+    backup_file = Path(res["data"]["backup_file"])
+    assert backup_file.parent == daily_dir
+    assert backup_file.name.startswith("potaeto-"), backup_file.name
+    assert backup_file != sidecar
+    assert res["data"]["integrity"] == "ok"
 
 
 def test_monitor_status_endpoint(test_client):

@@ -13,11 +13,13 @@ import sqlite3
 import time
 from contextlib import suppress
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app import main as main_module
+from app.api.hardware import _history_source
 from app.config import Settings, get_settings
 from app.main import create_app
 from app.telemetry.config import resolve_telemetry_paths
@@ -345,7 +347,7 @@ def test_history_uses_legacy_source_from_settings(tmp_path, monkeypatch):
 
     try:
         with TestClient(app) as client:
-            body = client.get(
+            response = client.get(
                 HISTORY_URL,
                 params={
                     "since": now - 86400,
@@ -354,7 +356,9 @@ def test_history_uses_legacy_source_from_settings(tmp_path, monkeypatch):
                     "bucket": 60,
                 },
                 headers=headers,
-            ).json()
+            )
+            assert response.status_code == 200, response.text
+            body = response.json()
     finally:
         if app.state.telemetry_conn is not None:
             app.state.telemetry_conn.close()
@@ -378,7 +382,7 @@ def test_history_uses_rollups_from_settings(tmp_path, monkeypatch):
 
     try:
         with TestClient(app) as client:
-            body = client.get(
+            response = client.get(
                 HISTORY_URL,
                 params={
                     "since": now - 86400,
@@ -387,7 +391,9 @@ def test_history_uses_rollups_from_settings(tmp_path, monkeypatch):
                     "bucket": 60,
                 },
                 headers=headers,
-            ).json()
+            )
+            assert response.status_code == 200, response.text
+            body = response.json()
     finally:
         if app.state.telemetry_conn is not None:
             app.state.telemetry_conn.close()
@@ -395,3 +401,40 @@ def test_history_uses_rollups_from_settings(tmp_path, monkeypatch):
 
     temps = [point["values"]["temp"] for point in body["points"]]
     assert temps == [pytest.approx(99.0)]
+
+
+@pytest.mark.parametrize(
+    ("env_source", "use_rollups"),
+    [("legacy", False), ("new", True), ("  LEGACY  ", False), ("", True)],
+)
+def test_history_source_falls_back_to_the_environment(
+    monkeypatch, env_source, use_rollups
+):
+    """Without ``app.state.settings`` the env switch still chooses the reader.
+
+    A bare ``Request`` (middleware, scripts, older routing) carries no settings
+    object, so ``POTAETO_TELEMETRY_SOURCE`` must decide; the value is trimmed
+    and lowercased, and an unset variable falls back to ``new``.
+    """
+    if env_source:
+        monkeypatch.setenv("POTAETO_TELEMETRY_SOURCE", env_source)
+    else:
+        monkeypatch.delenv("POTAETO_TELEMETRY_SOURCE", raising=False)
+
+    telemetry_path = Path("/var/lib/potaeto/telemetry.db")
+    request = SimpleNamespace(
+        app=SimpleNamespace(state=SimpleNamespace(telemetry_db_path=telemetry_path))
+    )
+
+    path, rollups = _history_source(request)
+
+    assert path == str(telemetry_path)
+    assert rollups is use_rollups
+
+
+def test_history_source_disabled_without_a_store(monkeypatch):
+    """No configured telemetry path means legacy, whatever the source says."""
+    monkeypatch.setenv("POTAETO_TELEMETRY_SOURCE", "new")
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace()))
+
+    assert _history_source(request) == (None, False)
