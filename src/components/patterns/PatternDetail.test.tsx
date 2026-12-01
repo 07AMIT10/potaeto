@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { EpisodeInfo, PatternDetail as PatternDetailData } from '@/lib/core/types';
 import { PatternDetail } from './PatternDetail';
@@ -98,5 +99,58 @@ describe('PatternDetail', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /close pattern details/i }));
     expect(callbacks.onClose).toHaveBeenCalled();
+  });
+
+  it('offers Restore for an ignored pattern', () => {
+    const callbacks = {
+      onClose: vi.fn(),
+      onRename: vi.fn(),
+      onPause: vi.fn(),
+      onDelete: vi.fn(),
+    };
+    render(
+      <PatternDetail
+        detail={{ ...detail, pattern: { ...detail.pattern, status: 'ignored' } }}
+        now={now}
+        {...callbacks}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Restore' }));
+    expect(callbacks.onPause).toHaveBeenCalledWith('p1', false);
+  });
+
+  it('takes focus, closes on Escape, and returns focus to the opener', () => {
+    function DrawerHarness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <div>
+          <button type="button" onClick={() => setOpen(true)}>
+            Open drawer
+          </button>
+          {open && (
+            <PatternDetail
+              detail={detail}
+              now={now}
+              onClose={() => setOpen(false)}
+              onRename={vi.fn()}
+              onPause={vi.fn()}
+              onDelete={vi.fn()}
+            />
+          )}
+        </div>
+      );
+    }
+
+    render(<DrawerHarness />);
+    const opener = screen.getByRole('button', { name: 'Open drawer' });
+    opener.focus();
+    fireEvent.click(opener);
+
+    const dialog = screen.getByRole('dialog', { name: 'Pattern details' });
+    expect(dialog).toHaveFocus();
+
+    fireEvent.keyDown(dialog, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
   });
 });

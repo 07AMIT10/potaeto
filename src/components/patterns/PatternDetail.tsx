@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { EpisodeInfo, PatternDetail as PatternDetailData } from '@/lib/core/types';
 import { EpisodeRow } from './EpisodeRow';
 import { PatternSparkline } from './PatternSparkline';
@@ -42,14 +42,63 @@ export function PatternDetail({
   busy = false,
 }: PatternDetailProps) {
   const { pattern, occurrences, whatElseChanged } = detail;
+  const panelRef = useRef<HTMLDivElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(pattern.name ?? '');
   const [confirmingDelete, setConfirmingDelete] = useState(false);
 
   const displayName = pattern.name ?? 'Unnamed pattern';
   const paused = pattern.status === 'paused';
+  const ignored = pattern.status === 'ignored';
   const signatureEntries = Object.entries(pattern.signature);
   const trimmedName = draftName.trim();
+
+  // Move focus into the drawer and hand it back to whatever opened the drawer.
+  useEffect(() => {
+    const opener = document.activeElement;
+    openerRef.current = opener instanceof HTMLElement ? opener : null;
+    panelRef.current?.focus();
+    return () => {
+      openerRef.current?.focus();
+    };
+  }, []);
+
+  const focusableSelector = [
+    'button:not([disabled])',
+    'a[href]',
+    'input:not([disabled])',
+    'select:not([disabled])',
+    'textarea:not([disabled])',
+    '[tabindex]:not([tabindex="-1"])',
+  ].join(', ');
+
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape') {
+      event.stopPropagation();
+      onClose();
+      return;
+    }
+    if (event.key !== 'Tab') return;
+
+    const panel = panelRef.current;
+    if (!panel) return;
+    const focusable = Array.from(panel.querySelectorAll<HTMLElement>(focusableSelector));
+    if (focusable.length === 0) {
+      event.preventDefault();
+      return;
+    }
+
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (event.shiftKey && (document.activeElement === first || document.activeElement === panel)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex justify-end bg-black/40 backdrop-blur-sm" data-testid="pattern-detail">
@@ -57,7 +106,10 @@ export function PatternDetail({
         role="dialog"
         aria-modal="true"
         aria-label="Pattern details"
-        className="h-full w-full max-w-md overflow-y-auto bg-[var(--card)] border-l border-[var(--card-border)] shadow-xl p-4 sm:p-6 space-y-6 animate-slide-up"
+        ref={panelRef}
+        tabIndex={-1}
+        onKeyDown={handleKeyDown}
+        className="h-full w-full max-w-md overflow-y-auto bg-[var(--card)] border-l border-[var(--card-border)] shadow-xl p-4 sm:p-6 space-y-6 animate-slide-up focus:outline-none"
       >
         <header className="flex items-start justify-between gap-3">
           <div className="min-w-0 space-y-1">
@@ -208,9 +260,9 @@ export function PatternDetail({
                 type="button"
                 className="btn-secondary text-xs px-3 py-1.5"
                 disabled={busy}
-                onClick={() => void onPause(pattern.id, !paused)}
+                onClick={() => void onPause(pattern.id, ignored ? false : !paused)}
               >
-                {paused ? 'Resume' : 'Pause'}
+                {paused ? 'Resume' : ignored ? 'Restore' : 'Pause'}
               </button>
               <button
                 type="button"

@@ -35,6 +35,15 @@ interface Snapshot {
   savedAt: number;
 }
 
+function validItems<T>(items: unknown[]): T[] {
+  return items.filter(
+    (item): item is T =>
+      typeof item === 'object' &&
+      item !== null &&
+      typeof (item as { id?: unknown }).id === 'string',
+  );
+}
+
 function readCache(): Snapshot | null {
   if (typeof window === 'undefined') return null;
   try {
@@ -45,9 +54,9 @@ function readCache(): Snapshot | null {
       return null;
     }
     return {
-      candidates: parsed.candidates,
-      patterns: parsed.patterns,
-      episodes: parsed.episodes,
+      candidates: validItems<PatternCandidate>(parsed.candidates),
+      patterns: validItems<PatternInfo>(parsed.patterns),
+      episodes: validItems<EpisodeInfo>(parsed.episodes),
       savedAt: typeof parsed.savedAt === 'number' ? parsed.savedAt : Date.now(),
     };
   } catch {
@@ -82,6 +91,7 @@ export function PatternsPageContent() {
   const [episodes, setEpisodes] = useState<EpisodeInfo[]>([]);
   const [loadedAt, setLoadedAt] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [staleNote, setStaleNote] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -111,6 +121,7 @@ export function PatternsPageContent() {
         setLoading(true);
       }
     }
+    if (hasDataRef.current) setRefreshing(true);
     setError(null);
     try {
       const [nextCandidates, nextPatterns, nextEpisodes] = await Promise.all([
@@ -156,6 +167,7 @@ export function PatternsPageContent() {
       }
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, [client]);
 
@@ -202,11 +214,24 @@ export function PatternsPageContent() {
     }
   };
 
-  const nameCandidate = (id: string, name: string) =>
-    runAction('Pattern named.', async () => {
+  const nameCandidate = async (id: string, name: string) => {
+    setActionError(null);
+    setActionMessage(null);
+    setBusy(true);
+    try {
       await client.namePattern(id, { name });
       await load();
-    });
+      setActionMessage('Pattern named.');
+    } catch (err) {
+      setActionError(
+        `${errorMessage(err)}${online ? '' : ' You are offline, so that correction was not saved.'}`,
+      );
+      // Let CandidateCard keep the typed name when the save fails.
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const ignoreCandidate = (id: string) =>
     runAction('Pattern ignored.', async () => {
@@ -214,9 +239,20 @@ export function PatternsPageContent() {
       await load();
     });
 
+  const patternStatusFor = (id: string): string | null =>
+    (detail?.pattern.id === id ? detail.pattern.status : null) ??
+    patterns.find((pattern) => pattern.id === id)?.status ??
+    candidates.find((candidate) => candidate.id === id)?.status ??
+    null;
+
   const renamePattern = (id: string, name: string) =>
     runAction('Name saved.', async () => {
-      await client.updatePattern(id, { name });
+      // Naming a candidate promotes it; an already-tracked pattern is renamed.
+      if (patternStatusFor(id) === 'candidate') {
+        await client.namePattern(id, { name });
+      } else {
+        await client.updatePattern(id, { name });
+      }
       await load();
       if (detail?.pattern.id === id) await loadDetail(id);
     });
@@ -264,11 +300,10 @@ export function PatternsPageContent() {
   };
 
   const nameEpisode = (episode: EpisodeInfo) => {
-    if (episode.patternId) {
-      void loadDetail(episode.patternId);
-      return;
-    }
-    setActionError('This occurrence is not linked to a pattern yet, so there is nothing to name.');
+    // One-off occurrences have no pattern to name; only linked episodes can
+    // open the naming drawer.
+    if (!episode.patternId) return;
+    void loadDetail(episode.patternId);
   };
 
   const candidateIds = useMemo(() => new Set(candidates.map((candidate) => candidate.id)), [candidates]);
@@ -309,7 +344,7 @@ export function PatternsPageContent() {
   const showKnown = filter === 'all' || filter === 'room' || filter === 'system';
   const showEpisodes = showKnown;
 
-  const settled = !loading || loadedAt !== null;
+  const settled = (!loading || loadedAt !== null) && !(error !== null && loadedAt === null);
   const completelyEmpty =
     settled &&
     !error &&
@@ -365,12 +400,12 @@ export function PatternsPageContent() {
           type="button"
           className="btn-secondary text-xs px-3.5 py-2 self-start sm:self-auto"
           onClick={() => void load()}
-          disabled={loading}
+          disabled={loading || refreshing}
         >
-          <span className={loading ? 'animate-spin' : ''} aria-hidden>
+          <span className={loading || refreshing ? 'animate-spin' : ''} aria-hidden>
             🔄
           </span>
-          Refresh
+          {refreshing ? 'Refreshing…' : 'Refresh'}
         </button>
       </header>
 
@@ -579,6 +614,9 @@ export function PatternsPageContent() {
                       key={episode.id}
                       episode={episode}
                       patternName={episode.patternId ? patternNames.get(episode.patternId) : null}
+                      patternIsCandidate={
+                        episode.patternId ? candidateIds.has(episode.patternId) : false
+                      }
                       onFeedback={feedback}
                       onName={nameEpisode}
                       busy={busy}

@@ -38,7 +38,7 @@ export function CandidateCard({ pattern, onName, onIgnore, busy = false }: Candi
       <div className="flex items-start justify-between gap-3">
         <div className="space-y-1">
           <h3 className="text-sm font-semibold text-[var(--foreground)]">
-            Unnamed pattern
+            {pattern.name ?? 'Unnamed pattern'}
             <span className="ml-2 text-xs font-normal text-[var(--muted)]">
               seen {pattern.occurrenceCount} time{pattern.occurrenceCount === 1 ? '' : 's'} ·{' '}
               {relativeTime(pattern.lastSeenMs)}
@@ -65,11 +65,16 @@ export function CandidateCard({ pattern, onName, onIgnore, busy = false }: Candi
 
       <form
         className="flex flex-col sm:flex-row gap-2"
-        onSubmit={(event) => {
+        onSubmit={async (event) => {
           event.preventDefault();
           if (!trimmed) return;
-          void onName(pattern.id, trimmed);
-          setName('');
+          try {
+            await onName(pattern.id, trimmed);
+            // Keep the typed name on failure; the page shows the error.
+            setName('');
+          } catch {
+            // The page owns the visible error message.
+          }
         }}
       >
         <label htmlFor={`candidate-name-${pattern.id}`} className="sr-only">

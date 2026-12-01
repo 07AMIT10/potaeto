@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { EpisodeInfo, PatternCandidate, PatternInfo } from '@/lib/core/types';
 import { PatternsPageContent } from '@/app/patterns/page';
@@ -197,5 +197,82 @@ describe('PatternsPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Open details' }));
     expect(await screen.findByRole('dialog', { name: 'Pattern details' })).toBeInTheDocument();
     expect(mocks.client.getPattern).toHaveBeenCalledWith('p2');
+  });
+
+  it('does not render empty sections under a hard error', async () => {
+    mocks.client.getCandidates.mockRejectedValue(new Error('core unreachable'));
+    mocks.client.listPatterns.mockRejectedValue(new Error('core unreachable'));
+    mocks.client.getEpisodes.mockRejectedValue(new Error('core unreachable'));
+
+    render(<PatternsPageContent />);
+
+    expect(await screen.findByTestId('patterns-error')).toBeInTheDocument();
+    expect(screen.queryByTestId('section-candidates')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('section-known')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('section-episodes')).not.toBeInTheDocument();
+    expect(screen.queryByText('Needs a name')).not.toBeInTheDocument();
+  });
+
+  it('lists ignored patterns in the Ignored filter', async () => {
+    const ignored: PatternInfo = { ...known, id: 'p3', name: 'old lights', status: 'ignored' };
+    mocks.client.listPatterns.mockResolvedValue([ignored]);
+
+    render(<PatternsPageContent />);
+    await screen.findByTestId('section-known');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Ignored' }));
+    expect(screen.getByTestId('section-ignored')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'old lights' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Restore' })).toBeInTheDocument();
+    expect(screen.queryByTestId('section-known')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('section-episodes')).not.toBeInTheDocument();
+  });
+
+  it('names a linked candidate from the drawer with namePattern', async () => {
+    const linked: EpisodeInfo = { ...episode, id: 'e2', patternId: 'p1' };
+    mocks.client.getCandidates.mockResolvedValue([candidate]);
+    mocks.client.getEpisodes.mockResolvedValue([linked]);
+    mocks.client.getPattern.mockResolvedValue({
+      pattern: candidate,
+      occurrences: [linked],
+      whatElseChanged: [],
+    });
+    mocks.client.namePattern.mockResolvedValue({ ...candidate, name: 'evening lights', status: 'named' });
+
+    render(<PatternsPageContent />);
+    await screen.findByTestId('section-episodes');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Name candidate' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Pattern details' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Rename' }));
+    fireEvent.change(within(dialog).getByLabelText(/new name/i), {
+      target: { value: 'evening lights' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() =>
+      expect(mocks.client.namePattern).toHaveBeenCalledWith('p1', { name: 'evening lights' }),
+    );
+    expect(mocks.client.updatePattern).not.toHaveBeenCalled();
+  });
+
+  it('drops malformed cache entries instead of crashing', async () => {
+    window.localStorage.setItem(
+      CACHE_KEY,
+      JSON.stringify({
+        candidates: [],
+        patterns: [known, null, 'junk', { id: 5 }],
+        episodes: [],
+        savedAt: 1_800_000_000_000,
+      }),
+    );
+    mocks.client.getCandidates.mockRejectedValue(new Error('offline'));
+    mocks.client.listPatterns.mockRejectedValue(new Error('offline'));
+    mocks.client.getEpisodes.mockRejectedValue(new Error('offline'));
+
+    render(<PatternsPageContent />);
+
+    expect(await screen.findByTestId('patterns-offline-note')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'evening lights' })).toBeInTheDocument();
   });
 });

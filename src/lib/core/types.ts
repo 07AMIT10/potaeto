@@ -535,7 +535,7 @@ export interface PatternInfo {
   name: string | null;
   scope: string;
   kind: string;
-  /** `candidate`, `named`, `paused`, or `merged`. */
+  /** `candidate`, `named`, `paused`, `ignored`, or `merged`. */
   status: string;
   /** 0..1 detection confidence. */
   confidence: number;

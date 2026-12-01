@@ -50,6 +50,20 @@ describe('EpisodeRow', () => {
     expect(onName).toHaveBeenCalledWith(episode);
   });
 
+  it('labels the action "Name candidate" for a linked candidate', () => {
+    const onName = vi.fn();
+    render(
+      <EpisodeRow
+        episode={episode}
+        patternName={null}
+        patternIsCandidate
+        onName={onName}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Name candidate' }));
+    expect(onName).toHaveBeenCalledWith(episode);
+  });
+
   it('does not offer feedback or naming for an unclustered occurrence', () => {
     const onName = vi.fn();
     render(

@@ -9,6 +9,8 @@ export interface EpisodeRowProps {
   onName?: (episode: EpisodeInfo) => void;
   /** Name of the pattern this episode belongs to, when known. */
   patternName?: string | null;
+  /** True when the linked pattern is still an unnamed candidate. */
+  patternIsCandidate?: boolean;
   /** Disable the actions while the page is saving a correction. */
   busy?: boolean;
 }
@@ -55,6 +57,7 @@ export function EpisodeRow({
   onFeedback,
   onName,
   patternName,
+  patternIsCandidate = false,
   busy = false,
 }: EpisodeRowProps) {
   const signals = signalEntries(episode.signals);
@@ -122,7 +125,7 @@ export function EpisodeRow({
             className="btn-ghost text-xs px-3 py-1.5 text-potato-700 dark:text-potato-300"
             onClick={() => onName(episode)}
           >
-            Name this
+            {patternIsCandidate ? 'Name candidate' : 'Name this'}
           </button>
         )}
       </div>
