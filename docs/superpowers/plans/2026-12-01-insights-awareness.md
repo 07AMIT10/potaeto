@@ -851,7 +851,7 @@ Expected: FAIL with `Cannot find module './CandidateCard'`.
 - Filters: All / Room / System / Unnamed / Ignored.
 - “Needs a name” section with `CandidateCard` cards. Inline input + Save; “Not a pattern” ignore.
 - “Known patterns” section with `PatternCard` cards: name, scope chip, last seen, occurrence count, next expected, confidence, actions.
-- “Recent occurrences” with `EpisodeRow`: time, duration, signals, “Was this right?” confirm/reject, “Name this” for unnamed.
+- “Recent occurrences” with `EpisodeRow`: time, duration, signals, “Was this right?” confirm/reject, and a “Name candidate” action only when the episode links to a candidate. One-off episodes have no name action; naming is for patterns, not single occurrences.
 - Detail drawer: 14-day sparkline, signature summary, “What else changed”, occurrence history.
 - Empty state: “No patterns yet. Potaeto is watching; this usually takes a few days.”
 - Error state with retry; offline state with cached data and a note.

@@ -713,7 +713,8 @@ the chat drawer. Mobile-first, static-export compatible.
 4. **Recent occurrences** — a timeline grouped by day. Each row:
    - time, duration, signals that moved, score/quality;
    - “Was this right?” confirm/reject;
-   - for unnamed episodes: “Name this”.
+   - for an episode linked to a **candidate**, a “Name candidate” action; one-off
+     episodes have no name action (naming is for patterns, not single occurrences).
 5. **Empty / low-data states** — “No patterns yet. Potaeto is watching; this usually takes a few
    days.” and “Insufficient data for the last 24 hours.”
 6. **Offline** — show the last cached list and a “reconnecting” state; corrections queue locally
