@@ -5,15 +5,21 @@ Thin wrapper for ops: the real work lives in
 ``app.telemetry.backfill``. The app database is opened read-only so an
 interrupted backfill can never mutate the source, and the telemetry database is
 opened with the writer pragmas because it is the only writer for that file.
-An advisory lock next to ``telemetry.db`` keeps two runs from interleaving.
+An advisory lock next to ``telemetry.db`` keeps two runs from interleaving, and
+the script refuses to run while ``potaeto-core`` is active: the core owns the
+live writer, and two writers on one SQLite WAL database hit the 3.45.1
+WAL-reset risk. The safe sequence is stop the core, backfill, start the core;
+run on a copy of the databases if downtime is not acceptable.
 
 Usage:
     scripts/backfill-telemetry.py [--db PATH] [--telemetry-db PATH]
                                   [--batch-size N] [--limit N] [--verify]
+                                  [--allow-online]
 
 Environment defaults:
-    POTAETO_DB_PATH             /opt/potaeto/data/potaeto.db
-    POTAETO_TELEMETRY_DB_PATH   <app db parent>/telemetry.db
+    POTAETO_DB_PATH                    /opt/potaeto/data/potaeto.db
+    POTAETO_TELEMETRY_DB_PATH          <app db parent>/telemetry.db
+    POTAETO_BACKFILL_ALLOW_ONLINE=1    skip the running-core refusal
 
 Prints the backfill counters as JSON. With ``--verify`` the verification
 report is added and the exit code is nonzero when it does not match.
@@ -25,6 +31,7 @@ import argparse
 import fcntl
 import json
 import os
+import subprocess
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -41,6 +48,60 @@ from app.telemetry.connection import connect_telemetry_db
 
 #: Core database default, matching ``scripts/backup.sh`` and ``restore.sh``.
 DEFAULT_CORE_DB_PATH = Path("/opt/potaeto/data/potaeto.db")
+
+#: systemd unit that owns the live telemetry writer.
+CORE_UNIT = "potaeto-core"
+
+#: systemd states that still own (or are about to own) the database writer.
+_RUNNING_STATES = {"active", "activating", "reloading", "deactivating"}
+
+
+def _unit_active(scope: list[str]) -> bool:
+    """Return whether ``CORE_UNIT`` is active in one systemd scope."""
+    try:
+        proc = subprocess.run(
+            ["systemctl", *scope, "is-active", CORE_UNIT],
+            capture_output=True,
+            check=False,
+            text=True,
+            timeout=5,
+        )
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+        # No systemd (container, dev box): fall through to the lock-only guard.
+        return False
+    lines = proc.stdout.strip().splitlines()
+    state = lines[0].strip() if lines else ""
+    return state in _RUNNING_STATES
+
+
+def core_is_active() -> bool:
+    """Return whether the core unit is active for this user or system-wide."""
+    return _unit_active(["--user"]) or _unit_active([])
+
+
+def _running_core_message() -> str:
+    """Explain why the backfill stopped and how to do it safely."""
+    return (
+        f"backfill: {CORE_UNIT} is running; refusing to add a second writer to "
+        "telemetry.db.\n"
+        "  Two writers on one SQLite WAL database can trigger the 3.45.1 "
+        "WAL-reset bug and lose data.\n"
+        "  Safe procedure:\n"
+        "    1. stop the core: sudo systemctl stop potaeto-core\n"
+        "       (or, for the per-user unit: systemctl --user stop potaeto-core)\n"
+        "    2. run this backfill again\n"
+        "    3. start the core: sudo systemctl start potaeto-core\n"
+        "       (or: systemctl --user start potaeto-core)\n"
+        "  Or run against a copy of the databases with --db/--telemetry-db.\n"
+        "  Override deliberately with --allow-online or "
+        "POTAETO_BACKFILL_ALLOW_ONLINE=1."
+    )
+
+
+def _allow_online(flag: bool) -> bool:
+    """Combine the CLI flag with the documented environment override."""
+    env_value = os.environ.get("POTAETO_BACKFILL_ALLOW_ONLINE", "").strip().lower()
+    return flag or env_value in {"1", "true", "yes", "on"}
 
 
 @contextmanager
@@ -125,6 +186,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="compare app and telemetry counts/averages after the backfill",
     )
+    parser.add_argument(
+        "--allow-online",
+        action="store_true",
+        help=(
+            "write while potaeto-core is active (unsafe: two writers on one "
+            "SQLite WAL database); also POTAETO_BACKFILL_ALLOW_ONLINE=1"
+        ),
+    )
     args = parser.parse_args(argv)
 
     app_db_path = resolve_app_db_path(args.db)
@@ -140,6 +209,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with advisory_lock(lock_path):
+            if not _allow_online(args.allow_online) and core_is_active():
+                print(_running_core_message(), file=sys.stderr)
+                return 1
             app_db = None
             telemetry_db = None
             try:

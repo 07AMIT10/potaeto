@@ -151,6 +151,28 @@ remains: production on `agent-host` uses `8010`.
 Never put provider, Telegram, or Supabase service-role keys in
 `NEXT_PUBLIC_*` variables: Next.js inlines those into the browser bundle.
 
+### Telemetry and Insights settings
+
+The sensor store and the host-metrics store default to `telemetry.db` and
+`host.db` beside `potaeto.db`. Set the paths explicitly when they live on
+another disk; the core, history reader, patterns service, backup, restore,
+sampler, and backfill must all agree on them.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `POTAETO_TELEMETRY_DB_PATH` | `<db dir>/telemetry.db` | Sensor frames, 1m/1h/1d rollups |
+| `POTAETO_HOST_DB_PATH` | `<db dir>/host.db` | Host samples, 1h/1d rollups |
+| `POTAETO_TELEMETRY_SOURCE` | `new` | History reader: `new` (rollups) or `legacy` (`serial_events`); there is no dual-read mode |
+| `POTAETO_AWARENESS_ENABLED` | `0` | Insights: prompt context, chat tools, proactive notes, detector jobs |
+| `POTAETO_USER_TZ` | system zone | IANA zone for "today", quiet hours, and pattern times |
+| `POTAETO_AWARENESS_MAX_NOTES_PER_DAY` | `3` | Global cap on proactive notes per local day |
+| `POTAETO_AWARENESS_QUIET_HOURS` | `22:00-08:00` | Local `HH:MM-HH:MM` window; equal endpoints disable it |
+
+Retention is built in rather than env-tunable: raw sensor samples 7 days, 1m
+rollups 180 days, 1h rollups 5 years, 1d rollups forever; host raw samples 30
+days, host 1h rollups 2 years, host 1d rollups forever. See
+[Insights](#insights-patterns-and-awareness) for enabling the feature.
+
 With `POTAETO_MEMORY_DIR` set, the core indexes the markdown tree once at
 startup in a background thread. To reindex on demand (after editing notes, or
 from a cron entry) run:
@@ -331,22 +353,109 @@ Python's `sqlite3.Connection.backup()`, which uses the same online-backup API.
 Keep backups on a different filesystem/disk from `/opt/potaeto/data` when
 possible.
 
-### Restore test
+### Three-database restore
+
+Each snapshot covers `potaeto.db`, and when present `telemetry.db` and
+`host.db`. The files are named `potaeto-<stamp>.db.gz`,
+`telemetry-<stamp>.db.gz`, and `host-<stamp>.db.gz`; **anchor the glob on
+`potaeto-`** so a telemetry sidecar is never treated as the app database.
 
 ```bash
-LATEST="$(ls -1t /opt/potaeto/backups/daily/*.db.gz | head -1)"
+LATEST="$(ls -1t /opt/potaeto/backups/daily/potaeto-*.db.gz | head -1)"
 gunzip -c "$LATEST" > /tmp/potaeto-restore.db
 sqlite3 /tmp/potaeto-restore.db 'PRAGMA integrity_check;'   # -> ok
+```
+
+Prefer `scripts/restore.sh` for a real restore: given `--backup
+"$LATEST"`, it discovers the sibling `telemetry-<stamp>.db.gz` and
+`host-<stamp>.db.gz`, validates every archive, then installs all three. Use
+`--telemetry-backup`/`--host-backup` only for archives that are not siblings.
+
+```bash
 sudo systemctl stop potaeto-core
-sudo rm -f /opt/potaeto/data/potaeto.db /opt/potaeto/data/potaeto.db-wal /opt/potaeto/data/potaeto.db-shm
-sudo install -o potaeto -g potaeto -m 600 /tmp/potaeto-restore.db /opt/potaeto/data/potaeto.db
+sudo -u potaeto env \
+  POTAETO_DB_PATH=/opt/potaeto/data/potaeto.db \
+  POTAETO_TELEMETRY_DB_PATH=/opt/potaeto/data/telemetry.db \
+  POTAETO_HOST_DB_PATH=/opt/potaeto/data/host.db \
+  /opt/potaeto/scripts/restore.sh --backup "$LATEST" --dry-run   # validate first
+sudo -u potaeto env \
+  POTAETO_DB_PATH=/opt/potaeto/data/potaeto.db \
+  POTAETO_TELEMETRY_DB_PATH=/opt/potaeto/data/telemetry.db \
+  POTAETO_HOST_DB_PATH=/opt/potaeto/data/host.db \
+  /opt/potaeto/scripts/restore.sh --backup "$LATEST"
 sudo systemctl start potaeto-core
 curl -fsS http://127.0.0.1:8010/v1/health
 ```
 
-Run a restore rehearsal after the first real backup and after schema migrations.
+A missing telemetry/host archive restores the app database only; the restore
+reports that explicitly. Run a restore rehearsal after the first real backup
+and after schema migrations.
 
-## 8. One-time Supabase export
+## 8. Telemetry upgrade / backfill
+
+The one-time upgrade copies legacy `serial_events` rows from `potaeto.db` into
+`telemetry.db`. It is idempotent: the script keeps a watermark and can resume;
+`--verify` compares the source and destination counts and per-field averages.
+
+**One writer per database.** `potaeto-core` owns the live writer, so the script
+refuses to start while `potaeto-core` is active. Two writers on one SQLite WAL
+database can trigger the 3.45.1 WAL-reset bug and lose data. The safe sequence
+is stop, backfill, start:
+
+```bash
+# 0. Optional but recommended: snapshot first (see Backups).
+sudo systemctl stop potaeto-core
+sudo -u potaeto env \
+  POTAETO_DB_PATH=/opt/potaeto/data/potaeto.db \
+  POTAETO_TELEMETRY_DB_PATH=/opt/potaeto/data/telemetry.db \
+  /opt/potaeto/apps/orchestrator/.venv/bin/python \
+  /opt/potaeto/scripts/backfill-telemetry.py --verify
+sudo systemctl start potaeto-core
+curl -fsS http://127.0.0.1:8010/v1/health
+```
+
+Exit code 0 with `"ok": true` under `verify` means the counts match. A mismatch,
+a missing source database, or a malformed row exits nonzero. For a per-user
+core unit, use `systemctl --user stop|start potaeto-core`.
+
+If downtime is not acceptable, copy `potaeto.db` to another host or directory
+and run with `--db`/`--telemetry-db` against the copies; move the finished
+`telemetry.db` into place while the core is stopped. The advisory
+`telemetry.db.backfill.lock` keeps two backfills apart. Override the
+running-core refusal only deliberately, with `--allow-online` or
+`POTAETO_BACKFILL_ALLOW_ONLINE=1`.
+
+Run the backfill promptly after cutover: legacy telemetry rows age out of
+`serial_events` after 7 days. Keep `POTAETO_TELEMETRY_SOURCE=legacy` until the
+backfill verifies, then switch to `new` and restart the core. The host sampler
+timer has its own writer for `host.db`; it does not backfill.
+
+## 9. Insights (patterns and awareness)
+
+Insights is opt-in and reads the telemetry sidecars; it never adds a writer.
+
+- `POTAETO_AWARENESS_ENABLED=1` registers the awareness prompt context, the
+  `pattern_name`/`awareness_context` chat tools, proactive notes, and the two
+  detector jobs. `POTAETO_SCHEDULER_ENABLED=1` must also be on so those jobs
+  run.
+- `POTAETO_USER_TZ` (IANA name, default the system zone) defines the local day
+  for "today", quiet hours, and pattern schedules. An invalid zone falls back
+  to the system zone.
+- `POTAETO_AWARENESS_QUIET_HOURS=22:00-08:00` suppresses notes in that local
+  window; equal endpoints (`08:00-08:00`) disable quiet hours.
+- `POTAETO_AWARENESS_MAX_NOTES_PER_DAY=3` is the global daily cap. The service
+  also keeps one note per pattern per local day.
+- Detection scans the last 14 days of 1m rollups every five minutes; host
+  patterns need the host sampler timer from step 4. Open `/patterns` to review
+  candidate patterns, name or ignore them, and inspect linked episodes. The
+  page is linked from home, hardware, and the drawer.
+
+Keep exactly one writer per database: the core owns `potaeto.db` and
+`telemetry.db`, the host timer owns `host.db`, and the backfill runs only while
+the core is stopped. Never run two cores against the same directory or point
+the core and sampler at different copies of a store.
+
+## 10. One-time Supabase export
 
 `scripts/export_supabase.py` is **read-only**: it only issues GET requests and
 exports `entities`, `conversations`, `messages`, `memories`, and
@@ -372,7 +481,7 @@ python3 scripts/export_supabase.py --dry-run \
 Keep the exported directory until the SQLite migration and a restore test have
 both been verified.
 
-## 9. Smoke test
+## 11. Smoke test
 
 ```bash
 bash scripts/smoke.sh
@@ -406,7 +515,7 @@ POTAETO_HEALTH_LOG=/opt/potaeto/health.log
 Keep `/opt/potaeto/health.log` as the evidence for **RSS ≤ 250 MB**, **idle CPU
 ≤ 5 %**, and no thermal warnings over 24 h (spec §7.12).
 
-## 10. Validating these artifacts
+## 12. Validating these artifacts
 
 ```bash
 systemd-analyze verify deploy/potaeto-core.service
