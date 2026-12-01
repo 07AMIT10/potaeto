@@ -525,6 +525,38 @@ Expected: FAIL with `ModuleNotFoundError`.
 - Auth: `require_device` on all routes; `/v1/awareness/run` checks `POTAETO_ADMIN_SECRET` via the existing admin dependency or a header. Return 404 for foreign/missing ids.
 - Pydantic response models: `PatternInfo`, `PatternDetail` (pattern + occurrences), `EpisodeInfo`, `CandidateList`, `AwarenessContextResponse`. No raw telemetry rows.
 
+**Wire contract (the frontend task codes against this):**
+
+```
+GET  /v1/patterns?status=&scope=   -> {"patterns": [PatternInfo]}
+GET  /v1/patterns/candidates       -> {"candidates": [PatternInfo]}
+GET  /v1/patterns/{id}             -> {"pattern": PatternInfo,
+                                       "occurrences": [EpisodeInfo],
+                                       "what_else_changed": [{"metric": str, "delta": float, "window": str}]}
+POST /v1/patterns/{id}/name        -> PatternInfo
+PATCH /v1/patterns/{id}            -> PatternInfo
+POST /v1/patterns/{id}/merge       -> PatternInfo
+DELETE /v1/patterns/{id}           -> {"ok": true}
+POST /v1/patterns/{id}/occurrences/{episode_id}/feedback -> EpisodeInfo
+GET  /v1/episodes?since=&limit=    -> {"episodes": [EpisodeInfo]}
+GET  /v1/awareness/context?window= -> AwarenessContext
+POST /v1/awareness/run             -> {"episodes": int, "candidates": int,
+                                       "matched": int, "notified": int}
+```
+
+`PatternInfo` wire fields: `id`, `name`, `scope`, `kind`, `status`, `confidence`,
+`occurrence_count`, `first_seen_ms`, `last_seen_ms`, `next_expected_ms`, `summary`,
+`signature`, `schedule`, `created_by`, `notes`, `updated_at`.
+
+`EpisodeInfo` wire fields: `id`, `pattern_id`, `scope`, `kind`, `start_ms`, `end_ms`, `score`,
+`quality`, `signals`, `evidence`, `status`, `notified_at`.
+
+`AwarenessContext` wire fields: `room`, `host`, `episodes`, `patterns`, `alerts`,
+`data_quality`, `generated_at`.
+
+The client converts these to camelCase as the file header requires. `PatternCandidate` is a
+`PatternInfo` plus `strength: "strong" | "moderate" | "weak"` and `summary`.
+
 - [ ] **Step 4: Run test to verify it passes**
 
 Run: `cd apps/orchestrator && uv run --extra dev pytest tests/test_patterns_api.py -q`
