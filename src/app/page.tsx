@@ -25,9 +25,18 @@ export default function HomePage() {
     <main className="min-h-screen flex flex-col">
       <nav className="flex items-center justify-between px-6 py-4 max-w-5xl mx-auto w-full">
         <span className="text-xl font-bold text-potato-600">Potaeto</span>
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
           <Link href="/hardware" className="btn-ghost text-potato-600">
             Hardware
+          </Link>
+          <Link
+            href="/patterns"
+            aria-label="Patterns"
+            title="Patterns"
+            className="btn-ghost text-potato-600 px-2 gap-1 sm:px-4 sm:gap-2"
+          >
+            <span aria-hidden="true">🧩</span>
+            <span className="hidden sm:inline">Patterns</span>
           </Link>
           {isPaired ? (
             <Link
