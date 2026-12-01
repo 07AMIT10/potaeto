@@ -177,19 +177,30 @@ def test_summary_lists_named_patterns(db, tmp_path):
     assert "evening lights" in summary
 
 
-def _episode(db, *, quality: float = 0.9, offset_hours: int = -1, pattern_id=None):
+def _episode(
+    db,
+    *,
+    quality: float = 0.9,
+    offset_hours: int = -1,
+    pattern_id=None,
+    kind: str = "light_step",
+    ended: bool = True,
+    truncated: bool = False,
+):
     now_ms = int(time.time() * 1000)
     start_ms = now_ms + offset_hours * HOUR_MS
     end_ms = start_ms + 30 * 60_000
     light_end = start_ms + 92 * 60_000
     return EpisodeRepo(db).create(
         scope="room",
-        kind="light_step",
+        kind=kind,
         start_ms=start_ms,
         end_ms=max(end_ms, light_end),
         score=0.9,
         quality=quality,
         pattern_id=pattern_id,
+        ended=ended,
+        truncated=truncated,
         signals_json={
             "light": {
                 "before": 0.0,
@@ -209,6 +220,36 @@ def _episode(db, *, quality: float = 0.9, offset_hours: int = -1, pattern_id=Non
         evidence_json={"coverage": quality, "gap_count": 0},
         dedupe_key=f"ep:{start_ms}",
     )
+
+
+def test_summary_marks_open_episode_in_progress_and_keeps_completed(db, tmp_path):
+    completed = _episode(db, offset_hours=-2, kind="light_step")
+    open_run = _episode(
+        db, offset_hours=-1, kind="sound_episode", ended=False, truncated=False
+    )
+
+    context = build_awareness_context(
+        db,
+        telemetry_db_path=tmp_path / "telemetry.db",
+        host_db_path=tmp_path / "host.db",
+        timezone="UTC",
+    )
+    summary = build_prompt_summary(context)
+
+    by_id = {episode["id"]: episode for episode in context["episodes"]}
+    assert by_id[completed.id]["ended"] is True
+    assert by_id[completed.id]["truncated"] is False
+    assert by_id[open_run.id]["ended"] is False
+    assert by_id[open_run.id]["truncated"] is False
+
+    # The completed run is still rendered as the last finished episode.
+    assert "light step" in summary
+    # The open run is labelled in progress and never gets an end-time span.
+    assert "sound episode started at" in summary
+    assert "still in progress" in summary
+    assert "(sound episode)" not in summary
+    open_start = datetime.fromtimestamp(open_run.start_ms / 1000, tz=UTC)
+    assert f"{open_start:%H:%M}-" not in summary
 
 
 def test_pattern_tools_expose_the_four_tools(db):

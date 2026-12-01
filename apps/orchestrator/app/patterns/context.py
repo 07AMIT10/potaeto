@@ -197,6 +197,8 @@ def _episode_dict(episode: Episode) -> dict[str, Any]:
         "evidence": episode.evidence_json or {},
         "status": episode.status,
         "notified_at": episode.notified_at,
+        "ended": bool(episode.ended),
+        "truncated": bool(episode.truncated),
     }
 
 
@@ -403,33 +405,83 @@ def _host_phrase(host: dict[str, Any] | None) -> str:
     return "Host: " + (", ".join(parts) if parts else "no recent data.")
 
 
+def _episode_label(episode: dict[str, Any], patterns: list[dict[str, Any]]) -> str:
+    pattern_id = episode.get("pattern_id")
+    for pattern in patterns:
+        if pattern.get("id") == pattern_id and pattern.get("name"):
+            return str(pattern["name"])
+    kind = str(episode.get("kind") or "episode")
+    return _KIND_LABELS.get(kind, kind.replace("_", " "))
+
+
+def _completed_episode_phrase(
+    episode: dict[str, Any],
+    patterns: list[dict[str, Any]],
+    zone: ZoneInfo,
+) -> str | None:
+    try:
+        start = datetime.fromtimestamp(episode["start_ms"] / 1000, tz=zone)
+        end = datetime.fromtimestamp(episode["end_ms"] / 1000, tz=zone)
+    except (KeyError, OSError, OverflowError, ValueError, TypeError):
+        return None
+    if start.date() == end.date():
+        span = f"{start:%H:%M}-{end:%H:%M}"
+    else:
+        span = f"{start:%b %d %H:%M}-{end:%b %d %H:%M}"
+    return f"last episode {span} ({_episode_label(episode, patterns)})"
+
+
+def _open_episode_phrase(
+    episode: dict[str, Any],
+    patterns: list[dict[str, Any]],
+    zone: ZoneInfo,
+) -> str | None:
+    """Describe a run without an observed return. Never claims an end time."""
+    try:
+        start = datetime.fromtimestamp(episode["start_ms"] / 1000, tz=zone)
+    except (KeyError, OSError, OverflowError, ValueError, TypeError):
+        return None
+    label = _episode_label(episode, patterns)
+    if start.date() == datetime.now(zone).date():
+        stamp = f"{start:%H:%M}"
+    else:
+        stamp = f"{start:%b %d %H:%M}"
+    if episode.get("truncated"):
+        return f"{label} started at {stamp} (truncated, end unknown)"
+    return f"{label} started at {stamp} and is still in progress"
+
+
 def _last_episode_phrase(
     episodes: list[dict[str, Any]],
     patterns: list[dict[str, Any]],
     zone: ZoneInfo,
 ) -> str | None:
+    """Summarise the latest completed episode and any newer open run.
+
+    ``ended``/``truncated`` distinguish history from a run that is still
+    happening; an open latest run is labelled "in progress" and never gets an
+    end time, so the agent cannot mistake it for a finished occurrence.
+    """
     if not episodes:
         return None
     latest = episodes[0]
-    try:
-        start = datetime.fromtimestamp(latest["start_ms"] / 1000, tz=zone)
-        end = datetime.fromtimestamp(latest["end_ms"] / 1000, tz=zone)
-    except (KeyError, OSError, OverflowError, ValueError):
-        return None
-    label = None
-    pattern_id = latest.get("pattern_id")
-    for pattern in patterns:
-        if pattern.get("id") == pattern_id and pattern.get("name"):
-            label = pattern["name"]
-            break
-    if not label:
-        kind = str(latest.get("kind") or "episode")
-        label = _KIND_LABELS.get(kind, kind.replace("_", " "))
-    if start.date() == end.date():
-        span = f"{start:%H:%M}-{end:%H:%M}"
-    else:
-        span = f"{start:%b %d %H:%M}-{end:%b %d %H:%M}"
-    return f"last episode {span} ({label})"
+    if latest.get("ended") is True and not latest.get("truncated"):
+        return _completed_episode_phrase(latest, patterns, zone)
+
+    open_phrase = _open_episode_phrase(latest, patterns, zone)
+    completed = [
+        episode
+        for episode in episodes[1:]
+        if episode.get("ended") is True and not episode.get("truncated")
+    ]
+    if completed:
+        last_completed = max(completed, key=lambda item: item.get("start_ms", 0))
+        completed_phrase = _completed_episode_phrase(last_completed, patterns, zone)
+        if completed_phrase:
+            if open_phrase:
+                return f"{completed_phrase}; {open_phrase}"
+            return completed_phrase
+    return open_phrase
 
 
 def _recency(last_seen_ms: Any, zone: ZoneInfo, now: datetime) -> str:
