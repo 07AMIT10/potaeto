@@ -27,17 +27,22 @@ Runs of different signals that overlap, or sit within 15 minutes of each
 other, merge into one multi-signal episode. Same-metric runs merge only when
 they share a direction: an up step and a down step on the same sensor are
 different behaviours, and chaining them would let one open run swallow every
-following day. A run is also capped at the spec's ``max_duration_s`` (four
-hours for room, two for host) so a plateau that never returns toward baseline
-cannot span days. The primary (highest-scoring) run supplies the episode
-``kind``; each signal keeps its own before/during delta and its own start/end.
+following day. A run is also capped at the spec's ``max_duration_s`` (eight
+hours for light, two for sound, four for climate, two for host) so a plateau
+that never returns toward baseline cannot span days. The primary
+(highest-scoring) run supplies the episode ``kind``; each signal keeps its own
+before/during delta and its own start/end.
 
-An episode is ``ended`` only when every contributing run returned toward its
-baseline before ``until_ms``. A run still open at the end of the read, cut off
-by a data gap, or truncated at the duration cap is ``ended=False`` so callers
-can distinguish a completed routine from one still in progress. The dedupe key
-is ``scope:kind:start_ms`` with no end, so a growing open episode refreshes the
-same row instead of forking a new one every scan.
+An episode is ``ended`` only when its *primary* run returned toward baseline
+before ``until_ms``. A secondary signal that starts near the primary's end and
+holds overnight (a temperature step behind lights-off, say) is capped and
+recorded with its own coverage, but it cannot mark the lights episode open: the
+episode's completion is defined by the run whose kind it carries. A primary
+run still open at the end of the read, cut off by a data gap, or truncated at
+the duration cap is ``ended=False`` so callers can distinguish a completed
+routine from one still in progress. The dedupe key is ``scope:kind:start_ms``
+with no end, so a growing open episode refreshes the same row instead of
+forking a new one every scan.
 
 The read starts :data:`LEAD_IN_MINUTES` before ``since_ms`` so a step that
 starts just after the requested boundary still has a baseline. Detected
@@ -91,10 +96,13 @@ RETURN_MINUTES = 5
 MERGE_GAP_MS = 15 * MINUTE_MS
 MAX_RUN_GAP_MS = MERGE_GAP_MS
 
-#: A step that never returns toward baseline is closed at this cap. A room
-#: routine (lights, a fan, a window) runs for minutes to a couple of hours,
-#: never for a whole day; host load and thermal peaks are shorter still.
-MAX_ROOM_RUN_S = 4 * 3600
+#: A step that never returns toward baseline is closed at this cap. Light gets
+#: the widest room budget because a genuine evening session can run six hours
+#: (17:00-23:00); a sound episode is a much shorter event; climate drifts are
+#: bounded between sessions. Host load and thermal peaks are shorter still.
+MAX_ROOM_LIGHT_RUN_S = 8 * 3600
+MAX_ROOM_SOUND_RUN_S = 2 * 3600
+MAX_ROOM_CLIMATE_RUN_S = 4 * 3600
 MAX_HOST_RUN_S = 2 * 3600
 
 #: Quality penalties. Coverage is already multiplicative, so these only
@@ -130,7 +138,7 @@ class SignalSpec:
     direction: str
     delta: float
     min_duration_s: int
-    max_duration_s: int = MAX_ROOM_RUN_S
+    max_duration_s: int = MAX_ROOM_LIGHT_RUN_S
 
     def __post_init__(self) -> None:
         if self.direction not in ("up", "down"):
@@ -162,9 +170,10 @@ class EpisodeDraft:
     ``during``, ``delta``, ``start_ms``/``end_ms`` (ints) plus this signal's
     ``coverage``, ``density``, and ``gap_count`` (missing minutes).
 
-    ``ended`` is true only when every run returned toward its baseline inside
-    the read; an open, gap-terminated, or duration-capped run is false.
-    ``truncated`` marks a run closed by the duration cap rather than a return.
+    ``ended`` is true only when the primary run returned toward its baseline
+    inside the read; an open, gap-terminated, or duration-capped primary run is
+    false. Secondary signals never gate it. ``truncated`` marks the primary run
+    closed by the duration cap rather than a return.
     """
 
     scope: str
@@ -186,14 +195,14 @@ class EpisodeDraft:
 #: data a down run stays "beyond" the pinned high baseline until the next
 #: evening's lights-on, which used to chain a whole fortnight into one episode.
 DEFAULT_ROOM_SPECS: tuple[SignalSpec, ...] = (
-    SignalSpec("light", "up", 20, 180, MAX_ROOM_RUN_S),
-    SignalSpec("sound", "up", 4, 300, MAX_ROOM_RUN_S),
-    SignalSpec("temp", "up", 0.5, 600, MAX_ROOM_RUN_S),
-    SignalSpec("temp", "down", 0.5, 600, MAX_ROOM_RUN_S),
-    SignalSpec("hum", "up", 3, 600, MAX_ROOM_RUN_S),
-    SignalSpec("hum", "down", 3, 600, MAX_ROOM_RUN_S),
-    SignalSpec("press", "up", 1, 1800, MAX_ROOM_RUN_S),
-    SignalSpec("press", "down", 1, 1800, MAX_ROOM_RUN_S),
+    SignalSpec("light", "up", 20, 180, MAX_ROOM_LIGHT_RUN_S),
+    SignalSpec("sound", "up", 4, 300, MAX_ROOM_SOUND_RUN_S),
+    SignalSpec("temp", "up", 0.5, 600, MAX_ROOM_CLIMATE_RUN_S),
+    SignalSpec("temp", "down", 0.5, 600, MAX_ROOM_CLIMATE_RUN_S),
+    SignalSpec("hum", "up", 3, 600, MAX_ROOM_CLIMATE_RUN_S),
+    SignalSpec("hum", "down", 3, 600, MAX_ROOM_CLIMATE_RUN_S),
+    SignalSpec("press", "up", 1, 1800, MAX_ROOM_CLIMATE_RUN_S),
+    SignalSpec("press", "down", 1, 1800, MAX_ROOM_CLIMATE_RUN_S),
 )
 
 #: Starting host thresholds; sampled once a minute already.
@@ -666,8 +675,13 @@ def _build_episode(
         # No ``end_ms``: an open episode grows with every scan, and a stable
         # key lets persistence update that row instead of inserting a new one.
         dedupe_key=f"{scope}:{primary.kind}:{start_ms}",
-        ended=all(run.ended for run in group),
-        truncated=any(run.truncated for run in group),
+        # Completion belongs to the primary run. A secondary signal that opens
+        # near the primary's end (and may hold or truncate overnight) is
+        # recorded in ``signals``/``evidence`` but must not mark the primary
+        # routine unfinished; otherwise a temp step behind lights-off would
+        # suppress every lights candidate.
+        ended=primary.ended,
+        truncated=primary.truncated,
     )
 
 

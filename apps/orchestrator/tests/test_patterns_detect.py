@@ -22,13 +22,23 @@ SOUND_UP = [SignalSpec("sound", "up", 4, 300)]
 
 
 def _insert_room(
-    conn, bucket_ms, *, light=None, sound=None, press=None, n=60
+    conn,
+    bucket_ms,
+    *,
+    light=None,
+    sound=None,
+    press=None,
+    temp=None,
+    hum=None,
+    n=60,
 ):
     """Insert one 1m bucket; a ``None`` metric is absent, not zero."""
     conn.execute(
         "INSERT INTO telemetry_1m (bucket_ms, n, light_avg, light_max, n_light,"
-        " sound_avg, sound_max, n_sound, press_avg, press_min, press_max, n_press)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        " sound_avg, sound_max, n_sound, press_avg, press_min, press_max, n_press,"
+        " temp_avg, temp_min, temp_max, n_temp,"
+        " hum_avg, hum_min, hum_max, n_hum)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             bucket_ms,
             n,
@@ -42,6 +52,14 @@ def _insert_room(
             press,
             press,
             n if press is not None else 0,
+            temp,
+            temp,
+            temp,
+            n if temp is not None else 0,
+            hum,
+            hum,
+            hum,
+            n if hum is not None else 0,
         ),
     )
 
@@ -486,8 +504,8 @@ def test_continuous_fortnight_detects_one_evening_episode_per_day(tmp_path):
     assert [episode.start_ms for episode in episodes] == expected_onsets
     durations = [episode.end_ms - episode.start_ms for episode in episodes]
     assert all(85 * MINUTE_MS <= duration <= 95 * MINUTE_MS for duration in durations)
-    # No episode may approach the 4h room cap, let alone span days.
-    assert max(durations) < 4 * 60 * MINUTE_MS
+    # No episode may approach the 8h light cap, let alone span days.
+    assert max(durations) < 8 * 60 * MINUTE_MS
 
     candidates = cluster_episodes(episodes, now_ms=until_ms, timezone="UTC")
     assert len(candidates) == 1
@@ -495,4 +513,86 @@ def test_continuous_fortnight_detects_one_evening_episode_per_day(tmp_path):
     assert candidate.occurrence_count == days
     variant = candidate.signature["variants"][0]
     assert variant["time_of_day"]["median_local"] == "19:40"
+    conn.close()
+
+
+def test_secondary_temp_run_does_not_open_the_light_episode(tmp_path):
+    """A capped secondary signal must not poison the primary's completion.
+
+    Continuous 14-day data: light 80 from 19:40 to 21:10, plus a 0.7 C temp
+    drop at 21:10 that holds overnight. The temp run merges into the light
+    episode and is truncated by its 4h cap, but the light run is the primary
+    and ended, so the episode stays closed and still clusters.
+    """
+    days = 14
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    for minute in range(days * 24 * 60):
+        minute_of_day = minute % (24 * 60)
+        light = 80 if 19 * 60 + 40 <= minute_of_day < 21 * 60 + 10 else 0
+        warm = 9 * 60 <= minute_of_day < 21 * 60 + 10
+        _insert_room(
+            conn,
+            MIDNIGHT_MS + minute * MINUTE_MS,
+            light=light,
+            sound=12,
+            temp=27.0 if warm else 26.3,
+        )
+    conn.commit()
+    until_ms = MIDNIGHT_MS + days * DAY_MS
+    episodes = detect_episodes(conn, since_ms=MIDNIGHT_MS, until_ms=until_ms)
+
+    light_episodes = [
+        episode for episode in episodes if episode.kind == "light_step"
+    ]
+    assert len(light_episodes) == days
+    assert all(episode.ended is True for episode in light_episodes)
+    assert all(episode.truncated is False for episode in light_episodes)
+    # The temp step did merge, and it is the open/truncated one.
+    assert all("temp" in episode.signals for episode in light_episodes)
+    assert all(episode.signals["temp"]["delta"] < 0 for episode in light_episodes)
+
+    # What the service clusters: only episodes whose primary run completed.
+    closed = [
+        episode
+        for episode in episodes
+        if episode.ended and not episode.truncated
+    ]
+    assert closed == light_episodes
+    candidates = cluster_episodes(closed, now_ms=until_ms, timezone="UTC")
+    assert len(candidates) == 1
+    assert candidates[0].kind == "light_step"
+    assert candidates[0].occurrence_count == days
+    variant = candidates[0].signature["variants"][0]
+    assert variant["time_of_day"]["median_local"] == "19:40"
+    conn.close()
+
+
+def test_a_six_hour_light_session_ends_and_becomes_a_candidate(tmp_path):
+    """An eight-hour cap must not truncate a genuine 17:00-23:00 session."""
+    days = 5
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    for minute in range(days * 24 * 60):
+        minute_of_day = minute % (24 * 60)
+        light = 80 if 17 * 60 <= minute_of_day < 23 * 60 else 0
+        _insert_1m(conn, MIDNIGHT_MS + minute * MINUTE_MS, light, 12)
+    conn.commit()
+    until_ms = MIDNIGHT_MS + days * DAY_MS
+    episodes = detect_episodes(conn, since_ms=MIDNIGHT_MS, until_ms=until_ms)
+
+    assert len(episodes) == days
+    assert all(episode.kind == "light_step" for episode in episodes)
+    assert all(episode.ended is True for episode in episodes)
+    assert all(episode.truncated is False for episode in episodes)
+    assert all(
+        episode.end_ms - episode.start_ms == 6 * 60 * MINUTE_MS
+        for episode in episodes
+    )
+
+    candidates = cluster_episodes(episodes, now_ms=until_ms, timezone="UTC")
+    assert len(candidates) == 1
+    assert candidates[0].occurrence_count == days
+    variant = candidates[0].signature["variants"][0]
+    assert variant["time_of_day"]["median_local"] == "17:00"
     conn.close()
