@@ -438,7 +438,7 @@ def delete_pattern(
     ctx: DeviceDep,
     service: ServiceDep,
 ) -> DeleteResponse:
-    """Delete a pattern; its occurrences stay in history, unlinked."""
+    """Delete a pattern and every occurrence linked to it."""
     del ctx
     try:
         service.delete_pattern(pattern_id)

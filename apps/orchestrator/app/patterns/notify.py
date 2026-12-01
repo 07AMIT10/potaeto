@@ -319,24 +319,31 @@ class ProactiveNotifier:
     def _render(
         self, pattern: Pattern, episode: Episode, local_now: datetime
     ) -> str:
-        del local_now
         name = _display_name(pattern)
         try:
             start = datetime.fromtimestamp(episode.start_ms / 1000, tz=self.zone)
-            time_text = start.strftime("%H:%M")
+            if start.date() == local_now.date():
+                when_text = f"today around {start.strftime('%H:%M')}"
+            else:
+                # "on Dec 1 around 19:42": a backlog or late-arriving note must
+                # name its real local day, never claim it happened today.
+                when_text = (
+                    f"on {start.strftime('%b')} {start.day}"
+                    f" around {start.strftime('%H:%M')}"
+                )
         except (OSError, OverflowError, ValueError):
-            time_text = "earlier"
+            when_text = "earlier"
         signals = _signal_phrases(episode)
         detail = f" — {', '.join(signals)}" if signals else ""
 
         confirmed = self._confirmed_count(pattern)
         if confirmed < CONFIRMED_FOR_NATURAL_PHRASING:
             return (
-                f"Looks like the {name} pattern happened today around {time_text}"
+                f"Looks like the {name} pattern happened {when_text}"
                 f"{detail}. (Matched your '{name}' pattern.)"
             )
         natural = name[:1].upper() + name[1:]
-        return f"{natural} came today around {time_text}{detail}."
+        return f"{natural} came {when_text}{detail}."
 
 
 __all__ = ["ProactiveNotifier"]

@@ -5,8 +5,14 @@ occurrences that may be linked to a pattern. Both carry a stable ``dedupe_key``
 so rerunning detection is idempotent: a second run updates the same row instead
 of duplicating the physical episode or candidate.
 
-Deleting a pattern keeps its episodes and only clears ``pattern_id`` (the FK is
-``ON DELETE SET NULL``), so the history survives a mistaken merge or rename.
+An episode records whether detection saw it end (``ended``) and whether it was
+cut off by the duration cap (``truncated``). Open runs are persisted so the
+catalogue can show the activity in progress, but only ended occurrences count
+toward a pattern's history or become notification candidates.
+
+Deleting a pattern deletes its episodes in the same transaction, per the
+design's privacy contract; the explicit ``delete_for_pattern`` keeps that from
+depending on the foreign-key action alone.
 """
 
 from __future__ import annotations
@@ -59,6 +65,8 @@ _EPISODE_UPDATABLE = (
     "evidence_json",
     "status",
     "notified_at",
+    "ended",
+    "truncated",
 )
 
 
@@ -166,6 +174,8 @@ class Episode:
     evidence_json: dict[str, Any]
     status: str
     notified_at: str | None
+    ended: bool
+    truncated: bool
     dedupe_key: str
     created_at: str
 
@@ -297,7 +307,7 @@ class PatternRepo(BaseRepo):
         return self.require(self.get(pattern_id), "pattern", pattern_id)
 
     def delete(self, pattern_id: str) -> None:
-        """Hard-delete a pattern; linked episodes keep their history unlinked.
+        """Hard-delete a pattern; callers delete its episodes explicitly.
 
         Repeating the call, or naming a missing id, is a no-op success.
         """
@@ -421,8 +431,14 @@ class EpisodeRepo(BaseRepo):
         quality: float = 1.0,
         status: str = "detected",
         notified_at: str | None = None,
+        ended: bool = True,
+        truncated: bool = False,
     ) -> Episode:
         """Insert one episode and return it.
+
+        ``ended`` defaults to true for callers that only persist completed
+        occurrences; the detector passes its own flag so an open run can be
+        stored without counting as history.
 
         Raises:
             ValueError: if a JSON value is ``None`` or ``status`` is not a
@@ -442,8 +458,8 @@ class EpisodeRepo(BaseRepo):
                 INSERT INTO episodes (
                     id, pattern_id, scope, kind, start_ms, end_ms, score,
                     quality, signals_json, evidence_json, status, notified_at,
-                    dedupe_key, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ended, truncated, dedupe_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     identifier,
@@ -458,6 +474,8 @@ class EpisodeRepo(BaseRepo):
                     dump_json(evidence_json),
                     status,
                     notified_at,
+                    int(bool(ended)),
+                    int(bool(truncated)),
                     dedupe_key,
                     _now(),
                 ),
@@ -517,13 +535,28 @@ class EpisodeRepo(BaseRepo):
             from_row(Episode, row, json_fields=_EPISODE_JSON_FIELDS) for row in rows
         ]
 
+    def delete_for_pattern(self, pattern_id: str) -> int:
+        """Delete every episode linked to ``pattern_id`` and return the count.
+
+        The caller pairs this with :meth:`PatternRepo.delete` inside one
+        transaction, so a pattern and its occurrences cannot disappear
+        separately.
+        """
+        with self.write_transaction():
+            cursor = self.conn.execute(
+                "DELETE FROM episodes WHERE pattern_id = ?", (pattern_id,)
+            )
+            return cursor.rowcount
+
     def upsert(self, dedupe_key: str, **fields: Any) -> Episode:
         """Insert or refresh an episode keyed by ``dedupe_key``.
 
-        A rerun refreshes the measured columns. ``status`` and ``notified_at``
-        are preserved so a confirmed episode cannot be reset to ``detected``
-        (and notified twice), and a previously linked ``pattern_id`` survives a
-        rerun that omits the link.
+        A rerun refreshes the measured columns, including ``end_ms`` for an
+        open run that keeps growing. ``status`` and ``notified_at`` are
+        preserved so a confirmed episode cannot be reset to ``detected`` (and
+        notified twice), and a previously linked ``pattern_id`` survives a
+        rerun that omits the link. ``ended``/``truncated`` follow the new
+        detection pass so a run can transition from open to complete.
 
         Raises:
             ValueError: if a required field is missing or ``status`` is invalid.
@@ -539,6 +572,8 @@ class EpisodeRepo(BaseRepo):
             "quality": 1.0,
             "status": "detected",
             "notified_at": None,
+            "ended": True,
+            "truncated": False,
         }
         record.update(values)
         _choice(str(record["status"]), EPISODE_STATUSES, "status")
@@ -554,8 +589,8 @@ class EpisodeRepo(BaseRepo):
                 INSERT INTO episodes (
                     id, pattern_id, scope, kind, start_ms, end_ms, score,
                     quality, signals_json, evidence_json, status, notified_at,
-                    dedupe_key, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ended, truncated, dedupe_key, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(dedupe_key) DO UPDATE SET
                     pattern_id = COALESCE(excluded.pattern_id, episodes.pattern_id),
                     scope = excluded.scope,
@@ -565,7 +600,9 @@ class EpisodeRepo(BaseRepo):
                     score = excluded.score,
                     quality = excluded.quality,
                     signals_json = excluded.signals_json,
-                    evidence_json = excluded.evidence_json
+                    evidence_json = excluded.evidence_json,
+                    ended = excluded.ended,
+                    truncated = excluded.truncated
                 """,
                 (
                     identifier,
@@ -580,6 +617,8 @@ class EpisodeRepo(BaseRepo):
                     record["evidence_json"],
                     record["status"],
                     record["notified_at"],
+                    int(bool(record["ended"])),
+                    int(bool(record["truncated"])),
                     dedupe_key,
                     _now(),
                 ),

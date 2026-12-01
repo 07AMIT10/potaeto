@@ -198,6 +198,21 @@ def test_message_uses_hedged_phrasing_and_signal_details(db):
     assert "(Matched your 'cleaner' pattern.)" in content
 
 
+def test_message_names_the_real_day_when_not_today(db):
+    pattern = _pattern(db, name="cleaner", occurrence_count=1)
+    start = int(datetime(2026, 12, 1, 19, 42, tzinfo=UTC).timestamp() * 1000)
+    episode = _episode(db, pattern, start_ms=start, suffix="yesterday")
+    notifier = ProactiveNotifier(db, user_id="u1", timezone="UTC")
+
+    message = notifier.notify(
+        pattern, episode, now=datetime(2026, 12, 3, 12, 0, tzinfo=UTC)
+    )
+
+    assert message is not None
+    assert "on Dec 1 around 19:42" in message.content
+    assert "today" not in message.content
+
+
 def test_message_drops_the_hedge_after_three_confirmations(db):
     pattern = _pattern(db, name="cleaner", occurrence_count=3)
     for index in range(3):

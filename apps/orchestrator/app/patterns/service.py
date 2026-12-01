@@ -20,7 +20,7 @@ import logging
 import sqlite3
 import time
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +32,7 @@ from app.db.repositories.patterns import (
     PatternRepo,
 )
 from app.patterns.cluster import PatternDraft, cluster_episodes
+from app.patterns.common import zone_or_utc
 from app.patterns.detect import (
     EpisodeDraft,
     detect_episodes,
@@ -63,6 +64,11 @@ CANDIDATE_CAP_WINDOW_MS = 7 * MILLISECONDS_PER_DAY
 #: An episode is linked (and shown as a "possible" occurrence) from a partial
 #: match; notification still requires the stricter ``should_notify`` gates.
 MATCH_LINK_SCORE = 0.6
+
+#: Only an occurrence that ended inside this window may produce a note. A
+#: backlog episode (first boot, a long outage, a day with no new occurrence)
+#: stays visible in the catalogue but must not arrive as "it happened today".
+NOTIFY_RECENCY_MS = 15 * 60_000
 
 #: Readable labels for the episode kinds the detector emits.
 _KIND_LABELS = {
@@ -277,7 +283,11 @@ class PatternService:
         )
 
     def delete_pattern(self, pattern_id: str) -> None:
-        """Delete a pattern; linked episodes keep their history unlinked.
+        """Delete a pattern and its linked episodes in one transaction.
+
+        The design's privacy contract says deleting a pattern deletes its
+        occurrences, so the two deletes share a transaction rather than leaving
+        orphaned rows behind.
 
         Raises:
             LookupError: if the pattern does not exist.
@@ -285,7 +295,9 @@ class PatternService:
         self.patterns.require(
             self.patterns.get(pattern_id), "pattern", pattern_id
         )
-        self.patterns.delete(pattern_id)
+        with self.patterns.write_transaction():
+            self.episodes.delete_for_pattern(pattern_id)
+            self.patterns.delete(pattern_id)
 
     def record_feedback(self, episode_id: str, verdict: str) -> Episode:
         """Apply a user verdict to an occurrence and its pattern's confidence.
@@ -403,14 +415,21 @@ class PatternService:
 
         drafts = self._detect_drafts(since_ms=since, until_ms=now)
         stored = self._upsert_episodes(drafts)
+        # Only completed episodes are recurring evidence. An open run is kept
+        # in its one row for the catalogue, but it must not inflate a candidate
+        # or a pattern's occurrence count while it is still in progress.
+        closed = [
+            draft for draft in drafts if draft.ended and not draft.truncated
+        ]
         candidates = cluster_episodes(
-            drafts,
+            closed,
             now_ms=now,
             window_days=DETECTION_WINDOW_DAYS,
             timezone=self.timezone,
         )
         candidate_count = self._upsert_candidates(candidates, now_ms=now)
         matched, matches = self._match_named_patterns(drafts, stored)
+        self._refresh_named_history(now_ms=now)
         notified = self._notify(matches, now_ms=now) if notify else 0
         return {
             "episodes": len(stored),
@@ -485,6 +504,8 @@ class PatternService:
                 evidence_json=draft.evidence,
                 score=draft.score,
                 quality=draft.quality,
+                ended=draft.ended,
+                truncated=draft.truncated,
             )
         return stored
 
@@ -543,7 +564,9 @@ class PatternService:
 
         Only ``named`` patterns participate; paused, ignored, and merged ones
         stay out of matching. A rejected occurrence is never relinked, so a
-        user's correction survives the next detector run.
+        user's correction survives the next detector run. An open or truncated
+        run is not an occurrence yet: it stays persisted and can later resolve
+        into the same row, but this pass neither links nor announces it.
 
         A previously linked episode whose score now falls below the link floor
         keeps its old ``pattern_id``: telemetry gaps can lower a score without
@@ -560,6 +583,8 @@ class PatternService:
         matched = 0
         matches: list[tuple[Pattern, Episode]] = []
         for draft in drafts:
+            if not draft.ended or draft.truncated:
+                continue
             episode = stored.get(draft.dedupe_key)
             if episode is None or episode.status == "rejected":
                 continue
@@ -594,56 +619,86 @@ class PatternService:
                     evidence_json=draft.evidence,
                     score=best_score,
                     quality=draft.quality,
+                    ended=draft.ended,
+                    truncated=draft.truncated,
                 )
             matches.append((best_pattern, stored[draft.dedupe_key]))
-        self._refresh_named_history(matches)
         return matched, matches
 
-    def _refresh_named_history(
-        self, matches: Sequence[tuple[Pattern, Episode]]
-    ) -> None:
-        """Keep named patterns' seen range/count current without touching confidence.
+    def _refresh_named_history(self, *, now_ms: int) -> None:
+        """Recompute every named pattern's history from its linked episodes.
 
         Detection may not re-derive a named pattern's signature or confidence
-        (the user earned those), but it can observe new occurrences. The count
-        is the number of linked non-rejected episodes, never less than the
-        candidate-era count the pattern was named with, so a newly named pattern
-        does not appear to lose history before its episodes are linked.
+        (the user earned those), but it can observe occurrences. Only linked
+        episodes that actually ended count; an open or duration-capped run rows
+        in the catalogue without inflating the total. The pass runs for every
+        named pattern, not only ones matched this time, so ``next_expected_ms``
+        advances even on a day with no new occurrence.
         """
-        grouped: dict[str, tuple[Pattern, list[Episode]]] = {}
-        for pattern, episode in matches:
-            existing = grouped.get(pattern.id)
-            if existing is None:
-                grouped[pattern.id] = (pattern, [episode])
-            else:
-                existing[1].append(episode)
-
-        for pattern, episodes in grouped.values():
+        for pattern in self.patterns.list(status="named"):
             row = self.db.execute(
-                "SELECT COUNT(*) FROM episodes"
-                " WHERE pattern_id = ? AND status != 'rejected'",
+                "SELECT COUNT(*), MAX(start_ms) FROM episodes"
+                " WHERE pattern_id = ? AND status != 'rejected'"
+                " AND ended = 1 AND truncated = 0",
                 (pattern.id,),
             ).fetchone()
-            linked_count = int(row[0]) if row is not None else 0
-            occurrence_count = max(int(pattern.occurrence_count), linked_count)
-            last_seen_ms = max(
-                int(pattern.last_seen_ms),
-                max(episode.start_ms for episode in episodes),
+            linked_count = int(row[0] or 0) if row is not None else 0
+            linked_last_ms = (
+                int(row[1]) if row is not None and row[1] is not None else 0
             )
+            last_seen_ms = max(int(pattern.last_seen_ms), linked_last_ms)
+            next_expected_ms = self._next_expected_for(pattern, now_ms=now_ms)
             if (
-                occurrence_count != pattern.occurrence_count
+                linked_count != pattern.occurrence_count
                 or last_seen_ms != pattern.last_seen_ms
+                or next_expected_ms != pattern.next_expected_ms
             ):
                 self.patterns.update(
                     pattern.id,
-                    occurrence_count=occurrence_count,
+                    occurrence_count=linked_count,
                     last_seen_ms=last_seen_ms,
+                    next_expected_ms=next_expected_ms,
                 )
+
+    def _next_expected_for(self, pattern: Pattern, *, now_ms: int) -> int | None:
+        """Next occurrence of the pattern's stored local time-of-day.
+
+        The schedule and signature are the source of truth the user named, so
+        this recomputes from them instead of carrying a stale value forward.
+        A pattern without a parseable ``median_local`` keeps its old value.
+        """
+        variants = (pattern.signature_json or {}).get("variants") or []
+        variant = variants[0] if variants and isinstance(variants[0], dict) else {}
+        time_of_day = variant.get("time_of_day") or {}
+        median_local = time_of_day.get("median_local")
+        if not isinstance(median_local, str) or not median_local:
+            return pattern.next_expected_ms
+        hour_text, _, minute_text = median_local.partition(":")
+        try:
+            hour, minute = int(hour_text), int(minute_text or 0)
+        except ValueError:
+            return pattern.next_expected_ms
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            return pattern.next_expected_ms
+
+        zone_name = (pattern.schedule_json or {}).get("timezone") or self.timezone
+        zone = zone_or_utc(zone_name if isinstance(zone_name, str) else None)
+        now_local = datetime.fromtimestamp(now_ms / 1000, tz=zone)
+        candidate = now_local.replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        if candidate.timestamp() * 1000 <= now_ms:
+            candidate += timedelta(days=1)
+        return round(candidate.timestamp() * 1000)
 
     def _notify(
         self, matches: Sequence[tuple[Pattern, Episode]], *, now_ms: int
     ) -> int:
         """Deliver notes for matched occurrences that clear every gate.
+
+        An occurrence must have actually ended and ended recently. Without the
+        recency window, the first run after a naming (or a long outage) would
+        announce a backlog entry from days ago as if it just happened.
 
         Claiming happens before delivery with a conditional update, so two
         detection runs that overlap in time (or see the same episode twice)
@@ -676,6 +731,10 @@ class PatternService:
         )
         for pattern, episode in ordered:
             if episode.status == "rejected":
+                continue
+            if not episode.ended or episode.truncated:
+                continue
+            if episode.end_ms < now_ms - NOTIFY_RECENCY_MS:
                 continue
             if not should_notify(
                 episode.score, episode.quality, pattern.confidence

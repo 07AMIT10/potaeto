@@ -42,9 +42,10 @@ from app.telemetry.schema import ensure_telemetry_schema
 MINUTE_MS = 60_000
 DAY_MS = 86_400_000
 
-#: 21:12 UTC: the evening routine has ended (21:10) and the two minutes since
-#: are not enough for the return to 0 to count as a second step.
-NOW = datetime(2026, 12, 1, 21, 12, tzinfo=UTC)
+#: 21:16 UTC: the evening routine ended at 21:10 and six minutes back at the
+#: baseline satisfy the detector's five-minute return hysteresis, so today is a
+#: completed occurrence rather than an open run.
+NOW = datetime(2026, 12, 1, 21, 16, tzinfo=UTC)
 NOW_MS = int(NOW.timestamp() * 1000)
 
 ONSET_MINUTE = 19 * 60 + 40
@@ -590,5 +591,28 @@ def test_shadow_run_on_fourteen_days_reports_one_candidate(tmp_path):
     assert candidate.first_seen_ms < candidate.last_seen_ms
     assert (
         conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    )
+    conn.close()
+
+
+def test_named_pattern_with_no_new_occurrence_does_not_notify(tmp_path):
+    """A day with no new episode must not announce yesterday's occurrence."""
+    conn, service, _telemetry_path, _host_path, _app_db_path = _prepare_flow(
+        tmp_path
+    )
+    service.run_detection(now_ms=NOW_MS, notify=False)
+    candidate = service.candidates()[0]
+    service.name_pattern(candidate.id, "evening lights")
+
+    counts = service.run_detection(now_ms=NOW_MS + DAY_MS, notify=True)
+
+    assert counts["matched"] >= 13
+    assert counts["notified"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+    assert (
+        conn.execute(
+            "SELECT COUNT(*) FROM episodes WHERE notified_at IS NOT NULL"
+        ).fetchone()[0]
+        == 0
     )
     conn.close()

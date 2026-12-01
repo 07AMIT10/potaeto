@@ -99,7 +99,7 @@ def test_count_candidates_since_only_candidates_in_window(db):
     assert repo.count_candidates_since(101) == 0
 
 
-def test_delete_pattern_unlinks_episodes(db):
+def test_delete_pattern_deletes_episodes(db):
     patterns = PatternRepo(db)
     episodes = EpisodeRepo(db)
     pattern = patterns.create(
@@ -112,11 +112,45 @@ def test_delete_pattern_unlinks_episodes(db):
         start_ms=1, end_ms=2, signals_json={}, evidence_json={},
         dedupe_key="e-delete",
     )
-    patterns.delete(pattern.id)
+    with patterns.write_transaction():
+        assert episodes.delete_for_pattern(pattern.id) == 1
+        patterns.delete(pattern.id)
     assert patterns.get(pattern.id) is None
-    orphan = episodes.get(episode.id)
-    assert orphan is not None
-    assert orphan.pattern_id is None
+    assert episodes.get(episode.id) is None
+
+
+def test_episode_upsert_grows_end_and_preserves_user_state(db):
+    patterns = PatternRepo(db)
+    episodes = EpisodeRepo(db)
+    pattern = patterns.create(
+        scope="room", kind="light_step", status="named",
+        signature_json={"version": 1}, first_seen_ms=1, last_seen_ms=2,
+        dedupe_key="p-open",
+    )
+    key = "room:light_step:1800000000000"
+    opened = episodes.upsert(
+        key, pattern_id=pattern.id, scope="room", kind="light_step",
+        start_ms=1_800_000_000_000, end_ms=1_800_000_060_000,
+        score=0.7, quality=0.9, signals_json={}, evidence_json={},
+        ended=False,
+    )
+    episodes.set_status(opened.id, "confirmed")
+    episodes.mark_notified(opened.id, "2026-12-01T12:00:00+00:00")
+
+    grown = episodes.upsert(
+        key, pattern_id=pattern.id, scope="room", kind="light_step",
+        start_ms=1_800_000_000_000, end_ms=1_800_000_120_000,
+        score=0.9, quality=0.95, signals_json={}, evidence_json={},
+        ended=True,
+    )
+
+    assert grown.id == opened.id
+    assert grown.end_ms == 1_800_000_120_000
+    assert grown.score == 0.9
+    assert bool(grown.ended) is True
+    assert bool(grown.truncated) is False
+    assert grown.status == "confirmed"
+    assert grown.notified_at == "2026-12-01T12:00:00+00:00"
 
 
 def test_mark_notified_normalizes_and_counts_since(db):
