@@ -3,6 +3,8 @@ import json
 import sqlite3
 import time
 
+import pytest
+
 from app.telemetry.normalize import canonicalize_sample
 from app.telemetry.writer import TelemetryWriter
 
@@ -132,6 +134,26 @@ def test_failed_batch_rolls_back_partial_rows(tmp_path):
     assert writer.stats()["written"] == 1
     conn = sqlite3.connect(tmp_path / "telemetry.db")
     # The partial batch was rolled back, not committed by the next batch.
+    assert conn.execute("SELECT device_ms FROM sensor_samples").fetchall() == [(4,)]
+    conn.close()
+
+
+def test_flush_rolls_back_a_failed_batch(tmp_path):
+    writer = TelemetryWriter(
+        tmp_path / "telemetry.db", batch_size=10, flush_interval_s=60
+    )
+    writer.submit(_sample(1))
+    # source is NOT NULL, so executemany inserts row 1 and then fails on row 2.
+    writer.submit(dataclasses.replace(_sample(2), source=None))
+    with pytest.raises(sqlite3.IntegrityError):
+        writer.flush()
+
+    # A later flush/stop reuses the same connection; the stranded row 1 must
+    # not ride along with the next commit.
+    writer.submit(_sample(4))
+    assert writer.flush() == 1
+    writer.stop()
+    conn = sqlite3.connect(tmp_path / "telemetry.db")
     assert conn.execute("SELECT device_ms FROM sensor_samples").fetchall() == [(4,)]
     conn.close()
 

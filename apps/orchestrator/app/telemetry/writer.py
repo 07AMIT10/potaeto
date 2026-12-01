@@ -301,6 +301,11 @@ class TelemetryWriter:
         normal consumer, and a live producer could keep this loop fed forever.
         Each call therefore stops after one queue capacity worth of rows, which
         is every frame a stopped writer can have left behind.
+
+        A failing batch propagates, but only after its implicit transaction is
+        rolled back: this connection is reused by the next ``flush``/``stop``,
+        so a stranded partial row would otherwise be committed later as part of
+        a different batch.
         """
         written = 0
         conn: sqlite3.Connection | None = None
@@ -310,7 +315,11 @@ class TelemetryWriter:
                 return written
             if conn is None:
                 conn = self._flush_connection()
-            self._write_batch(conn, batch)
+            try:
+                self._write_batch(conn, batch)
+            except Exception:
+                self._discard_pending(conn)
+                raise
             written += len(batch)
         return written
 
@@ -384,15 +393,25 @@ class TelemetryWriter:
         try:
             self._write_batch(conn, batch)
         except Exception as exc:  # noqa: BLE001 - the writer must outlive a bad row
-            with self._write_lock:
-                try:
-                    conn.rollback()
-                except sqlite3.Error:  # pragma: no cover - connection already bad
-                    pass
+            self._discard_pending(conn)
             print(
                 f"telemetry-writer: dropped a batch of {len(batch)}: {exc}",
                 file=sys.stderr,
             )
+
+    def _discard_pending(self, conn: sqlite3.Connection) -> None:
+        """Roll back a batch that failed partway, leaving the connection clean.
+
+        Shared by the writer thread (which then logs and keeps going) and by
+        :meth:`flush` (which re-raises), because both reuse their connection for
+        the next batch. Without it the implicit transaction ``executemany``
+        opened would be committed along with the following batch.
+        """
+        with self._write_lock:
+            try:
+                conn.rollback()
+            except sqlite3.Error:  # pragma: no cover - connection already bad
+                pass
 
     def _write_batch(self, conn: sqlite3.Connection, batch: list[SensorSample]) -> None:
         """Insert one batch and commit it exactly once."""

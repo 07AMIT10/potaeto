@@ -25,7 +25,9 @@ QUALITY_GAP_ADJACENT = 1
 QUALITY_SENTINEL = 2
 #: Set when a value came only from a non-canonical alias.
 QUALITY_ALIAS_ONLY = 4
-#: Set when the writer dropped a duplicate frame.
+#: Reserved, never emitted today. Duplicate frames are dropped by the writer
+#: and counted in ``TelemetryWriter.stats()["duplicates"]``, so no stored row
+#: carries this bit; a later reader must not expect it in the database.
 QUALITY_DUPLICATE = 8
 
 _STATE_NAMES: dict[int, str] = {
