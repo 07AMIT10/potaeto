@@ -14,14 +14,20 @@ is the weighted sum of six components::
 
 Required signals are all-or-nothing: when one is missing, both overlap and
 order are zero. That is what "required" means, and it keeps a loud room with
-no light step from ever passing as an evening-lights routine. A variant with
-no required signals fails closed at 0 — this module gates user notifications,
-so a malformed signature must never score a perfect match. Identical ratios
-use the symmetric minimum so a step four times larger than usual is discounted
-exactly as far as one four times smaller, while a downward step stays positive
-(direction is carried separately from the magnitude). ``delta`` with either
-side zero scores 0, two zeros score 1, and a spec with no ``delta`` at all is
-left out of the mean instead of being called a mismatch.
+no light step from ever passing as an evening-lights routine. A required
+signal must also move the way the variant says: ``direction`` (``up`` /
+``down``) is compared with the sign of the episode's signed delta, falling
+back to ``during - before`` when the delta is absent. A signal that moves the
+other way — or not at all — counts as missing and zeroes overlap, order, and
+magnitude, so a lights-on routine cannot match a lights-off episode of the
+same magnitude. A variant with no required signals fails closed at 0 — this
+module gates user notifications, so a malformed signature must never score a
+perfect match. Identical ratios use the symmetric minimum so a step four times
+larger than usual is discounted exactly as far as one four times smaller,
+while a downward step stays positive (direction is carried separately from the
+magnitude). ``delta`` with either side zero scores 0, two zeros score 1, and a
+spec with no ``delta`` at all is left out of the mean instead of being called
+a mismatch.
 
 Time-of-day is circular: 23:50 and 00:10 are 20 minutes apart, not 1420. The
 spread floor of 30 minutes stops a signature observed twice at the same minute
@@ -140,6 +146,39 @@ def _required(variant: dict[str, Any]) -> list[dict[str, Any]]:
     ]
 
 
+def _direction_matches(spec: dict[str, Any], signal: dict[str, Any]) -> bool:
+    """True when the observed signed delta agrees with the spec's direction.
+
+    A spec without a ``direction`` makes no claim. A malformed direction, or
+    an episode with no signed delta to compare, fails closed. A flat episode
+    delta only matches a flat spec.
+    """
+    direction = spec.get("direction")
+    if direction is None:
+        return True
+    if direction not in ("up", "down"):
+        return False
+    observed = _observed_delta(signal)
+    if observed is None:
+        return False
+    if observed == 0.0:
+        expected = _number(spec.get("delta"))
+        return expected is None or expected == 0.0
+    return (observed > 0) == (direction == "up")
+
+
+def _observed_delta(signal: dict[str, Any]) -> float | None:
+    """Signed change of one episode signal, deriving ``during - before``."""
+    delta = _number(signal.get("delta"))
+    if delta is not None:
+        return delta
+    before = _number(signal.get("before"))
+    during = _number(signal.get("during"))
+    if before is None or during is None:
+        return None
+    return during - before
+
+
 def _score_variant(
     variant: dict[str, Any],
     episode: EpisodeDraft,
@@ -154,7 +193,10 @@ def _score_variant(
         # Fail closed: a malformed variant with no required signals would
         # otherwise score a perfect match for any episode.
         return 0.0
-    present = all(spec["metric"] in signals for spec in required)
+    present = all(
+        spec["metric"] in signals and _direction_matches(spec, signals[spec["metric"]])
+        for spec in required
+    )
 
     overlap = 1.0 if present else 0.0
     order = _order_score(variant, signals) if present else 0.0

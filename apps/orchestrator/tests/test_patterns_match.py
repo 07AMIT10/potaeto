@@ -191,3 +191,43 @@ def test_spec_without_delta_is_skipped_in_magnitude():
     assert score_episode(
         _pattern(signature_json=signature), episode, timezone="UTC"
     ) == pytest.approx(1.0)
+
+
+def test_opposite_direction_does_not_match():
+    lights_off = _episode(signals={"light": {"delta": -80}})
+    derived_off = _episode(signals={"light": {"before": 80, "during": 0}})
+    for episode in (lights_off, derived_off):
+        score = score_episode(_pattern(), episode, timezone="UTC")
+        assert score < 0.75
+        assert not should_notify(score, episode.quality, 0.9)
+    matching = _episode()
+    assert score_episode(_pattern(), matching, timezone="UTC") >= 0.75
+
+
+def test_two_signal_variant_requires_every_direction():
+    variant = dict(SIGNATURE["variants"][0])
+    variant["signals"] = [
+        {"metric": "light", "direction": "up", "delta": 20, "required": True},
+        {"metric": "sound", "direction": "up", "delta": 6, "required": True},
+    ]
+    variant["order"] = ["light", "sound"]
+    pattern = _pattern(signature_json={"version": 1, "variants": [variant]})
+
+    matching = _episode(signals={"light": {"delta": 80}, "sound": {"delta": 6}})
+    assert score_episode(pattern, matching, timezone="UTC") >= 0.75
+
+    one_wrong = _episode(signals={"light": {"delta": 80}, "sound": {"delta": -6}})
+    score = score_episode(pattern, one_wrong, timezone="UTC")
+    assert score < 0.75
+    assert not should_notify(score, one_wrong.quality, 0.9)
+
+
+def test_unknown_direction_fails_closed():
+    variant = dict(SIGNATURE["variants"][0])
+    variant["signals"] = [
+        {"metric": "light", "direction": "sideways", "delta": 20, "required": True}
+    ]
+    pattern = _pattern(signature_json={"version": 1, "variants": [variant]})
+    score = score_episode(pattern, _episode(), timezone="UTC")
+    assert score < 0.75
+    assert not should_notify(score, 0.95, 0.9)
