@@ -290,6 +290,67 @@ def test_episodes_and_context_work_without_telemetry_paths(client, auth_headers,
     }
 
 
+def test_pattern_service_uses_app_user_timezone(
+    client, auth_headers, monkeypatch
+):
+    from dataclasses import replace
+
+    from app.api import patterns as patterns_api
+
+    captured: dict[str, object] = {}
+    real_service = patterns_api.PatternService
+
+    def spy(*args, **kwargs):
+        captured.update(kwargs)
+        return real_service(*args, **kwargs)
+
+    monkeypatch.setattr(patterns_api, "PatternService", spy)
+    client.app.state.settings = replace(
+        client.app.state.settings, user_tz="Asia/Kolkata"
+    )
+
+    response = client.get("/v1/patterns", headers=auth_headers)
+
+    assert response.status_code == 200
+    assert captured["timezone"] == "Asia/Kolkata"
+
+
+def test_awareness_context_uses_app_user_timezone(
+    client, auth_headers, monkeypatch
+):
+    from dataclasses import replace
+
+    from app.patterns import context as patterns_context
+
+    captured: dict[str, object] = {}
+
+    def fake_builder(_db, **kwargs):
+        captured.update(kwargs)
+        return {
+            "room": None,
+            "host": None,
+            "episodes": [],
+            "patterns": [],
+            "alerts": [],
+            "data_quality": {},
+            "generated_at": "2026-12-02T00:00:00+00:00",
+        }
+
+    monkeypatch.setattr(
+        patterns_context, "build_awareness_context", fake_builder
+    )
+    client.app.state.settings = replace(
+        client.app.state.settings, user_tz="Europe/Berlin"
+    )
+    client.app.state.telemetry_db_path = None
+    client.app.state.host_db_path = None
+
+    response = client.get("/v1/awareness/context", headers=auth_headers)
+
+    assert response.status_code == 200
+    assert captured["timezone"] == "Europe/Berlin"
+
+
 def test_run_requires_telemetry_paths(client, auth_headers, monkeypatch):
     monkeypatch.setenv("ADMIN_SECRET", "test-secret")
     client.app.state.telemetry_db_path = None

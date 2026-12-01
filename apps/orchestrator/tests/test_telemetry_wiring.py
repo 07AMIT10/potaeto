@@ -213,9 +213,10 @@ def test_deep_health_reports_telemetry_stats(tmp_path):
     assert telemetry["queue_depth"] == 3
     assert telemetry["dropped"] == 2
     assert telemetry["written"] == 7
-    assert telemetry["db_path"] == str(tmp_path / "telemetry.db")
+    assert "db_path" not in telemetry
     assert telemetry["db_size_mb"] >= 0
-    assert body["checks"]["host_db_path"] == str(tmp_path / "host.db")
+    assert body["checks"]["host_db_size_mb"] >= 0
+    assert str(tmp_path) not in str(body)
     assert writer.stats_calls == 1
 
 

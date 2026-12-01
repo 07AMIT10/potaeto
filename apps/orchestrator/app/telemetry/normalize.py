@@ -20,8 +20,9 @@ from app.telemetry.pressure import normalize_pressure_hpa
 
 #: Set when a frame follows a timestamp gap; assigned by the writer/rollups.
 QUALITY_GAP_ADJACENT = 1
-#: Set when an all-zero environment block was suppressed as a firmware sensor
-#: failure (the raw values are meaningless).
+#: Set when a firmware sentinel was suppressed as a disabled sensor (the raw
+#: value is meaningless). Applies to an all-zero environment block or a lone
+#: ``tempC == 0``; unaffected fields keep their real readings.
 QUALITY_SENTINEL = 2
 #: Set when a value came only from a non-canonical alias.
 QUALITY_ALIAS_ONLY = 4
@@ -212,6 +213,11 @@ def canonicalize_sample(
         # The firmware reports all-zero environment blocks when its I2C sensor
         # is absent; the zeros are not measurements.
         temp_c = hum_pct = press_hpa = None
+        quality |= QUALITY_SENTINEL
+    elif temp_c == 0:
+        # A lone zero temperature is also the disabled-sensor sentinel. Keep
+        # valid humidity/pressure readings from the same frame.
+        temp_c = None
         quality |= QUALITY_SENTINEL
 
     state_code = _as_int(payload.get("state"))

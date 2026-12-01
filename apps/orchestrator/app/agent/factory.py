@@ -151,8 +151,10 @@ def build_agent_loop(
 
     When awareness is enabled the loop is given a registry built with the
     supplied telemetry/host paths, so a chat turn can call ``pattern_name`` and
-    ``awareness_context``. Callers pass the app-state paths they actually
-    opened; with awareness off the historical lazy registry path is unchanged.
+    ``awareness_context``. The same settings and paths also reach the context
+    builder, so the prompt summary never re-resolves a different store. Callers
+    pass the app-state paths they actually opened; with awareness off the
+    historical lazy registry path is unchanged.
     """
     if not choices:
         raise LookupError("no provider configured")
@@ -164,6 +166,11 @@ def build_agent_loop(
         resolved.context_ceiling_tokens,
         resolved.context_floor_tokens,
     )
+    # The app-state paths win because they are what the lifespan actually
+    # opened; a direct caller that only supplied Settings still gets a usable
+    # default from the same object.
+    telemetry_path = telemetry_db_path or resolved.telemetry_db_path or None
+    host_path = host_db_path or resolved.host_db_path or None
     tools: ToolRegistry | None = None
     if resolved.awareness_enabled:
         tools = build_tool_registry(
@@ -171,8 +178,8 @@ def build_agent_loop(
             memory_scope=resolved.memory_scope,
             task_engine=task_engine,
             include_movement=include_movement,
-            telemetry_db_path=telemetry_db_path,
-            host_db_path=host_db_path,
+            telemetry_db_path=telemetry_path,
+            host_db_path=host_path,
             awareness_timezone=resolved.user_tz,
         )
     return AgentLoop(
@@ -187,4 +194,7 @@ def build_agent_loop(
         supports_tools=None if info is None else info.supports_tools,
         task_engine=task_engine,
         include_movement=include_movement,
+        settings=resolved,
+        telemetry_db_path=telemetry_path,
+        host_db_path=host_path,
     )

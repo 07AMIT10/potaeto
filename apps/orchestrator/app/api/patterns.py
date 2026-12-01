@@ -200,12 +200,21 @@ def get_pattern_service(
     request: Request,
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> PatternService:
-    """Build the service from the paths the telemetry wiring stored."""
+    """Build the service from the paths and timezone the app actually uses.
+
+    Timezone comes from ``app.state.settings`` so the manual detector, the
+    scheduled jobs, and the awareness context all agree on local days. The
+    notifier's quiet-hours/cap knobs are still read inside
+    ``PatternService._build_notifier`` from the process settings; the service
+    constructor has no arguments for them yet.
+    """
     state = request.app.state
+    settings = getattr(state, "settings", None)
     return PatternService(
         db,
         telemetry_db_path=getattr(state, "telemetry_db_path", None),
         host_db_path=getattr(state, "host_db_path", None),
+        timezone=getattr(settings, "user_tz", None) or "UTC",
     )
 
 

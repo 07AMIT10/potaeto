@@ -16,6 +16,7 @@ import pytest
 
 from app.agent.context import ContextBuilder
 from app.agent.prompts import build_system_prompt
+from app.config import Settings
 from app.db.repositories.jobs import JobRepo
 from app.db.repositories.patterns import EpisodeRepo, PatternRepo
 from app.patterns.context import build_awareness_context, build_prompt_summary
@@ -368,28 +369,61 @@ def test_prompt_omits_awareness_block_and_instruction_when_absent():
     assert "call `pattern_name`" not in without_tool
 
 
-def test_awareness_summary_fails_open_when_the_builder_raises(db, monkeypatch):
-    from app.agent import context as context_module
+def test_awareness_summary_uses_app_settings_paths(db, tmp_path, monkeypatch):
     from app.patterns import context as patterns_context
 
-    settings = type(
-        "SettingsStub",
-        (),
-        {
-            "awareness_enabled": True,
-            "db_path": ":memory:",
-            "telemetry_db_path": "",
-            "host_db_path": "",
-            "user_tz": "UTC",
-        },
-    )()
-    monkeypatch.setattr(context_module, "get_settings", lambda: settings)
+    telemetry_path = tmp_path / "telemetry.db"
+    host_path = tmp_path / "host.db"
+    captured: dict[str, object] = {}
+
+    def fake_builder(_db, **kwargs):
+        captured.update(kwargs)
+        return {
+            "room": None,
+            "host": None,
+            "episodes": [],
+            "patterns": [],
+            "timezone": kwargs["timezone"],
+        }
+
+    monkeypatch.setattr(
+        patterns_context, "build_awareness_context", fake_builder
+    )
+    settings = Settings(
+        db_path=tmp_path / "potaeto.db",
+        telemetry_db_path=telemetry_path,
+        host_db_path=host_path,
+        awareness_enabled=True,
+        user_tz="Asia/Kolkata",
+    )
+    builder = ContextBuilder(db, settings=settings)
+
+    summary = builder._awareness_summary()
+
+    assert captured["telemetry_db_path"] == telemetry_path
+    assert captured["host_db_path"] == host_path
+    assert captured["timezone"] == "Asia/Kolkata"
+    assert captured["window_hours"] == 24
+    assert "Room:" in summary
+
+
+def test_awareness_summary_fails_open_when_the_builder_raises(
+    db, tmp_path, monkeypatch
+):
+    from app.patterns import context as patterns_context
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("telemetry store is corrupt")
 
     monkeypatch.setattr(patterns_context, "build_awareness_context", boom)
-    builder = ContextBuilder(db)
+    settings = Settings(
+        db_path=tmp_path / "potaeto.db",
+        telemetry_db_path=tmp_path / "telemetry.db",
+        host_db_path=tmp_path / "host.db",
+        awareness_enabled=True,
+        user_tz="UTC",
+    )
+    builder = ContextBuilder(db, settings=settings)
 
     assert builder._awareness_summary() == ""
     messages = builder.build("u_local", "e_potaeto", "c_missing", "hello")

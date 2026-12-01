@@ -65,6 +65,18 @@ def test_all_zero_environment_is_a_sentinel():
     assert sample.quality & QUALITY_SENTINEL
 
 
+def test_lone_zero_temp_is_a_sentinel_without_dropping_other_fields():
+    sample = canonicalize_sample(
+        "telemetry",
+        {"tempC": 0, "hum": 70.2, "pressHpa": 917.0},
+        ts_ms=1,
+    )
+    assert sample.temp_c is None
+    assert sample.hum_pct == 70.2
+    assert sample.press_hpa == 917.0
+    assert sample.quality & QUALITY_SENTINEL
+
+
 def test_ble_event_uses_ble_source():
     sample = canonicalize_sample("ble_telemetry", {"temp": 20.0}, ts_ms=1)
     assert sample.source == "ble"

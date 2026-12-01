@@ -77,7 +77,9 @@ def _telemetry_check(request: Request) -> dict[str, Any]:
 
     The writer owns the only long-lived telemetry connection; a health probe
     that opened its own writer handle would contend for the same locks the
-    history readers avoid. ``stats()`` is a cheap in-memory snapshot.
+    history readers avoid. ``stats()`` is a cheap in-memory snapshot. This is a
+    public endpoint, so only counters and sizes leave the process; absolute
+    store paths stay private.
     """
     state = request.app.state
     stats: dict[str, Any] = {}
@@ -92,7 +94,6 @@ def _telemetry_check(request: Request) -> dict[str, Any]:
         "queue_depth": int(stats.get("queue_depth", 0)),
         "dropped": int(stats.get("dropped", 0)),
         "written": int(stats.get("written", 0)),
-        "db_path": str(db_path) if db_path is not None else None,
         "db_size_mb": _db_size_mb(db_path),
     }
 
@@ -147,10 +148,8 @@ def health(request: Request, deep: bool = False) -> HealthResponse | JSONRespons
     checks = {
         "hardware": hardware,
         "telemetry": _telemetry_check(request),
-        "host_db_path": (
-            str(request.app.state.host_db_path)
-            if getattr(request.app.state, "host_db_path", None) is not None
-            else None
+        "host_db_size_mb": _db_size_mb(
+            getattr(request.app.state, "host_db_path", None)
         ),
         "telegram": "configured" if settings.telegram.enabled else "disabled",
         "scheduler": "running"
