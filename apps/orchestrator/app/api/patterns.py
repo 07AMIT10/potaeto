@@ -39,6 +39,7 @@ Verdict = Literal["confirmed", "rejected"]
 
 _WINDOW_PATTERN = re.compile(r"^(\d+)([hd])$")
 _DEFAULT_WINDOW_HOURS = 24
+_DEFAULT_WINDOW = f"{_DEFAULT_WINDOW_HOURS}h"
 _MAX_WINDOW_HOURS = 24 * 30
 
 
@@ -491,7 +492,7 @@ def list_episodes(
 def awareness_context(
     ctx: DeviceDep,
     service: ServiceDep,
-    window: str = Query(default="24h"),
+    window: str = Query(default=_DEFAULT_WINDOW),
 ) -> AwarenessContext:
     """Return the compact room/host/pattern snapshot for the agent."""
     del ctx

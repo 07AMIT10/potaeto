@@ -7,7 +7,64 @@ seed the app DB directly so they never depend on live telemetry.
 
 from __future__ import annotations
 
+import time
+
 from app.db.repositories.patterns import EpisodeRepo, PatternRepo
+from app.patterns.service import PatternService
+
+MILLISECONDS_PER_DAY = 86_400_000
+MINUTE_MS = 60_000
+
+
+class _RecordingNotifier:
+    """Stand-in for Task 6's notifier; records each accepted episode."""
+
+    def __init__(self) -> None:
+        self.episode_ids: list[str] = []
+
+    def notify(self, pattern, episode):
+        self.episode_ids.append(episode.id)
+        return object()
+
+
+def _seed_light_routine(path, *, now_ms: int, days: int = 6) -> None:
+    """Seed six evening light steps into a fresh telemetry store.
+
+    Each day has 40 flat baseline minutes, a 90-minute light step, and 20
+    returned minutes, so detection sees a clean, fully covered episode with no
+    gaps. The plateau cycles through three values: that keeps its median/MAD
+    wide enough that the return to baseline is not also detected as a separate
+    downward step, which would merge both runs into one low-quality episode.
+    The routine sits at 19:40 UTC every day.
+    """
+    from app.telemetry.connection import connect_telemetry_db
+    from app.telemetry.schema import ensure_telemetry_schema
+
+    conn = connect_telemetry_db(path)
+    ensure_telemetry_schema(conn)
+    day_start = (now_ms // MILLISECONDS_PER_DAY) * MILLISECONDS_PER_DAY
+    onset_of_day = (19 * 60 + 40) * MINUTE_MS
+    plateau = (80.0, 115.0, 150.0)
+    rows: list[tuple[int, int, int, float, float]] = []
+    for offset in range(2, 2 + days):
+        onset = day_start - offset * MILLISECONDS_PER_DAY + onset_of_day
+        for minute in range(onset - 40 * MINUTE_MS, onset, MINUTE_MS):
+            rows.append((minute, 12, 12, 10.0, 10.0))
+        for index in range(90):
+            value = plateau[index % len(plateau)]
+            rows.append((onset + index * MINUTE_MS, 12, 12, value, value))
+        for minute in range(
+            onset + 90 * MINUTE_MS, onset + 110 * MINUTE_MS, MINUTE_MS
+        ):
+            rows.append((minute, 12, 12, 10.0, 10.0))
+    conn.executemany(
+        "INSERT OR REPLACE INTO telemetry_1m"
+        " (bucket_ms, n, n_light, light_avg, light_max)"
+        " VALUES (?, ?, ?, ?, ?)",
+        rows,
+    )
+    conn.commit()
+    conn.close()
 
 
 def _pattern(repo: PatternRepo, **overrides):
@@ -273,3 +330,195 @@ def test_run_on_empty_stores_returns_zero_counts(
         "matched": 0,
         "notified": 0,
     }
+
+
+def test_merge_twice_is_rejected(client, auth_headers, api_db):
+    repo = PatternRepo(api_db)
+    primary = _pattern(
+        repo,
+        signature_json={"version": 1, "variants": [{"order": ["light"]}]},
+        occurrence_count=3,
+        dedupe_key="room:light_step:primary-twice",
+    )
+    other = _pattern(
+        repo,
+        signature_json={"version": 1, "variants": [{"order": ["sound"]}]},
+        occurrence_count=4,
+        dedupe_key="room:sound_episode:other-twice",
+    )
+
+    first = client.post(
+        f"/v1/patterns/{primary.id}/merge",
+        json={"other_id": other.id},
+        headers=auth_headers,
+    )
+    second = client.post(
+        f"/v1/patterns/{primary.id}/merge",
+        json={"other_id": other.id},
+        headers=auth_headers,
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 400
+    merged = repo.get(primary.id)
+    assert len(merged.signature_json["variants"]) == 2
+    assert merged.occurrence_count == 7
+
+
+def test_candidate_feedback_stays_candidate(client, auth_headers, api_db):
+    pattern = _pattern(PatternRepo(api_db), confidence=0.1)
+    episode = EpisodeRepo(api_db).create(
+        pattern_id=pattern.id,
+        scope="room",
+        kind="light_step",
+        start_ms=10,
+        end_ms=20,
+        signals_json={},
+        evidence_json={},
+        dedupe_key="ep:candidate-feedback",
+    )
+
+    response = client.post(
+        f"/v1/patterns/{pattern.id}/occurrences/{episode.id}/feedback",
+        json={"verdict": "rejected"},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 200
+    refreshed = PatternRepo(api_db).get(pattern.id)
+    assert refreshed.confidence == 0.0
+    assert refreshed.status == "candidate"
+
+
+def test_routes_require_a_paired_device(client):
+    assert client.get("/v1/patterns").status_code == 401
+    assert client.get("/v1/patterns/candidates").status_code == 401
+    assert client.get("/v1/episodes").status_code == 401
+
+
+def test_admin_run_rejects_wrong_secret(client, auth_headers, monkeypatch):
+    monkeypatch.setenv("ADMIN_SECRET", "test-secret")
+
+    response = client.post(
+        "/v1/awareness/run",
+        headers={**auth_headers, "X-Admin-Secret": "wrong-secret"},
+    )
+
+    assert response.status_code == 401
+
+
+def test_notification_is_claimed_once(api_db, monkeypatch):
+    pattern = _pattern(PatternRepo(api_db), status="named", confidence=0.9)
+    episode = EpisodeRepo(api_db).create(
+        pattern_id=pattern.id,
+        scope="room",
+        kind="light_step",
+        start_ms=10,
+        end_ms=20,
+        score=0.9,
+        quality=0.95,
+        signals_json={},
+        evidence_json={},
+        dedupe_key="ep:notify-once",
+    )
+    service = PatternService(api_db)
+    notifier = _RecordingNotifier()
+    monkeypatch.setattr(service, "_build_notifier", lambda: notifier)
+    now_ms = 1_800_000_000_000
+
+    first = service._notify([(pattern, episode)], now_ms=now_ms)
+    second = service._notify([(pattern, episode)], now_ms=now_ms)
+
+    assert first == 1
+    assert second == 0
+    assert notifier.episode_ids == [episode.id]
+    assert EpisodeRepo(api_db).get(episode.id).notified_at is not None
+
+
+def test_run_twice_preserves_named_pattern_state(
+    client, auth_headers, api_db, tmp_path, monkeypatch
+):
+    """The detector must never overwrite what naming and feedback earned."""
+    from app.telemetry.connection import connect_host_db, connect_telemetry_db
+    from app.telemetry.host_schema import ensure_host_schema
+    from app.telemetry.schema import ensure_telemetry_schema
+
+    telemetry_path = tmp_path / "telemetry.db"
+    host_path = tmp_path / "host.db"
+    host_conn = connect_host_db(host_path)
+    ensure_host_schema(host_conn)
+    host_conn.close()
+    now_ms = int(time.time() * 1000)
+    _seed_light_routine(telemetry_path, now_ms=now_ms)
+    # touch the schema so both stores exist before detection opens them
+    telemetry_conn = connect_telemetry_db(telemetry_path)
+    ensure_telemetry_schema(telemetry_conn)
+    telemetry_conn.close()
+
+    service = PatternService(
+        api_db,
+        telemetry_db_path=telemetry_path,
+        host_db_path=host_path,
+    )
+    notifier = _RecordingNotifier()
+    monkeypatch.setattr(service, "_build_notifier", lambda: notifier)
+
+    first = service.run_detection(now_ms=now_ms)
+    assert first["episodes"] == 6
+    assert first["candidates"] == 1
+    assert first["matched"] == 0
+    candidate = PatternRepo(api_db).list(status="candidate")[0]
+    episodes = EpisodeRepo(api_db).list_recent(limit=100)
+    assert len(episodes) == 6
+    assert all(episode.pattern_id is None for episode in episodes)
+
+    # A second, pre-naming run is idempotent: no duplicate rows.
+    second = service.run_detection(now_ms=now_ms)
+    assert second["episodes"] == 6
+    assert len(PatternRepo(api_db).list()) == 1
+    assert len(EpisodeRepo(api_db).list_recent(limit=100)) == 6
+
+    named = client.post(
+        f"/v1/patterns/{candidate.id}/name",
+        json={"name": "evening lights", "notes": "desk lamp"},
+        headers=auth_headers,
+    )
+    assert named.status_code == 200
+    assert named.json()["confidence"] == 0.5
+
+    # Only named patterns are matched, and detection preserves the name,
+    # status, and confidence the user established.
+    third = service.run_detection(now_ms=now_ms, notify=True)
+    assert third["matched"] == 6
+    assert third["notified"] == 6
+    assert len(notifier.episode_ids) == 6
+    named_episodes = EpisodeRepo(api_db).list_for_pattern(candidate.id)
+    assert len(named_episodes) == 6
+    assert all(episode.pattern_id == candidate.id for episode in named_episodes)
+    refreshed = PatternRepo(api_db).get(candidate.id)
+    assert refreshed.name == "evening lights"
+    assert refreshed.status == "named"
+    assert refreshed.confidence == 0.5
+    assert refreshed.occurrence_count == 6
+    assert refreshed.last_seen_ms == max(
+        episode.start_ms for episode in named_episodes
+    )
+
+    feedback = client.post(
+        f"/v1/patterns/{candidate.id}/occurrences/{named_episodes[0].id}/feedback",
+        json={"verdict": "confirmed"},
+        headers=auth_headers,
+    )
+    assert feedback.status_code == 200
+    assert PatternRepo(api_db).get(candidate.id).confidence == 0.6
+
+    fourth = service.run_detection(now_ms=now_ms, notify=True)
+    assert fourth["episodes"] == 6
+    assert fourth["candidates"] == 0
+    assert fourth["notified"] == 0
+    assert len(notifier.episode_ids) == 6
+    assert len(EpisodeRepo(api_db).list_recent(limit=100)) == 6
+    after_feedback = PatternRepo(api_db).get(candidate.id)
+    assert after_feedback.confidence == 0.6
+    assert after_feedback.status == "named"
+    assert after_feedback.name == "evening lights"

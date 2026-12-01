@@ -228,9 +228,13 @@ class PatternService:
         merge can be audited. Counting both occurrence totals and taking the
         outer seen range keeps the merged pattern's history honest.
 
+        Merging is one-shot: a repeated merge would append the same variants a
+        second time and double the count, so an already-merged pattern on either
+        side is rejected.
+
         Raises:
             LookupError: if either pattern does not exist.
-            ValueError: if both ids are the same.
+            ValueError: if both ids are the same or either is already merged.
         """
         if primary_id == other_id:
             raise ValueError("cannot merge a pattern into itself")
@@ -240,6 +244,10 @@ class PatternService:
         other = self.patterns.require(
             self.patterns.get(other_id), "pattern", other_id
         )
+        if primary.status == "merged":
+            raise ValueError("primary pattern is already merged")
+        if other.status == "merged":
+            raise ValueError("pattern is already merged")
         primary_variants = list(
             (primary.signature_json or {}).get("variants") or []
         )
@@ -285,7 +293,9 @@ class PatternService:
         A confirmation adds 0.1 and a rejection subtracts it (clamped to 0-1);
         falling below the pause floor pauses the pattern, and a later
         confirmation above it resumes a paused pattern. Ignored and merged
-        patterns keep their status.
+        patterns keep their status. A candidate also keeps ``candidate`` below
+        the pause floor: comments on a candidate are evidence, but only naming
+        promotes it, and naming resets confidence to 0.5 anyway.
 
         Raises:
             LookupError: if the episode does not exist.
@@ -373,6 +383,12 @@ class PatternService:
         Returns:
             Counts for episodes upserted, candidates upserted, episodes linked
             to a named pattern, and notes actually delivered.
+
+        Persistence is per-row rather than one run-level transaction: a
+        14-day scan can touch thousands of rows, and holding the app's write
+        lock for the whole scan would stall chat and sync writes. Every write is
+        keyed by a stable ``dedupe_key`` (or id), so a failure mid-run leaves
+        the store consistent and the next run converges to the same result.
 
         Raises:
             DetectionUnavailable: when either telemetry store is not configured.
@@ -475,14 +491,27 @@ class PatternService:
     def _upsert_candidates(
         self, candidates: Sequence[PatternDraft], *, now_ms: int
     ) -> int:
-        existing = {pattern.dedupe_key for pattern in self.patterns.list()}
+        """Persist freshly clustered candidates without touching user state.
+
+        Only rows that are still ``candidate`` may be refreshed by detection.
+        A named, paused, ignored, or merged pattern is user-owned: re-running
+        clustering must not overwrite its name, status, confidence, notes, or
+        occurrence count with detector output. Named patterns are kept current
+        by :meth:`_match_named_patterns` instead.
+        """
+        existing = {
+            pattern.dedupe_key: pattern for pattern in self.patterns.list()
+        }
         weekly_count = self.patterns.count_candidates_since(
             now_ms - CANDIDATE_CAP_WINDOW_MS
         )
         added_new = 0
         upserted = 0
         for candidate in candidates:
-            is_new = candidate.dedupe_key not in existing
+            current = existing.get(candidate.dedupe_key)
+            if current is not None and current.status != "candidate":
+                continue
+            is_new = current is None
             if (
                 is_new
                 and weekly_count + added_new >= MAX_NEW_CANDIDATES_PER_WEEK
@@ -515,6 +544,11 @@ class PatternService:
         Only ``named`` patterns participate; paused, ignored, and merged ones
         stay out of matching. A rejected occurrence is never relinked, so a
         user's correction survives the next detector run.
+
+        A previously linked episode whose score now falls below the link floor
+        keeps its old ``pattern_id``: telemetry gaps can lower a score without
+        the occurrence becoming a different behaviour, and unlinking would erase
+        the user's history. It simply stops being a fresh match/notification.
         """
         named = self.patterns.list(status="named")
         if not named:
@@ -562,33 +596,111 @@ class PatternService:
                     quality=draft.quality,
                 )
             matches.append((best_pattern, stored[draft.dedupe_key]))
+        self._refresh_named_history(matches)
         return matched, matches
+
+    def _refresh_named_history(
+        self, matches: Sequence[tuple[Pattern, Episode]]
+    ) -> None:
+        """Keep named patterns' seen range/count current without touching confidence.
+
+        Detection may not re-derive a named pattern's signature or confidence
+        (the user earned those), but it can observe new occurrences. The count
+        is the number of linked non-rejected episodes, never less than the
+        candidate-era count the pattern was named with, so a newly named pattern
+        does not appear to lose history before its episodes are linked.
+        """
+        grouped: dict[str, tuple[Pattern, list[Episode]]] = {}
+        for pattern, episode in matches:
+            existing = grouped.get(pattern.id)
+            if existing is None:
+                grouped[pattern.id] = (pattern, [episode])
+            else:
+                existing[1].append(episode)
+
+        for pattern, episodes in grouped.values():
+            row = self.db.execute(
+                "SELECT COUNT(*) FROM episodes"
+                " WHERE pattern_id = ? AND status != 'rejected'",
+                (pattern.id,),
+            ).fetchone()
+            linked_count = int(row[0]) if row is not None else 0
+            occurrence_count = max(int(pattern.occurrence_count), linked_count)
+            last_seen_ms = max(
+                int(pattern.last_seen_ms),
+                max(episode.start_ms for episode in episodes),
+            )
+            if (
+                occurrence_count != pattern.occurrence_count
+                or last_seen_ms != pattern.last_seen_ms
+            ):
+                self.patterns.update(
+                    pattern.id,
+                    occurrence_count=occurrence_count,
+                    last_seen_ms=last_seen_ms,
+                )
 
     def _notify(
         self, matches: Sequence[tuple[Pattern, Episode]], *, now_ms: int
     ) -> int:
-        """Deliver notes for matched occurrences that clear every gate."""
+        """Deliver notes for matched occurrences that clear every gate.
+
+        Claiming happens before delivery with a conditional update, so two
+        detection runs that overlap in time (or see the same episode twice)
+        cannot both send: only the run whose ``UPDATE ... WHERE notified_at IS
+        NULL`` affects a row calls the notifier. A notifier that declines (quiet
+        hours, daily cap) releases the claim so a later run can retry.
+        """
         notifier = self._build_notifier()
         if notifier is None:
             # TODO(task-6): the proactive notifier lands with the awareness
             # context/tools task; until then detection matches but stays quiet.
             return 0
-        notified = 0
+
+        unique: dict[str, tuple[Pattern, Episode]] = {}
         for pattern, episode in matches:
-            if episode.notified_at is not None:
-                continue
+            unique.setdefault(episode.id, (pattern, episode))
+
+        claimed_at = _iso_utc(now_ms)
+        notified = 0
+        for pattern, episode in unique.values():
             if episode.status == "rejected":
                 continue
             if not should_notify(
                 episode.score, episode.quality, pattern.confidence
             ):
                 continue
-            message = notifier.notify(pattern, episode)
-            if message is None:
+            if not self._claim_notification(episode.id, claimed_at):
                 continue
-            self.episodes.mark_notified(episode.id, _iso_utc(now_ms))
+            try:
+                message = notifier.notify(pattern, episode)
+            except Exception:
+                self._release_notification(episode.id, claimed_at)
+                raise
+            if message is None:
+                self._release_notification(episode.id, claimed_at)
+                continue
             notified += 1
         return notified
+
+    def _claim_notification(self, episode_id: str, at: str) -> bool:
+        """Atomically mark an episode notified if nobody else has."""
+        with self.episodes.write_transaction():
+            cursor = self.db.execute(
+                "UPDATE episodes SET notified_at = ?"
+                " WHERE id = ? AND notified_at IS NULL",
+                (at, episode_id),
+            )
+            return cursor.rowcount == 1
+
+    def _release_notification(self, episode_id: str, at: str) -> None:
+        """Undo a claim when no note was actually sent."""
+        with self.episodes.write_transaction():
+            self.db.execute(
+                "UPDATE episodes SET notified_at = NULL"
+                " WHERE id = ? AND notified_at = ?",
+                (episode_id, at),
+            )
 
     def _build_notifier(self) -> Any | None:
         """Build the Task 6 notifier when it is available, else ``None``."""
