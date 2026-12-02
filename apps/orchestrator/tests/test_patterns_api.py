@@ -672,7 +672,9 @@ def test_run_twice_preserves_named_pattern_state(
     candidate = PatternRepo(api_db).list(status="candidate")[0]
     episodes = EpisodeRepo(api_db).list_recent(limit=100)
     assert len(episodes) == 6
-    assert all(episode.pattern_id is None for episode in episodes)
+    # Clustering links its evidence immediately so the candidate detail can
+    # show the occurrences before the user names it.
+    assert all(episode.pattern_id == candidate.id for episode in episodes)
 
     # A second, pre-naming run is idempotent: no duplicate rows.
     second = service.run_detection(now_ms=now_ms)
@@ -726,6 +728,140 @@ def test_run_twice_preserves_named_pattern_state(
     assert after_feedback.confidence == 0.6
     assert after_feedback.status == "named"
     assert after_feedback.name == "evening lights"
+
+
+def test_detection_links_candidate_occurrences_and_detail(
+    client, auth_headers, api_db, tmp_path, monkeypatch
+):
+    """A candidate's detail shows the evidence clustering used to build it."""
+    from app.telemetry.connection import connect_host_db, connect_telemetry_db
+    from app.telemetry.host_schema import ensure_host_schema
+    from app.telemetry.schema import ensure_telemetry_schema
+
+    telemetry_path = tmp_path / "telemetry.db"
+    host_path = tmp_path / "host.db"
+    host_conn = connect_host_db(host_path)
+    ensure_host_schema(host_conn)
+    host_conn.close()
+    now_ms = _at(21, 20)
+    _seed_light_routine(telemetry_path, now_ms=now_ms)
+    telemetry_conn = connect_telemetry_db(telemetry_path)
+    ensure_telemetry_schema(telemetry_conn)
+    telemetry_conn.close()
+
+    service = PatternService(
+        api_db,
+        telemetry_db_path=telemetry_path,
+        host_db_path=host_path,
+    )
+    result = service.run_detection(now_ms=now_ms)
+    assert result["candidates"] == 1
+
+    candidate = PatternRepo(api_db).list(status="candidate")[0]
+    linked = EpisodeRepo(api_db).list_for_pattern(candidate.id)
+    assert len(linked) == 6
+    assert all(episode.pattern_id == candidate.id for episode in linked)
+
+    detail = client.get(
+        f"/v1/patterns/{candidate.id}", headers=auth_headers
+    )
+    assert detail.status_code == 200
+    body = detail.json()
+    assert body["pattern"]["occurrence_count"] == 6
+    assert {item["id"] for item in body["occurrences"]} == {
+        episode.id for episode in linked
+    }
+
+    named = client.post(
+        f"/v1/patterns/{candidate.id}/name",
+        json={"name": "evening lights", "notes": "desk lamp"},
+        headers=auth_headers,
+    )
+    assert named.status_code == 200
+    after_name = client.get(
+        f"/v1/patterns/{candidate.id}", headers=auth_headers
+    ).json()
+    assert after_name["pattern"]["occurrence_count"] == 6
+    assert len(after_name["occurrences"]) == 6
+
+    target = after_name["occurrences"][0]
+    feedback = client.post(
+        f"/v1/patterns/{candidate.id}/occurrences/{target['id']}/feedback",
+        json={"verdict": "confirmed"},
+        headers=auth_headers,
+    )
+    assert feedback.status_code == 200
+    assert PatternRepo(api_db).get(candidate.id).confidence == 0.6
+    assert EpisodeRepo(api_db).get(target["id"]).pattern_id == candidate.id
+    after_feedback = client.get(
+        f"/v1/patterns/{candidate.id}", headers=auth_headers
+    ).json()
+    assert len(after_feedback["occurrences"]) == 6
+
+
+def test_link_unlinked_episodes_is_idempotent_and_respects_links(api_db):
+    repo = PatternRepo(api_db)
+    episodes = EpisodeRepo(api_db)
+    pattern = _pattern(
+        repo,
+        status="named",
+        name="evening lights",
+        first_seen_ms=1_000,
+        last_seen_ms=5_000,
+        dedupe_key="room:light_step:repair",
+    )
+    other = _pattern(
+        repo,
+        status="named",
+        name="other",
+        first_seen_ms=1_000,
+        last_seen_ms=5_000,
+        dedupe_key="room:light_step:other-repair",
+    )
+
+    target = episodes.create(
+        scope="room", kind="light_step", start_ms=2_000, end_ms=2_100,
+        signals_json={}, evidence_json={}, dedupe_key="ep:repair-target",
+    )
+    episodes.create(
+        scope="room", kind="light_step", start_ms=9_000, end_ms=9_100,
+        signals_json={}, evidence_json={}, dedupe_key="ep:repair-outside",
+    )
+    foreign = episodes.create(
+        pattern_id=other.id, scope="room", kind="light_step",
+        start_ms=3_000, end_ms=3_100, signals_json={}, evidence_json={},
+        dedupe_key="ep:repair-foreign",
+    )
+    rejected = episodes.create(
+        status="rejected", scope="room", kind="light_step",
+        start_ms=4_000, end_ms=4_100, signals_json={}, evidence_json={},
+        dedupe_key="ep:repair-rejected",
+    )
+    episodes.create(
+        ended=False, scope="room", kind="light_step", start_ms=4_500,
+        end_ms=4_600, signals_json={}, evidence_json={},
+        dedupe_key="ep:repair-open",
+    )
+    episodes.create(
+        truncated=True, scope="room", kind="light_step", start_ms=4_700,
+        end_ms=4_800, signals_json={}, evidence_json={},
+        dedupe_key="ep:repair-truncated",
+    )
+    service = PatternService(api_db)
+
+    assert service.link_unlinked_episodes(pattern.id) == 1
+    assert service.link_unlinked_episodes(pattern.id) == 0
+
+    assert episodes.get(target.id).pattern_id == pattern.id
+    assert episodes.get(foreign.id).pattern_id == other.id
+    assert episodes.get(rejected.id).pattern_id is None
+    assert all(
+        episode.pattern_id is None
+        for episode in episodes.list_recent(limit=100)
+        if episode.id != target.id and episode.id != foreign.id
+    )
+    with pytest.raises(LookupError):
+        service.link_unlinked_episodes("p_missing")
 
 
 def test_open_run_keeps_one_row_and_never_notifies(

@@ -535,6 +535,42 @@ class EpisodeRepo(BaseRepo):
             from_row(Episode, row, json_fields=_EPISODE_JSON_FIELDS) for row in rows
         ]
 
+    def link_pattern(
+        self, pattern_id: str, episode_ids: Sequence[str], *, chunk_size: int = 500
+    ) -> int:
+        """Link unlinked episodes to ``pattern_id`` and return the row count.
+
+        Only rows that are still unlinked, or already point at ``pattern_id``,
+        are updated. An episode linked to a different pattern -- including one
+        the user merged or corrected -- is left untouched, so detection can
+        safely re-run over an existing candidate without stealing occurrences.
+
+        The whole batch runs in one transaction. Large batches are chunked only
+        to keep the SQL ``IN`` list within SQLite's variable limit; the chunks
+        still commit or roll back together.
+
+        Raises:
+            ValueError: if ``chunk_size`` is not positive.
+        """
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        identifiers = list(dict.fromkeys(episode_ids))
+        if not identifiers:
+            return 0
+        linked = 0
+        with self.write_transaction():
+            for start in range(0, len(identifiers), chunk_size):
+                chunk = identifiers[start : start + chunk_size]
+                placeholders = ", ".join("?" for _ in chunk)
+                cursor = self.conn.execute(
+                    f"UPDATE episodes SET pattern_id = ?"
+                    f" WHERE id IN ({placeholders})"
+                    f" AND (pattern_id IS NULL OR pattern_id = ?)",
+                    (pattern_id, *chunk, pattern_id),
+                )
+                linked += cursor.rowcount
+        return linked
+
     def delete_for_pattern(self, pattern_id: str) -> int:
         """Delete every episode linked to ``pattern_id`` and return the count.
 

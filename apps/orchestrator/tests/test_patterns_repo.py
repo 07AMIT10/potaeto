@@ -61,6 +61,43 @@ def test_episode_upsert_and_status(db):
     assert episodes.list_recent(limit=10)[0].id == episode.id
 
 
+def test_link_pattern_only_claims_unlinked_or_same_pattern(db):
+    patterns = PatternRepo(db)
+    episodes = EpisodeRepo(db)
+    pattern = patterns.create(
+        scope="room", kind="light_step", status="candidate",
+        signature_json={"version": 1}, first_seen_ms=1, last_seen_ms=2,
+        dedupe_key="p-link",
+    )
+    other = patterns.create(
+        scope="room", kind="light_step", status="candidate",
+        signature_json={"version": 1}, first_seen_ms=1, last_seen_ms=2,
+        dedupe_key="p-link-other",
+    )
+    unlinked = episodes.create(
+        scope="room", kind="light_step", start_ms=1, end_ms=2,
+        signals_json={}, evidence_json={}, dedupe_key="e-link-unlinked",
+    )
+    foreign = episodes.create(
+        pattern_id=other.id, scope="room", kind="light_step",
+        start_ms=3, end_ms=4, signals_json={}, evidence_json={},
+        dedupe_key="e-link-foreign",
+    )
+
+    assert episodes.link_pattern(
+        pattern.id, [unlinked.id, foreign.id, unlinked.id]
+    ) == 1
+    assert episodes.get(unlinked.id).pattern_id == pattern.id
+    assert episodes.get(foreign.id).pattern_id == other.id
+    # Repeating is harmless, and a different pattern cannot steal the row.
+    assert episodes.link_pattern(pattern.id, [unlinked.id]) == 1
+    assert episodes.link_pattern(other.id, [unlinked.id]) == 0
+    assert episodes.get(unlinked.id).pattern_id == pattern.id
+    assert episodes.link_pattern(pattern.id, []) == 0
+    with pytest.raises(ValueError):
+        episodes.link_pattern(pattern.id, [unlinked.id], chunk_size=0)
+
+
 def test_upsert_candidate_keeps_first_seen_floor(db):
     repo = PatternRepo(db)
     repo.upsert_candidate(

@@ -233,7 +233,46 @@ class PatternService:
         }
         if pattern.status == "candidate":
             fields["confidence"] = 0.5
-        return self.patterns.update(pattern_id, **fields)
+        updated = self.patterns.update(pattern_id, **fields)
+        # Repair occurrences clustered before candidates were linked. Naming is
+        # the first moment a candidate becomes user-visible in detail, and the
+        # range/scope/kind guard keeps this from touching another pattern's
+        # rows. Repeating it is a no-op.
+        self.link_unlinked_episodes(pattern_id)
+        return updated
+
+    def link_unlinked_episodes(self, pattern_id: str) -> int:
+        """Link matching unlinked episodes to ``pattern_id`` and return the count.
+
+        Repair path for candidates created before clustering linked its
+        episodes, and a safety net for a named pattern whose rows were left
+        orphaned. Only completed (``ended``, not ``truncated``), non-rejected
+        episodes with the same scope/kind and a start inside the pattern's
+        ``first_seen_ms..last_seen_ms`` are eligible; already linked or
+        rejected rows are never touched, so a user correction survives.
+
+        Raises:
+            LookupError: if the pattern does not exist.
+        """
+        pattern = self.patterns.require(
+            self.patterns.get(pattern_id), "pattern", pattern_id
+        )
+        with self.episodes.write_transaction():
+            cursor = self.db.execute(
+                "UPDATE episodes SET pattern_id = ?"
+                " WHERE pattern_id IS NULL"
+                " AND ended = 1 AND truncated = 0 AND status != 'rejected'"
+                " AND scope = ? AND kind = ?"
+                " AND start_ms >= ? AND start_ms <= ?",
+                (
+                    pattern.id,
+                    pattern.scope,
+                    pattern.kind,
+                    int(pattern.first_seen_ms),
+                    int(pattern.last_seen_ms),
+                ),
+            )
+            return cursor.rowcount
 
     def update_pattern(self, pattern_id: str, **fields: Any) -> Pattern:
         """Rename, pause, ignore, or annotate a pattern.
@@ -458,7 +497,9 @@ class PatternService:
                 window_days=DETECTION_WINDOW_DAYS,
                 timezone=self.timezone,
             )
-            candidate_count = self._upsert_candidates(candidates, now_ms=now)
+            candidate_count = self._upsert_candidates(
+                candidates, stored=stored, now_ms=now
+            )
             matched, matches = self._match_named_patterns(drafts, stored)
             self._refresh_named_history(now_ms=now)
             notified = self._notify(matches, now_ms=now) if notify else 0
@@ -543,15 +584,25 @@ class PatternService:
         return stored
 
     def _upsert_candidates(
-        self, candidates: Sequence[PatternDraft], *, now_ms: int
+        self,
+        candidates: Sequence[PatternDraft],
+        *,
+        stored: dict[str, Episode],
+        now_ms: int,
     ) -> int:
-        """Persist freshly clustered candidates without touching user state.
+        """Persist freshly clustered candidates and link their occurrences.
 
         Only rows that are still ``candidate`` may be refreshed by detection.
         A named, paused, ignored, or merged pattern is user-owned: re-running
         clustering must not overwrite its name, status, confidence, notes, or
         occurrence count with detector output. Named patterns are kept current
         by :meth:`_match_named_patterns` instead.
+
+        Every episode a candidate was built from is linked to that candidate so
+        the user can see the evidence before naming it. The link is conditional
+        on the episode being unlinked (or already on this candidate), so an
+        occurrence claimed by a named pattern or corrected by the user is never
+        reassigned.
         """
         existing = {
             pattern.dedupe_key: pattern for pattern in self.patterns.list()
@@ -571,7 +622,7 @@ class PatternService:
                 and weekly_count + added_new >= MAX_NEW_CANDIDATES_PER_WEEK
             ):
                 continue
-            self.patterns.upsert_candidate(
+            pattern = self.patterns.upsert_candidate(
                 candidate.dedupe_key,
                 scope=candidate.scope,
                 kind=candidate.kind,
@@ -582,6 +633,14 @@ class PatternService:
                 first_seen_ms=candidate.first_seen_ms,
                 last_seen_ms=candidate.last_seen_ms,
                 next_expected_ms=candidate.next_expected_ms,
+            )
+            self.episodes.link_pattern(
+                pattern.id,
+                [
+                    stored[draft.dedupe_key].id
+                    for draft in candidate.episodes
+                    if draft.dedupe_key in stored
+                ],
             )
             upserted += 1
             if is_new:
