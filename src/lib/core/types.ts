@@ -516,3 +516,134 @@ export interface WorkflowExecutionResponse {
   data: Record<string, unknown>;
 }
 
+/**
+ * A JSON blob from the awareness engine (`signature_json`, `schedule_json`,
+ * `signals_json`, `evidence_json`). SQLite stores these as JSON strings; the
+ * client parses them into objects.
+ */
+export type PatternJson = Record<string, unknown>;
+
+/**
+ * A recurring behaviour the awareness engine has observed.
+ *
+ * Candidates, named patterns, paused patterns, and merged-away patterns all
+ * share this shape; `status` says which one it is.
+ */
+export interface PatternInfo {
+  id: string;
+  /** Null until the user names a candidate. */
+  name: string | null;
+  scope: string;
+  kind: string;
+  /** `candidate`, `named`, `paused`, `ignored`, or `merged`. */
+  status: string;
+  /** 0..1 detection confidence. */
+  confidence: number;
+  occurrenceCount: number;
+  /** Epoch milliseconds when the behaviour was first seen. */
+  firstSeenMs: number | null;
+  /** Epoch milliseconds when the behaviour was last seen. */
+  lastSeenMs: number | null;
+  /** Epoch milliseconds when the schedule says it should happen next. */
+  nextExpectedMs: number | null;
+  summary: string;
+  /** Feature fingerprint used to match new episodes. */
+  signature: PatternJson;
+  /** Recurrence schedule (cadence, time of day, duration). */
+  schedule: PatternJson | null;
+  /** `user`, `agent`, or `detector`. */
+  createdBy: string;
+  notes: string | null;
+  updatedAt: string | null;
+}
+
+/** How strongly a candidate is supported by its occurrences. */
+export type CandidateStrength = 'strong' | 'moderate' | 'weak';
+
+/**
+ * A pattern the detector found but the user has not named yet.
+ *
+ * `strength` is derived by the client from `confidence` (>= 0.75 strong,
+ * >= 0.5 moderate, otherwise weak); the wire contract sends no strength field.
+ */
+export interface PatternCandidate extends PatternInfo {
+  strength: CandidateStrength;
+}
+
+/** One observed occurrence of a pattern. */
+export interface EpisodeInfo {
+  id: string;
+  /** Null while the episode is still an unclustered candidate occurrence. */
+  patternId: string | null;
+  scope: string;
+  kind: string;
+  /** Epoch milliseconds. */
+  startMs: number;
+  endMs: number;
+  /** 0..1 detection score. */
+  score: number;
+  /** 0..1 data-quality score for the underlying buckets. */
+  quality: number;
+  /** Detector inputs that triggered the episode. */
+  signals: PatternJson;
+  /** Supporting rows or counts shown as evidence. */
+  evidence: PatternJson;
+  /** `new`, `confirmed`, or `rejected`. */
+  status: string;
+  /** ISO timestamp of the proactive notification, if one was sent. */
+  notifiedAt: string | null;
+}
+
+/** One metric that moved alongside a pattern in the same window. */
+export interface WhatElseChanged {
+  metric: string;
+  delta: number;
+  window: string;
+}
+
+/** A pattern plus the episodes and correlated metrics behind it. */
+export interface PatternDetail {
+  pattern: PatternInfo;
+  occurrences: EpisodeInfo[];
+  whatElseChanged: WhatElseChanged[];
+}
+
+/**
+ * Snapshot handed to the agent and the Patterns page.
+ *
+ * `room`, `host`, and `dataQuality` are backend-defined blocks: the room/host
+ * values come from the newest telemetry and host rows, and `dataQuality`
+ * carries coverage/gap diagnostics. They stay loosely typed so a new sensor
+ * field does not need a client change.
+ */
+export interface AwarenessContext {
+  room: Record<string, unknown> | null;
+  host: Record<string, unknown> | null;
+  episodes: EpisodeInfo[];
+  patterns: PatternInfo[];
+  alerts: TelemetryAlert[];
+  dataQuality: Record<string, unknown>;
+  generatedAt: string | null;
+}
+
+/**
+ * Server-side awareness capabilities from `GET /v1/awareness/config`.
+ *
+ * The Patterns page reads this first so an older core (no Insights routes) or
+ * a server with the feature switched off can explain itself without calling
+ * the catalogue endpoints. It carries no filesystem paths or credentials.
+ */
+export interface AwarenessConfig {
+  enabled: boolean;
+  /** IANA zone used for "today", quiet hours, and local pattern times. */
+  timezone: string;
+  maxNotesPerDay: number;
+  /** `HH:MM-HH:MM` local window; equal endpoints mean no quiet hours. */
+  quietHours: string;
+  /** Which history reader the server prefers (`new` rollups or `legacy`). */
+  telemetrySource: string;
+  /** False when the telemetry stores are not configured on this server. */
+  patternsAvailable: boolean;
+  version: string;
+}
+

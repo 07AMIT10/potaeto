@@ -16,9 +16,13 @@ import sqlite3
 import time
 import uuid
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.db.connection import WRITE_LOCK
+from app.telemetry.normalize import canonicalize_sample
+
+if TYPE_CHECKING:
+    from app.telemetry.writer import TelemetryWriter
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +53,7 @@ class ArduinoBridge:
         timeout: float = DEFAULT_TIMEOUT_SEC,
         db: sqlite3.Connection | None = None,
         retention_seconds: float = RETENTION_SECONDS_7_DAYS,
+        telemetry_writer: TelemetryWriter | None = None,
     ) -> None:
         # An explicit port wins; otherwise honour POTAETO_ARDUINO_PORT before
         # falling back to the canonical udev symlink.
@@ -59,6 +64,9 @@ class ArduinoBridge:
         self.timeout = timeout
         self.db = db
         self.retention_seconds = retention_seconds
+        # Optional batched telemetry sink. When set, telemetry frames bypass
+        # serial_events so they land in the canonical telemetry database.
+        self.telemetry_writer = telemetry_writer
 
         self._connected: bool = False
         self._reader: asyncio.StreamReader | None = None
@@ -500,15 +508,31 @@ class ArduinoBridge:
         """Persist a serial event or telemetry reading to the database.
 
         Telemetry also feeds the environmental alert manager immediately, so
-        alerts accumulate even when nobody polls ``/sensors/alerts``.
+        alerts accumulate even when nobody polls ``/sensors/alerts``. When a
+        ``telemetry_writer`` is configured, telemetry is canonicalized and
+        enqueued there instead of being inserted into ``serial_events``.
         """
-        if event_type in ("telemetry", "ble_telemetry"):
+        is_telemetry = event_type in ("telemetry", "ble_telemetry")
+        if is_telemetry:
             try:
                 from app.hardware.alerts import get_alert_manager
 
                 get_alert_manager().check_telemetry(telemetry=payload)
             except Exception as exc:  # noqa: BLE001 - alerting must not drop frames
                 logger.debug("Alert update failed for telemetry frame: %s", exc)
+
+        if is_telemetry and self.telemetry_writer is not None:
+            try:
+                self.telemetry_writer.submit(
+                    canonicalize_sample(
+                        event_type,
+                        payload,
+                        ts_ms=int(time.time() * 1000),
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - ingest must not kill the reader
+                logger.warning("Failed to enqueue telemetry sample: %s", exc)
+            return
 
         if self.db is None:
             return

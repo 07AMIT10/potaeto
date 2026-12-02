@@ -8,6 +8,7 @@ capability, and the context budget derived from its catalog window.
 from __future__ import annotations
 
 import sqlite3
+from pathlib import Path
 from typing import Any
 
 from app.agent.context import compute_context_budget
@@ -16,6 +17,7 @@ from app.config import Settings
 from app.db.repositories.approvals import ApprovalRepo
 from app.library.settings import library_settings
 from app.memory.tools import MemoryTools
+from app.patterns.service import PatternService
 from app.providers.registry import (
     ProviderChoice,
     build_provider,
@@ -25,6 +27,7 @@ from app.tools.arduino import ArduinoTools
 from app.tools.lens_mcp import LensResearchTools
 from app.tools.monitor import MonitorTools
 from app.tools.notes import NoteTools
+from app.tools.patterns import PatternTools
 from app.tools.polestar import PolestarTools
 from app.tools.registry import ToolRegistry
 from app.tools.robot import RobotTools
@@ -39,6 +42,9 @@ def build_tool_registry(
     allowed: set[str] | None = None,
     task_engine: Any = None,
     include_movement: bool = False,
+    telemetry_db_path: str | Path | None = None,
+    host_db_path: str | Path | None = None,
+    awareness_timezone: str = "UTC",
 ) -> ToolRegistry:
     """Build the standard agent tool set for a connection and memory scope.
 
@@ -56,6 +62,10 @@ def build_tool_registry(
     archive, so only an interactive chat turn may advertise its tools. The task
     engine, the job runner, and background profiles keep the default, which is
     what keeps movement out of proactive work.
+
+    ``telemetry_db_path``/``host_db_path`` add the Insights awareness tools.
+    They are optional so old callers and tests keep their exact tool set; when
+    neither is supplied the pattern tools are omitted entirely.
     """
     tools: dict[str, Any] = {
         **MemoryTools(db, default_scope=memory_scope).as_tool_map(),
@@ -68,6 +78,16 @@ def build_tool_registry(
         **VisionTools().as_tool_map(),
         "run_command": run_command,
     }
+    if telemetry_db_path is not None or host_db_path is not None:
+        service = PatternService(
+            db,
+            telemetry_db_path=telemetry_db_path,
+            host_db_path=host_db_path,
+            timezone=awareness_timezone,
+        )
+        tools.update(
+            PatternTools(db, service, timezone=awareness_timezone).as_tool_map()
+        )
     if include_movement:
         from app.tools.movement import MovementTools
 
@@ -102,10 +122,11 @@ def choices_from_state(state: Any) -> list[ProviderChoice]:
     if choices:
         return list(choices)
     registry = getattr(state, "providers", None)
-    names = registry.names() if registry is not None else []
+    if registry is None:
+        return []
     return [
         ProviderChoice(registry.get(name))
-        for name in names
+        for name in registry.names()
         if registry.get(name) is not None
     ]
 
@@ -120,11 +141,20 @@ def build_agent_loop(
     settings: Settings | None = None,
     task_engine: Any = None,
     include_movement: bool = False,
+    telemetry_db_path: str | Path | None = None,
+    host_db_path: str | Path | None = None,
 ) -> AgentLoop:
     """Construct a loop for the selected model, honoring its catalog entry.
 
     ``include_movement`` is passed only by interactive chat turns; background
     agents keep the default so movement tools never reach scheduled work.
+
+    When awareness is enabled the loop is given a registry built with the
+    supplied telemetry/host paths, so a chat turn can call ``pattern_name`` and
+    ``awareness_context``. The same settings and paths also reach the context
+    builder, so the prompt summary never re-resolves a different store. Callers
+    pass the app-state paths they actually opened; with awareness off the
+    historical lazy registry path is unchanged.
     """
     if not choices:
         raise LookupError("no provider configured")
@@ -136,10 +166,27 @@ def build_agent_loop(
         resolved.context_ceiling_tokens,
         resolved.context_floor_tokens,
     )
+    # The app-state paths win because they are what the lifespan actually
+    # opened; a direct caller that only supplied Settings still gets a usable
+    # default from the same object.
+    telemetry_path = telemetry_db_path or resolved.telemetry_db_path or None
+    host_path = host_db_path or resolved.host_db_path or None
+    tools: ToolRegistry | None = None
+    if resolved.awareness_enabled:
+        tools = build_tool_registry(
+            db,
+            memory_scope=resolved.memory_scope,
+            task_engine=task_engine,
+            include_movement=include_movement,
+            telemetry_db_path=telemetry_path,
+            host_db_path=host_path,
+            awareness_timezone=resolved.user_tz,
+        )
     return AgentLoop(
         db,
         build_provider(choices),
         model=model,
+        tools=tools,
         queue=queue,
         max_tokens=max_tokens,
         context_budget=context_budget,
@@ -147,4 +194,7 @@ def build_agent_loop(
         supports_tools=None if info is None else info.supports_tools,
         task_engine=task_engine,
         include_movement=include_movement,
+        settings=resolved,
+        telemetry_db_path=telemetry_path,
+        host_db_path=host_path,
     )

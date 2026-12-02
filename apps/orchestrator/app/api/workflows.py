@@ -462,7 +462,14 @@ async def run_backup_snapshot(
             ]
             subprocess.check_call(cmd, timeout=30)
             daily_dir = Path(dest_dir) / "daily"
-            backups = sorted(daily_dir.glob("*.db.gz"), key=os.path.getmtime, reverse=True)
+            # Only the core archive is a restorable backup. ``telemetry-*`` and
+            # ``host-*`` sidecars share the directory, and a newer sidecar must
+            # not be reported (or restored) as the app database snapshot.
+            backups = sorted(
+                daily_dir.glob("potaeto-*.db.gz"),
+                key=os.path.getmtime,
+                reverse=True,
+            )
             if backups:
                 target_backup_path = str(backups[0])
                 backup_method = "backup_script"

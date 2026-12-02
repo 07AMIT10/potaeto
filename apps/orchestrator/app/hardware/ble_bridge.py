@@ -15,10 +15,14 @@ import sqlite3
 import time
 import uuid
 from contextlib import suppress
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.db.connection import WRITE_LOCK
-from app.hardware.arduino import ArduinoBridge, RETENTION_SECONDS_7_DAYS
+from app.hardware.arduino import RETENTION_SECONDS_7_DAYS, ArduinoBridge
+from app.telemetry.normalize import canonicalize_sample
+
+if TYPE_CHECKING:
+    from app.telemetry.writer import TelemetryWriter
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +49,7 @@ class BleBridge:
         retention_seconds: float = RETENTION_SECONDS_7_DAYS,
         mtu_chunk_size: int = DEFAULT_MTU_CHUNK_SIZE,
         keepalive_interval: float = DEFAULT_KEEPALIVE_INTERVAL_SEC,
+        telemetry_writer: TelemetryWriter | None = None,
     ) -> None:
         self.device_name = device_name
         self.device_address = device_address
@@ -53,6 +58,8 @@ class BleBridge:
         self.retention_seconds = retention_seconds
         self.mtu_chunk_size = mtu_chunk_size
         self.keepalive_interval = keepalive_interval
+        # Optional batched telemetry sink; see ArduinoBridge.telemetry_writer.
+        self.telemetry_writer = telemetry_writer
 
         self._connected: bool = False
         self._client: Any = None
@@ -423,14 +430,39 @@ class BleBridge:
     # -- Telemetry Storage & Retention -----------------------------------
 
     def record_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        """Persist a BLE telemetry reading to the database."""
-        if event_type in ("telemetry", "ble_telemetry"):
+        """Persist a BLE telemetry reading to the database.
+
+        When a ``telemetry_writer`` is configured, telemetry is canonicalized
+        and enqueued there instead of being inserted into ``serial_events``.
+        The event type is tagged with the ``ble_`` prefix so the sample records
+        its transport (``source="ble"``). Dedupe stays cross-source by design:
+        the writer keys on the firmware timestamp alone and keeps the first
+        accepted copy, so the tag does not exempt BLE frames from it.
+        """
+        is_telemetry = event_type in ("telemetry", "ble_telemetry")
+        if is_telemetry:
             try:
                 from app.hardware.alerts import get_alert_manager
 
                 get_alert_manager().check_telemetry(telemetry=payload)
             except Exception as exc:  # noqa: BLE001 - alerting must not drop frames
                 logger.debug("Alert update failed for BLE telemetry frame: %s", exc)
+
+        if is_telemetry and self.telemetry_writer is not None:
+            writer_event_type = (
+                event_type if event_type.startswith("ble_") else f"ble_{event_type}"
+            )
+            try:
+                self.telemetry_writer.submit(
+                    canonicalize_sample(
+                        writer_event_type,
+                        payload,
+                        ts_ms=int(time.time() * 1000),
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001 - ingest must not kill the reader
+                logger.warning("Failed to enqueue BLE telemetry sample: %s", exc)
+            return
 
         if self.db is None:
             return

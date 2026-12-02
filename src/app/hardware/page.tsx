@@ -21,7 +21,16 @@ function HardwareDashboardContent() {
           <h1 className="text-lg font-semibold text-[var(--foreground)]">Hardware</h1>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+          <Link
+            href="/patterns"
+            aria-label="Patterns"
+            title="Patterns"
+            className="btn-ghost text-xs px-3 py-2"
+          >
+            <span aria-hidden="true">🧩</span>
+            <span className="hidden sm:inline">Patterns</span>
+          </Link>
           <Link href="/chat" className="btn-secondary text-xs px-3.5 py-2">
             💬 Chat
           </Link>

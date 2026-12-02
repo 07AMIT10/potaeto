@@ -7,6 +7,7 @@ import {
   CoreProvider,
   coreBaseUrl,
   DEFAULT_REMOTE_CORE_URL,
+  rememberPairedDeviceToken,
 } from '@/components/providers/CoreProvider';
 import { StorageStatus } from '@/components/storage/StorageStatus';
 import { ServerConnectionModal } from '@/components/chat/ServerConnectionModal';
@@ -51,7 +52,10 @@ export default function PairPage() {
       if (typeof response.json === 'function') {
         const data = await response.json().catch(() => null);
         if (data?.token && typeof window !== 'undefined') {
-          localStorage.setItem('potaeto_device_token', data.token);
+          // The pair request went to `baseUrl`, so scope the token to that
+          // server. Anything else would leak the bearer token on a later
+          // server switch.
+          rememberPairedDeviceToken(baseUrl, data.token);
         }
       }
       router.push('/chat');

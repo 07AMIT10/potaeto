@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Request
@@ -12,6 +14,8 @@ from pydantic import BaseModel
 
 from app.db.repositories.base import fetch_one
 from app.hardware.unified_bridge import get_unified_bridge
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/v1", tags=["health"])
 
@@ -46,6 +50,52 @@ def _hardware_check() -> dict[str, Any]:
     if last_telemetry_at is not None:
         age = round(max(0.0, time.time() - last_telemetry_at), 1)
     return {"connected": connected, "last_telemetry_age_s": age}
+
+
+def _db_size_mb(path: str | Path | None) -> float:
+    """On-disk size of a SQLite store, including its write-ahead log.
+
+    WAL frames still count as stored rows until a checkpoint folds them into
+    the main file, so a size read from the main file alone under-reports a
+    busy writer. The shared-memory index (``-shm``) is a transient bitmap and
+    is skipped.
+    """
+    if path is None:
+        return 0.0
+    db_path = Path(path)
+    total = 0
+    for candidate in (db_path, Path(f"{db_path}-wal")):
+        try:
+            total += candidate.stat().st_size
+        except OSError:
+            continue
+    return round(total / (1024 * 1024), 2)
+
+
+def _telemetry_check(request: Request) -> dict[str, Any]:
+    """Report writer backpressure and store size without opening the store.
+
+    The writer owns the only long-lived telemetry connection; a health probe
+    that opened its own writer handle would contend for the same locks the
+    history readers avoid. ``stats()`` is a cheap in-memory snapshot. This is a
+    public endpoint, so only counters and sizes leave the process; absolute
+    store paths stay private.
+    """
+    state = request.app.state
+    stats: dict[str, Any] = {}
+    writer = getattr(state, "telemetry_writer", None)
+    if writer is not None:
+        try:
+            stats = writer.stats()
+        except Exception:  # health must not 500 because stats hiccuped
+            logger.exception("health: telemetry writer stats failed")
+    db_path = getattr(state, "telemetry_db_path", None)
+    return {
+        "queue_depth": int(stats.get("queue_depth", 0)),
+        "dropped": int(stats.get("dropped", 0)),
+        "written": int(stats.get("written", 0)),
+        "db_size_mb": _db_size_mb(db_path),
+    }
 
 
 @router.get("/live", response_model=LiveResponse)
@@ -97,6 +147,10 @@ def health(request: Request, deep: bool = False) -> HealthResponse | JSONRespons
 
     checks = {
         "hardware": hardware,
+        "telemetry": _telemetry_check(request),
+        "host_db_size_mb": _db_size_mb(
+            getattr(request.app.state, "host_db_path", None)
+        ),
         "telegram": "configured" if settings.telegram.enabled else "disabled",
         "scheduler": "running"
         if request.app.state.job_runner is not None

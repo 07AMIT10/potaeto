@@ -4,12 +4,52 @@ import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 
 load_dotenv()
 
 DEFAULT_DB_PATH = "data/potaeto.db"
+
+
+def _valid_timezone(name: str | None) -> str | None:
+    """Return ``name`` when it is an IANA zone, else ``None``."""
+    candidate = (name or "").strip()
+    if not candidate:
+        return None
+    try:
+        ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, ValueError):
+        return None
+    return candidate
+
+
+def _system_timezone() -> str:
+    """Best-effort IANA name for the host's local zone.
+
+    ``TZ`` wins, then ``/etc/timezone``, then the ``/etc/localtime`` symlink.
+    A container with none of these gets UTC rather than a fixed-offset tzinfo
+    that cannot be stored as a ZoneInfo name.
+    """
+    candidates = [os.environ.get("TZ")]
+    try:
+        candidates.append(Path("/etc/timezone").read_text().strip())
+    except OSError:
+        pass
+    try:
+        target = Path("/etc/localtime").resolve()
+        parts = target.parts
+        if "zoneinfo" in parts:
+            index = parts.index("zoneinfo")
+            candidates.append("/".join(parts[index + 1 :]))
+    except (OSError, ValueError):
+        pass
+    for candidate in candidates:
+        validated = _valid_timezone(candidate)
+        if validated:
+            return validated
+    return "UTC"
 
 
 @dataclass(frozen=True)
@@ -52,6 +92,14 @@ class Settings:
     """Runtime settings for the core API."""
 
     db_path: str | Path = DEFAULT_DB_PATH
+    #: Sensor-frame and rollup store. Empty resolves to ``telemetry.db`` next to
+    #: the core database; the writer and the history readers share the path.
+    telemetry_db_path: str | Path = ""
+    #: Host-metrics store, resolved the same way as ``telemetry_db_path``.
+    host_db_path: str | Path = ""
+    #: Which history reader the API prefers: ``new`` (rollups) or ``legacy``
+    #: (``serial_events``). Kept here so one settings object describes a run.
+    telemetry_source: str = "new"
     version: str = "0.1.0"
     app_name: str = "Potaeto Core"
     model: str = ""
@@ -102,6 +150,16 @@ class Settings:
     #: Run the background job runner. Off by default so tests and one-off CLI
     #: commands never start a worker by accident.
     scheduler_enabled: bool = False
+    #: Insights awareness: the prompt summary, chat tools, proactive notes, and
+    #: the two scheduled detector jobs. Off by default; the feature reads the
+    #: telemetry sidecars and must be opted into.
+    awareness_enabled: bool = False
+    #: IANA zone used for "today", quiet hours, and local pattern times.
+    user_tz: str = field(default_factory=_system_timezone)
+    #: Cap on proactive notes per local day.
+    awareness_max_notes_per_day: int = 3
+    #: ``HH:MM-HH:MM`` local quiet window; equal endpoints disable it.
+    awareness_quiet_hours: str = "22:00-08:00"
     #: Register the offline provider used by ``scripts/smoke.sh``. This is a
     #: test-only switch and must stay unset in production.
     smoke_provider: bool = False
@@ -126,6 +184,9 @@ def get_settings() -> Settings:
     """Load core settings from the environment."""
     return Settings(
         db_path=_env_str("POTAETO_DB_PATH", default=DEFAULT_DB_PATH),
+        telemetry_db_path=_env_str("POTAETO_TELEMETRY_DB_PATH"),
+        host_db_path=_env_str("POTAETO_HOST_DB_PATH"),
+        telemetry_source=_env_str("POTAETO_TELEMETRY_SOURCE", default="new").lower(),
         model=_env_str("POTAETO_MODEL"),
         provider=_env_str("POTAETO_PROVIDER"),
         max_output_tokens=_env_positive_int("POTAETO_MAX_OUTPUT_TOKENS", 4096),
@@ -153,6 +214,12 @@ def get_settings() -> Settings:
             ],
         ),
         scheduler_enabled=_env_bool("POTAETO_SCHEDULER_ENABLED"),
+        awareness_enabled=_env_bool("POTAETO_AWARENESS_ENABLED"),
+        user_tz=_valid_timezone(_env_str("POTAETO_USER_TZ")) or _system_timezone(),
+        awareness_max_notes_per_day=_env_int("POTAETO_AWARENESS_MAX_NOTES_PER_DAY", 3),
+        awareness_quiet_hours=_env_str(
+            "POTAETO_AWARENESS_QUIET_HOURS", default="22:00-08:00"
+        ),
         smoke_provider=_env_bool("POTAETO_SMOKE_PROVIDER"),
         rate_limit_pair_per_min=_env_int("RATE_LIMIT_PAIR_PER_MIN", 10),
         rate_limit_chat_per_min=_env_int("RATE_LIMIT_CHAT_PER_MIN", 30),

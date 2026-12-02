@@ -32,6 +32,109 @@ export function coreBaseUrl(value?: string): string {
   return resolveCoreBaseUrl(value);
 }
 
+const DEVICE_TOKEN_STORAGE_KEY = 'potaeto_device_token';
+const DEVICE_TOKENS_STORAGE_KEY = 'potaeto_device_tokens';
+const CORE_URL_STORAGE_KEY = 'potaeto_core_url';
+
+/**
+ * Stable key for a server's device token.
+ *
+ * Auth cookies are scoped to the server that issued them, so a bearer token
+ * must never leak across servers. Trimming and dropping trailing slashes keeps
+ * `https://core.example/` and `https://core.example` on the same key; the
+ * empty string is the stable key for same-origin (relative `/v1/*`) requests.
+ */
+export function normalizeServerUrl(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+function readDeviceTokenMap(): Record<string, string> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(DEVICE_TOKENS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const tokens: Record<string, string> = {};
+    for (const [url, token] of Object.entries(parsed)) {
+      if (typeof token === 'string' && token) {
+        tokens[normalizeServerUrl(url)] = token;
+      }
+    }
+    return tokens;
+  } catch {
+    return {};
+  }
+}
+
+function writeDeviceTokenMap(tokens: Record<string, string>): void {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.setItem(DEVICE_TOKENS_STORAGE_KEY, JSON.stringify(tokens));
+  } catch {
+    // Storage access restricted
+  }
+}
+
+/** The token paired with a specific server, or null if this device never was. */
+export function getDeviceTokenForServer(serverUrl: string): string | null {
+  return readDeviceTokenMap()[normalizeServerUrl(serverUrl)] ?? null;
+}
+
+/** Remember a token for one server without touching any other server's token. */
+export function storeDeviceTokenForServer(serverUrl: string, token: string): void {
+  if (!token) return;
+  const tokens = readDeviceTokenMap();
+  tokens[normalizeServerUrl(serverUrl)] = token;
+  writeDeviceTokenMap(tokens);
+}
+
+/**
+ * Persist a freshly paired token globally (CoreClient reads it per request)
+ * and under the server that issued it, so switching servers can swap it.
+ */
+export function rememberPairedDeviceToken(serverUrl: string, token: string): void {
+  if (typeof window !== 'undefined') {
+    try {
+      localStorage.setItem(DEVICE_TOKEN_STORAGE_KEY, token);
+    } catch {
+      // Storage access restricted
+    }
+  }
+  storeDeviceTokenForServer(serverUrl, token);
+}
+
+function applyServerSelection(newUrl: string, currentServerUrl: string): void {
+  const nextUrl = normalizeServerUrl(newUrl);
+  if (typeof window === 'undefined') return;
+  try {
+    const tokens = readDeviceTokenMap();
+    const currentToken = localStorage.getItem(DEVICE_TOKEN_STORAGE_KEY);
+    if (currentToken) {
+      tokens[normalizeServerUrl(currentServerUrl)] = currentToken;
+    }
+
+    // Swap the global token before persisting the new URL: CoreClient attaches
+    // whichever token is global at request time, so the target server must
+    // only ever see the token it issued (or none at all).
+    const nextToken = tokens[nextUrl];
+    if (nextToken) {
+      localStorage.setItem(DEVICE_TOKEN_STORAGE_KEY, nextToken);
+    } else {
+      localStorage.removeItem(DEVICE_TOKEN_STORAGE_KEY);
+    }
+
+    writeDeviceTokenMap(tokens);
+    if (nextUrl) {
+      localStorage.setItem(CORE_URL_STORAGE_KEY, nextUrl);
+    } else {
+      localStorage.removeItem(CORE_URL_STORAGE_KEY);
+    }
+  } catch {
+    // Storage access restricted
+  }
+}
+
 export interface CoreContextValue {
   client: CoreClient;
   db: LocalDb;
@@ -110,22 +213,11 @@ export function CoreProvider({ children }: { children: ReactNode }) {
   }, [client, db, sync]);
 
   const setServerUrl = useCallback(async (newUrl: string) => {
-    const trimmed = newUrl.trim().replace(/\/+$/, '');
-    if (typeof window !== 'undefined') {
-      try {
-        if (trimmed) {
-          localStorage.setItem('potaeto_core_url', trimmed);
-        } else {
-          localStorage.removeItem('potaeto_core_url');
-        }
-      } catch {
-        // Storage access restricted
-      }
-    }
+    applyServerSelection(newUrl, serverUrl);
     const resolved = coreBaseUrl();
     client.setBaseUrl?.(resolved);
     setServerUrlState(resolved);
-  }, [client]);
+  }, [client, serverUrl]);
 
   useEffect(() => {
     void boot();
@@ -190,18 +282,7 @@ const DEFAULT_FALLBACK_CORE: CoreContextValue = {
   boot: async () => {},
   serverUrl: coreBaseUrl(),
   setServerUrl: async (newUrl: string) => {
-    if (typeof window !== 'undefined') {
-      try {
-        const trimmed = newUrl.trim().replace(/\/+$/, '');
-        if (trimmed) {
-          localStorage.setItem('potaeto_core_url', trimmed);
-        } else {
-          localStorage.removeItem('potaeto_core_url');
-        }
-      } catch {
-        // Storage access restricted
-      }
-    }
+    applyServerSelection(newUrl, coreBaseUrl());
   },
 };
 

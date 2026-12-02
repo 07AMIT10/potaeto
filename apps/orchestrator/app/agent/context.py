@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import logging
 import sqlite3
-from typing import Any
+from pathlib import Path
+from typing import Any, cast
 
 from app.agent.prompts import build_system_prompt
+from app.config import Settings
 from app.db.repositories.base import fetch_one
 from app.db.repositories.entities import EntityRepo
 from app.db.repositories.messages import MessageRepo
 from app.memory.service import MemoryService
-from app.providers.base import TextMessage
+from app.providers.base import Role, TextMessage
 
 DEFAULT_TOKEN_BUDGET = 8_000
 TOKEN_BUDGET = DEFAULT_TOKEN_BUDGET  # backwards-compatible module alias
@@ -71,6 +73,10 @@ class ContextBuilder:
         token_budget: int = DEFAULT_TOKEN_BUDGET,
         max_context_tokens: int | None = None,
         memory_scope: str = "global",
+        settings: Settings | None = None,
+        telemetry_db_path: str | Path | None = None,
+        host_db_path: str | Path | None = None,
+        awareness_enabled: bool | None = None,
     ) -> None:
         if isinstance(conn, int):
             token_budget = conn
@@ -82,6 +88,22 @@ class ContextBuilder:
         self.max_context_tokens = token_budget
         self.CHAR_BUDGET = token_budget * 4  # chars/4 token estimate
         self.memory_scope = memory_scope
+        # One source of truth for the awareness block: the app's Settings and
+        # the exact sidecar paths its lifespan opened. Tests and callers may
+        # pass explicit paths without constructing a full Settings object.
+        self.settings = settings
+        if telemetry_db_path is None and settings is not None:
+            telemetry_db_path = settings.telemetry_db_path or None
+        if host_db_path is None and settings is not None:
+            host_db_path = settings.host_db_path or None
+        self.telemetry_db_path = telemetry_db_path or None
+        self.host_db_path = host_db_path or None
+        self.awareness_enabled = (
+            bool(settings.awareness_enabled)
+            if awareness_enabled is None and settings is not None
+            else bool(awareness_enabled)
+        )
+        self.awareness_timezone = settings.user_tz if settings is not None else "UTC"
         # Larger models get more history and memory nodes, within sane caps.
         self.max_messages = min(
             MAX_MESSAGES_CAP, max(MIN_MESSAGES, token_budget // 1200)
@@ -121,6 +143,7 @@ class ContextBuilder:
             tools_enabled=tools_enabled,
             voice_mode=voice_mode,
             tool_names=tool_names,
+            awareness_summary=self._awareness_summary(),
         )
 
         existing_summary = self._summary(conversation_id) if self.conn else None
@@ -289,12 +312,12 @@ class ContextBuilder:
             # guard) must never be replayed as context.
             if message.role == "assistant" and not (message.content or "").strip():
                 continue
-            history.append(
-                TextMessage(
-                    role=message.role if message.role in _ROLE_WHITELIST else "user",
-                    content=message.content,
-                )
+            role: Role = (
+                cast(Role, message.role)
+                if message.role in _ROLE_WHITELIST
+                else "user"
             )
+            history.append(TextMessage(role=role, content=message.content))
         return history
 
     def _summary(self, conversation_id: str) -> str | None:
@@ -309,6 +332,36 @@ class ContextBuilder:
             return None
         summary = (row["summary"] or "").strip()
         return summary or None
+
+    def _awareness_summary(self) -> str:
+        """Build the compact awareness block, never failing a chat turn.
+
+        Awareness is opt-in: with the flag off (the default) this returns an
+        empty string without touching the telemetry sidecars. The enable flag,
+        timezone, and sidecar paths come from the app Settings passed to the
+        builder, so the prompt and its tools read the same stores. Any failure
+        in a corrupt store or the builder is logged at debug and treated as
+        "no summary".
+        """
+        if self.conn is None or not self.awareness_enabled:
+            return ""
+        try:
+            from app.patterns.context import (
+                build_awareness_context,
+                build_prompt_summary,
+            )
+
+            context = build_awareness_context(
+                self.conn,
+                telemetry_db_path=self.telemetry_db_path,
+                host_db_path=self.host_db_path,
+                window_hours=24,
+                timezone=self.awareness_timezone,
+            )
+            return build_prompt_summary(context)
+        except Exception:
+            logger.debug("awareness summary unavailable", exc_info=True)
+            return ""
 
     def _apply_budget(
         self,

@@ -23,9 +23,11 @@ import typing
 from collections.abc import AsyncIterator, Callable
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
 from app.agent.context import DEFAULT_TOKEN_BUDGET, ContextBuilder
+from app.config import Settings
 from app.db.repositories.approvals import ApprovalRepo
 from app.db.repositories.base import transaction
 from app.db.repositories.conversations import ConversationRepo
@@ -366,9 +368,11 @@ def _classify_result(result: Any) -> tuple[Any, str, str | None]:
     status, error_code = classify_tool_result(result)
     if status != "failed":
         return result, status, None
-    if isinstance(result, dict):
-        if not result.get("error"):
-            result = {**result, "error": _failure_detail(result, error_code or "failed")}
+    if isinstance(result, dict) and not result.get("error"):
+        result = {
+            **result,
+            "error": _failure_detail(result, error_code or "failed"),
+        }
     return result, status, error_code
 
 
@@ -391,6 +395,9 @@ class AgentLoop:
         approval_repo: ApprovalRepo | None = None,
         task_engine: Any = None,
         include_movement: bool = False,
+        settings: Settings | None = None,
+        telemetry_db_path: str | Path | None = None,
+        host_db_path: str | Path | None = None,
     ) -> None:
         self.db = db
         self.provider = provider
@@ -403,6 +410,11 @@ class AgentLoop:
         self.memory_scope = memory_scope
         self.task_engine = task_engine
         self.include_movement = include_movement
+        # Awareness config is shared by the lazy tool registry and the context
+        # builder, so the prompt and tools never resolve different stores.
+        self.settings = settings
+        self.telemetry_db_path = telemetry_db_path
+        self.host_db_path = host_db_path
         if isinstance(tools, ToolRegistry):
             self.registry = tools
             if self.registry.approval_repo is None:
@@ -413,11 +425,24 @@ class AgentLoop:
                 # The factory imports this module, so the reuse must be lazy.
                 from app.agent.factory import build_tool_registry
 
+                awareness_on = bool(
+                    self.settings is not None
+                    and self.settings.awareness_enabled
+                )
                 self.registry = build_tool_registry(
                     db,
                     memory_scope=self.memory_scope,
                     task_engine=self.task_engine,
                     include_movement=self.include_movement,
+                    telemetry_db_path=(
+                        self.telemetry_db_path if awareness_on else None
+                    ),
+                    host_db_path=self.host_db_path if awareness_on else None,
+                    awareness_timezone=(
+                        self.settings.user_tz
+                        if self.settings is not None
+                        else "UTC"
+                    ),
                 )
                 # Keep an injected approval repo authoritative (tests and hosts
                 # may supply their own); otherwise the factory's repo stands.
@@ -651,6 +676,9 @@ class AgentLoop:
             self.db,
             token_budget=self.context_budget or DEFAULT_TOKEN_BUDGET,
             memory_scope=self.memory_scope,
+            settings=self.settings,
+            telemetry_db_path=self.telemetry_db_path,
+            host_db_path=self.host_db_path,
         ).build(
             user_id,
             entity_id,

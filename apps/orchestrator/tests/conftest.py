@@ -28,8 +28,16 @@ def client(api_db):
     from app.scheduler.runner import Scheduler
 
     # Local dev runs over plain http://localhost, so the test client opts out of
-    # the Secure cookie (the production default is True).
-    app = create_app(Settings(db_path=":memory:", cookie_secure=False))
+    # the Secure cookie (the production default is True). History reads pin the
+    # legacy serial_events source: these tests seed that table, while the rollup
+    # reader has its own tests against a populated telemetry store.
+    app = create_app(
+        Settings(
+            db_path=":memory:",
+            cookie_secure=False,
+            telemetry_source="legacy",
+        )
+    )
     # Share the migrated in-memory DB with the `paired_device` fixture.
     app.state.db.close()
     app.state.db = api_db

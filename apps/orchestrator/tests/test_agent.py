@@ -689,6 +689,28 @@ def test_factory_uses_catalog_context_length_and_settings(db):
     assert fallback.context_budget == 8000
 
 
+def test_factory_threads_awareness_settings_and_paths(db, tmp_path):
+    from app.agent.factory import build_agent_loop
+    from app.config import Settings
+    from app.providers.registry import ProviderChoice
+
+    settings = Settings(
+        telemetry_db_path=tmp_path / "telemetry.db",
+        host_db_path=tmp_path / "host.db",
+        awareness_enabled=True,
+        user_tz="Asia/Kolkata",
+    )
+
+    loop = build_agent_loop(
+        db, [ProviderChoice(CaptureProvider())], "m", settings=settings
+    )
+
+    assert loop.settings is settings
+    assert loop.telemetry_db_path == tmp_path / "telemetry.db"
+    assert loop.host_db_path == tmp_path / "host.db"
+    assert "awareness_context" in loop.tools
+
+
 # ── turn queue ─────────────────────────────────────────────────────────
 
 
