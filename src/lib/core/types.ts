@@ -626,3 +626,24 @@ export interface AwarenessContext {
   generatedAt: string | null;
 }
 
+/**
+ * Server-side awareness capabilities from `GET /v1/awareness/config`.
+ *
+ * The Patterns page reads this first so an older core (no Insights routes) or
+ * a server with the feature switched off can explain itself without calling
+ * the catalogue endpoints. It carries no filesystem paths or credentials.
+ */
+export interface AwarenessConfig {
+  enabled: boolean;
+  /** IANA zone used for "today", quiet hours, and local pattern times. */
+  timezone: string;
+  maxNotesPerDay: number;
+  /** `HH:MM-HH:MM` local window; equal endpoints mean no quiet hours. */
+  quietHours: string;
+  /** Which history reader the server prefers (`new` rollups or `legacy`). */
+  telemetrySource: string;
+  /** False when the telemetry stores are not configured on this server. */
+  patternsAvailable: boolean;
+  version: string;
+}
+

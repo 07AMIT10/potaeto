@@ -532,6 +532,70 @@ def test_routes_require_a_paired_device(client):
     assert client.get("/v1/patterns").status_code == 401
     assert client.get("/v1/patterns/candidates").status_code == 401
     assert client.get("/v1/episodes").status_code == 401
+    assert client.get("/v1/awareness/config").status_code == 401
+
+
+def test_awareness_config_reports_enabled_settings(
+    client, auth_headers, tmp_path
+):
+    from app.config import Settings
+
+    client.app.state.settings = Settings(
+        awareness_enabled=True,
+        user_tz="Europe/Berlin",
+        awareness_max_notes_per_day=5,
+        awareness_quiet_hours="23:00-07:00",
+        telemetry_source="legacy",
+        version="9.9.9",
+    )
+    client.app.state.telemetry_db_path = tmp_path / "telemetry.db"
+
+    response = client.get("/v1/awareness/config", headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "enabled": True,
+        "timezone": "Europe/Berlin",
+        "max_notes_per_day": 5,
+        "quiet_hours": "23:00-07:00",
+        "telemetry_source": "legacy",
+        "patterns_available": True,
+        "version": "9.9.9",
+    }
+
+
+def test_awareness_config_reports_disabled_values(client, auth_headers):
+    from app.config import Settings
+
+    client.app.state.settings = Settings(
+        awareness_enabled=False,
+        user_tz="UTC",
+        awareness_max_notes_per_day=1,
+        awareness_quiet_hours="22:00-08:00",
+        telemetry_source="new",
+        version="0.1.0",
+    )
+
+    body = client.get("/v1/awareness/config", headers=auth_headers).json()
+
+    assert body["enabled"] is False
+    assert body["timezone"] == "UTC"
+    assert body["max_notes_per_day"] == 1
+    assert body["quiet_hours"] == "22:00-08:00"
+    assert body["telemetry_source"] == "new"
+    assert body["version"] == "0.1.0"
+
+
+def test_awareness_config_without_telemetry_path(client, auth_headers):
+    from app.config import Settings
+
+    client.app.state.settings = Settings(awareness_enabled=True)
+    client.app.state.telemetry_db_path = None
+
+    response = client.get("/v1/awareness/config", headers=auth_headers)
+
+    assert response.status_code == 200
+    assert response.json()["patterns_available"] is False
 
 
 def test_admin_run_rejects_wrong_secret(client, auth_headers, monkeypatch):

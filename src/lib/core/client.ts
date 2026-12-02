@@ -13,6 +13,7 @@ import type {
   ActiveTaskItem,
   AgentEvent,
   ApprovalRequest,
+  AwarenessConfig,
   AwarenessContext,
   CandidateStrength,
   CatalogModel,
@@ -201,6 +202,15 @@ interface WireAwarenessContext {
   alerts?: WireAlert[];
   data_quality?: Record<string, unknown> | null;
   generated_at?: string | null;
+}
+interface WireAwarenessConfig {
+  enabled?: boolean | null;
+  timezone?: string | null;
+  max_notes_per_day?: number | null;
+  quiet_hours?: string | null;
+  telemetry_source?: string | null;
+  patterns_available?: boolean | null;
+  version?: string | null;
 }
 interface WireSwarmStatus {
   host_concurrency?: {
@@ -496,6 +506,18 @@ function normalizeAwarenessContext(wire: WireAwarenessContext): AwarenessContext
   };
 }
 
+function normalizeAwarenessConfig(wire: WireAwarenessConfig): AwarenessConfig {
+  return {
+    enabled: wire.enabled ?? false,
+    timezone: wire.timezone ?? 'UTC',
+    maxNotesPerDay: wire.max_notes_per_day ?? 0,
+    quietHours: wire.quiet_hours ?? '',
+    telemetrySource: wire.telemetry_source ?? '',
+    patternsAvailable: wire.patterns_available ?? false,
+    version: wire.version ?? '',
+  };
+}
+
 export class CoreClient {
   private baseUrl: string;
 
@@ -739,6 +761,18 @@ export class CoreClient {
       `/v1/awareness/context${suffix}`,
     );
     return normalizeAwarenessContext(wire);
+  }
+
+  /**
+   * Fetch the server's Insights capabilities before loading the catalogue.
+   *
+   * A 404 `CoreError` means the server predates the awareness endpoints; the
+   * Patterns page uses it to show an "unavailable" state rather than failing
+   * through the pattern list, candidates, and episodes requests.
+   */
+  async getAwarenessConfig(): Promise<AwarenessConfig> {
+    const wire = await this.requestJson<WireAwarenessConfig>('/v1/awareness/config');
+    return normalizeAwarenessConfig(wire);
   }
 
   /**

@@ -7,7 +7,9 @@ import { CandidateCard } from '@/components/patterns/CandidateCard';
 import { EpisodeRow } from '@/components/patterns/EpisodeRow';
 import { PatternCard } from '@/components/patterns/PatternCard';
 import { PatternDetail } from '@/components/patterns/PatternDetail';
+import { CoreError } from '@/lib/core/client';
 import type {
+  AwarenessConfig,
   EpisodeInfo,
   PatternCandidate,
   PatternDetail as PatternDetailData,
@@ -77,6 +79,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : 'Something went wrong';
 }
 
+/** `22:00-08:00` reads better as `22:00–08:00` in the subtitle. */
+function quietHoursLabel(quietHours: string): string {
+  const trimmed = quietHours.trim();
+  return trimmed ? `quiet ${trimmed.replace('-', '–')}` : 'quiet hours off';
+}
+
+function awarenessSubtitle(config: AwarenessConfig): string {
+  const notes = `${config.maxNotesPerDay} ${config.maxNotesPerDay === 1 ? 'note' : 'notes'}/day`;
+  return `Awareness on · ${config.timezone} · ${notes} · ${quietHoursLabel(config.quietHours)}`;
+}
+
 function scopeMatches(scope: string, filter: Filter): boolean {
   if (filter === 'room') return scope === 'room';
   if (filter === 'system') return scope === 'system' || scope === 'host';
@@ -89,6 +102,9 @@ export function PatternsPageContent() {
   const [candidates, setCandidates] = useState<PatternCandidate[]>([]);
   const [patterns, setPatterns] = useState<PatternInfo[]>([]);
   const [episodes, setEpisodes] = useState<EpisodeInfo[]>([]);
+  const [config, setConfig] = useState<AwarenessConfig | null>(null);
+  const [configUnavailable, setConfigUnavailable] = useState(false);
+  const [configDisabled, setConfigDisabled] = useState(false);
   const [loadedAt, setLoadedAt] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -108,6 +124,38 @@ export function PatternsPageContent() {
   const loadedAtRef = useRef<number | null>(null);
 
   const load = useCallback(async () => {
+    setConfigUnavailable(false);
+    setConfigDisabled(false);
+    setError(null);
+
+    // Check server capabilities before touching the catalogue. An older core
+    // has no /v1/awareness/config route, so a 404 becomes a clear explanation
+    // instead of three failing pattern requests.
+    let serverConfig: AwarenessConfig | null = null;
+    try {
+      serverConfig = await client.getAwarenessConfig();
+      setConfig(serverConfig);
+    } catch (err) {
+      if (err instanceof CoreError && (err.status === 404 || err.status === 405)) {
+        setConfig(null);
+        setConfigUnavailable(true);
+        setStaleNote(null);
+        setLoading(false);
+        setRefreshing(false);
+        return;
+      }
+      // A network failure leaves capability unknown; fall through to the
+      // existing loader so cached lists and the offline note still work.
+    }
+
+    if (serverConfig && !serverConfig.enabled) {
+      setConfigDisabled(true);
+      setStaleNote(null);
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+
     if (!hasDataRef.current) {
       const cached = readCache();
       if (cached) {
@@ -122,7 +170,6 @@ export function PatternsPageContent() {
       }
     }
     if (hasDataRef.current) setRefreshing(true);
-    setError(null);
     try {
       const [nextCandidates, nextPatterns, nextEpisodes] = await Promise.all([
         client.getCandidates(),
@@ -345,8 +392,10 @@ export function PatternsPageContent() {
   const showEpisodes = showKnown;
 
   const settled = (!loading || loadedAt !== null) && !(error !== null && loadedAt === null);
+  const blocked = configUnavailable || configDisabled;
   const completelyEmpty =
     settled &&
+    !blocked &&
     !error &&
     candidates.length === 0 &&
     known.length === 0 &&
@@ -409,6 +458,61 @@ export function PatternsPageContent() {
         </button>
       </header>
 
+      {config?.enabled && (
+        <p className="mb-4 text-xs text-[var(--muted)]" data-testid="awareness-subtitle">
+          {awarenessSubtitle(config)}
+        </p>
+      )}
+
+      {configUnavailable && (
+        <div
+          className="card p-6 space-y-3 text-center"
+          data-testid="patterns-unavailable"
+          role="status"
+        >
+          <p className="text-2xl" aria-hidden>
+            🛰️
+          </p>
+          <p className="text-sm font-semibold text-[var(--foreground)]">
+            Insights isn&apos;t available on this server.
+          </p>
+          <p className="text-xs text-[var(--muted)]">
+            This server doesn&apos;t expose the Insights API. Point Potaeto at a newer server to see
+            patterns here.
+          </p>
+          <p className="text-xs text-[var(--muted)]">
+            Server settings live in Chat → ⋯ → Server.
+          </p>
+          <Link href="/chat" className="btn-primary text-xs px-4 py-2 inline-block">
+            Go to Chat
+          </Link>
+        </div>
+      )}
+
+      {configDisabled && (
+        <div
+          className="card p-6 space-y-3 text-center"
+          data-testid="patterns-disabled"
+          role="status"
+        >
+          <p className="text-2xl" aria-hidden>
+            💤
+          </p>
+          <p className="text-sm font-semibold text-[var(--foreground)]">
+            Insights is disabled on this server.
+          </p>
+          <p className="text-xs text-[var(--muted)]">
+            Awareness is switched off, so this server isn&apos;t collecting patterns. Turn it on in
+            the server configuration to use this page.
+          </p>
+          <Link href="/chat" className="btn-primary text-xs px-4 py-2 inline-block">
+            Go to Chat
+          </Link>
+        </div>
+      )}
+
+      {!blocked && (
+        <>
       <div
         className="flex flex-wrap items-center gap-1.5 p-1 mb-4 rounded-xl bg-potato-100/50 dark:bg-potato-900/20 border border-[var(--card-border)]"
         role="group"
@@ -690,6 +794,8 @@ export function PatternsPageContent() {
       <footer className="mt-12 text-center py-4 text-xs text-[var(--muted)] border-t border-[var(--card-border)]">
         Patterns are observations, not rules — Potaeto never acts on them without asking.
       </footer>
+        </>
+      )}
     </main>
   );
 }

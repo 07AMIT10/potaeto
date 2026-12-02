@@ -205,4 +205,31 @@ describe('CoreClient patterns', () => {
     expect(context.alerts[0]).toMatchObject({ field: 'temperature', message: 'hot' });
     expect('data_quality' in context).toBe(false);
   });
+
+  it('fetches the awareness config and camelCases its fields', async () => {
+    const fetch = mockFetch({
+      enabled: true,
+      timezone: 'Europe/Berlin',
+      max_notes_per_day: 4,
+      quiet_hours: '22:00-08:00',
+      telemetry_source: 'new',
+      patterns_available: true,
+      version: '1.2.3',
+    });
+    vi.stubGlobal('fetch', fetch);
+    const client = new CoreClient({ baseUrl: '' });
+    const config = await client.getAwarenessConfig();
+
+    expect(fetch.mock.calls[0][0]).toBe('/v1/awareness/config');
+    expect(config).toEqual({
+      enabled: true,
+      timezone: 'Europe/Berlin',
+      maxNotesPerDay: 4,
+      quietHours: '22:00-08:00',
+      telemetrySource: 'new',
+      patternsAvailable: true,
+      version: '1.2.3',
+    });
+    expect('max_notes_per_day' in config).toBe(false);
+  });
 });

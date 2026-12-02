@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from app.api.admin import require_admin
 from app.auth.dependencies import AuthContext, get_db, require_device
+from app.config import get_settings
 from app.db.repositories.patterns import Episode, Pattern
 from app.patterns.service import (
     DetectionBusy,
@@ -159,6 +160,23 @@ class AwarenessContext(BaseModel):
     alerts: list[dict[str, Any]]
     data_quality: dict[str, Any]
     generated_at: str
+
+
+class AwarenessConfigResponse(BaseModel):
+    """Server capabilities the phone checks before loading Patterns.
+
+    This is deliberately a small, non-sensitive snapshot: it tells the client
+    whether Insights is enabled and whether the telemetry stores exist, without
+    exposing filesystem paths, credentials, or model configuration.
+    """
+
+    enabled: bool
+    timezone: str
+    max_notes_per_day: int
+    quiet_hours: str
+    telemetry_source: str
+    patterns_available: bool
+    version: str
 
 
 class RunDetectionResponse(BaseModel):
@@ -502,6 +520,32 @@ def list_episodes(
     )
 
 
+@router.get("/v1/awareness/config", response_model=AwarenessConfigResponse)
+def awareness_config(
+    ctx: DeviceDep,
+    request: Request,
+) -> AwarenessConfigResponse:
+    """Report whether Insights is usable on this server.
+
+    The phone calls this before any catalogue route so an older production
+    core (no Insights endpoints) or a server with the feature switched off
+    gets a clear message instead of a cascade of 404s.
+    """
+    del ctx
+    state = request.app.state
+    settings = getattr(state, "settings", None) or get_settings()
+    return AwarenessConfigResponse(
+        enabled=settings.awareness_enabled,
+        timezone=settings.user_tz,
+        max_notes_per_day=settings.awareness_max_notes_per_day,
+        quiet_hours=settings.awareness_quiet_hours,
+        telemetry_source=settings.telemetry_source,
+        patterns_available=getattr(state, "telemetry_db_path", None)
+        is not None,
+        version=settings.version,
+    )
+
+
 @router.get("/v1/awareness/context", response_model=AwarenessContext)
 def awareness_context(
     ctx: DeviceDep,
@@ -545,6 +589,7 @@ def run_awareness(
 
 
 __all__ = [
+    "AwarenessConfigResponse",
     "AwarenessContext",
     "CandidateList",
     "EpisodeInfo",

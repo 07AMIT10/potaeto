@@ -1,10 +1,12 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { EpisodeInfo, PatternCandidate, PatternInfo } from '@/lib/core/types';
+import { CoreError } from '@/lib/core/client';
+import type { AwarenessConfig, EpisodeInfo, PatternCandidate, PatternInfo } from '@/lib/core/types';
 import { PatternsPageContent } from '@/app/patterns/page';
 
 const mocks = vi.hoisted(() => {
   const client = {
+    getAwarenessConfig: vi.fn(),
     getCandidates: vi.fn(),
     listPatterns: vi.fn(),
     getEpisodes: vi.fn(),
@@ -24,6 +26,16 @@ vi.mock('@/components/providers/CoreProvider', () => ({
 }));
 
 const CACHE_KEY = 'potaeto_patterns_cache';
+
+const enabledConfig: AwarenessConfig = {
+  enabled: true,
+  timezone: 'Europe/Berlin',
+  maxNotesPerDay: 3,
+  quietHours: '22:00-08:00',
+  telemetrySource: 'new',
+  patternsAvailable: true,
+  version: '0.1.0',
+};
 
 const candidate: PatternCandidate = {
   id: 'p1', name: null, scope: 'room', kind: 'light_step', status: 'candidate',
@@ -65,6 +77,7 @@ beforeEach(() => {
   window.localStorage.clear();
   for (const fn of Object.values(mocks.client)) fn.mockReset();
   mocks.core.online = true;
+  mocks.client.getAwarenessConfig.mockResolvedValue(enabledConfig);
   mocks.client.getCandidates.mockResolvedValue([]);
   mocks.client.listPatterns.mockResolvedValue([]);
   mocks.client.getEpisodes.mockResolvedValue([]);
@@ -274,5 +287,52 @@ describe('PatternsPage', () => {
 
     expect(await screen.findByTestId('patterns-offline-note')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'evening lights' })).toBeInTheDocument();
+  });
+
+  it('explains that Insights is unavailable on an older server', async () => {
+    mocks.client.getAwarenessConfig.mockRejectedValue(
+      new CoreError('GET /v1/awareness/config failed (404)', 404),
+    );
+
+    render(<PatternsPageContent />);
+
+    const card = await screen.findByTestId('patterns-unavailable');
+    expect(card).toHaveTextContent(/Insights isn't available on this server/i);
+    expect(within(card).getByRole('link', { name: /chat/i })).toHaveAttribute('href', '/chat');
+    expect(mocks.client.getCandidates).not.toHaveBeenCalled();
+    expect(mocks.client.listPatterns).not.toHaveBeenCalled();
+    expect(mocks.client.getEpisodes).not.toHaveBeenCalled();
+  });
+
+  it('explains that Insights is disabled without loading patterns', async () => {
+    mocks.client.getAwarenessConfig.mockResolvedValue({ ...enabledConfig, enabled: false });
+
+    render(<PatternsPageContent />);
+
+    expect(await screen.findByTestId('patterns-disabled')).toHaveTextContent(
+      /Insights is disabled on this server/i,
+    );
+    expect(mocks.client.getCandidates).not.toHaveBeenCalled();
+    expect(mocks.client.listPatterns).not.toHaveBeenCalled();
+    expect(mocks.client.getEpisodes).not.toHaveBeenCalled();
+  });
+
+  it('shows the awareness subtitle and loads patterns when enabled', async () => {
+    mocks.client.getAwarenessConfig.mockResolvedValue({
+      ...enabledConfig,
+      maxNotesPerDay: 4,
+    });
+    mocks.client.getCandidates.mockResolvedValue([candidate]);
+    mocks.client.listPatterns.mockResolvedValue([known]);
+    mocks.client.getEpisodes.mockResolvedValue([episode]);
+
+    render(<PatternsPageContent />);
+
+    expect(await screen.findByTestId('section-candidates')).toBeInTheDocument();
+    const subtitle = screen.getByTestId('awareness-subtitle');
+    expect(subtitle).toHaveTextContent(/Europe\/Berlin/);
+    expect(subtitle).toHaveTextContent(/4 notes\/day/);
+    expect(subtitle).toHaveTextContent(/quiet 22:00–08:00/);
+    expect(mocks.client.getAwarenessConfig).toHaveBeenCalledTimes(1);
   });
 });
