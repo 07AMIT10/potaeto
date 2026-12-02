@@ -20,6 +20,7 @@ function fillForm(code = 'a'.repeat(32), deviceName = 'phone') {
 }
 
 beforeEach(() => {
+  localStorage.clear();
   mocks.push.mockReset();
 });
 
@@ -45,6 +46,26 @@ describe('PairPage', () => {
     expect(JSON.parse(init.body)).toEqual({
       code: 'code-123',
       device_name: 'my phone',
+    });
+  });
+
+  it('stores the paired token under the current server URL', async () => {
+    localStorage.setItem('potaeto_core_url', 'https://test.example.com/');
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({ token: 'paired-token' }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<PairPage />);
+    fillForm();
+
+    await waitFor(() => expect(mocks.push).toHaveBeenCalledWith('/chat'));
+
+    expect(localStorage.getItem('potaeto_device_token')).toBe('paired-token');
+    expect(JSON.parse(localStorage.getItem('potaeto_device_tokens') ?? '{}')).toEqual({
+      'https://test.example.com': 'paired-token',
     });
   });
 

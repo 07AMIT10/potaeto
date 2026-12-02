@@ -61,11 +61,24 @@ function Probe() {
       >
         Change URL
       </button>
+      <button
+        data-testid="change-url-test"
+        onClick={() => setServerUrl('https://test.example.com/')}
+      >
+        Change to test URL
+      </button>
+      <button
+        data-testid="change-url-prod"
+        onClick={() => setServerUrl('https://prod.example.com')}
+      >
+        Change to prod URL
+      </button>
     </div>
   );
 }
 
 beforeEach(async () => {
+  localStorage.clear();
   mocks.getPrimaryAgent.mockReset();
   mocks.getConversation.mockReset();
   mocks.push.mockReset();
@@ -226,5 +239,83 @@ describe('CoreProvider', () => {
       expect(screen.getByTestId('server-url')).toHaveTextContent('https://custom.example.com:8080');
     });
     expect(localStorage.getItem('potaeto_core_url')).toBe('https://custom.example.com:8080');
+  });
+
+  it('saves the current token per server and restores it when switching back', async () => {
+    localStorage.setItem('potaeto_core_url', 'https://prod.example.com');
+    localStorage.setItem('potaeto_device_token', 'prod-token');
+    localStorage.setItem(
+      'potaeto_device_tokens',
+      JSON.stringify({ 'https://test.example.com': 'test-token' }),
+    );
+
+    mocks.getPrimaryAgent.mockResolvedValue(AGENT);
+    mocks.getConversation.mockResolvedValue({ id: 'c1', entityId: 'e_potaeto' });
+    mocks.push.mockResolvedValue([]);
+    mocks.sync.mockResolvedValue({ changes: [], nextSeq: 0, hasMore: false });
+
+    render(
+      <CoreProvider>
+        <Probe />
+      </CoreProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('booted')).toHaveTextContent('yes'));
+    expect(screen.getByTestId('server-url')).toHaveTextContent('https://prod.example.com');
+
+    // Switch to the test server: the prod token is saved under prod and the
+    // test token becomes the global one sent by CoreClient.
+    screen.getByTestId('change-url-test').click();
+    await waitFor(() =>
+      expect(screen.getByTestId('server-url')).toHaveTextContent('https://test.example.com'),
+    );
+    expect(localStorage.getItem('potaeto_device_token')).toBe('test-token');
+    expect(JSON.parse(localStorage.getItem('potaeto_device_tokens') ?? '{}')).toEqual({
+      'https://prod.example.com': 'prod-token',
+      'https://test.example.com': 'test-token',
+    });
+
+    // Switching back must restore the prod token instead of carrying the test
+    // token to production.
+    screen.getByTestId('change-url-prod').click();
+    await waitFor(() =>
+      expect(screen.getByTestId('server-url')).toHaveTextContent('https://prod.example.com'),
+    );
+    expect(localStorage.getItem('potaeto_device_token')).toBe('prod-token');
+
+    screen.getByTestId('change-url-test').click();
+    await waitFor(() =>
+      expect(screen.getByTestId('server-url')).toHaveTextContent('https://test.example.com'),
+    );
+    expect(localStorage.getItem('potaeto_device_token')).toBe('test-token');
+  });
+
+  it('clears the global token when the target server has no stored token', async () => {
+    localStorage.setItem('potaeto_core_url', 'https://prod.example.com');
+    localStorage.setItem('potaeto_device_token', 'prod-token');
+
+    mocks.getPrimaryAgent.mockResolvedValue(AGENT);
+    mocks.getConversation.mockResolvedValue({ id: 'c1', entityId: 'e_potaeto' });
+    mocks.push.mockResolvedValue([]);
+    mocks.sync.mockResolvedValue({ changes: [], nextSeq: 0, hasMore: false });
+
+    render(
+      <CoreProvider>
+        <Probe />
+      </CoreProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId('booted')).toHaveTextContent('yes'));
+    screen.getByTestId('change-url-test').click();
+
+    await waitFor(() =>
+      expect(screen.getByTestId('server-url')).toHaveTextContent('https://test.example.com'),
+    );
+
+    // The unpaired test server must not receive the prod bearer token.
+    expect(localStorage.getItem('potaeto_device_token')).toBeNull();
+    expect(JSON.parse(localStorage.getItem('potaeto_device_tokens') ?? '{}')).toEqual({
+      'https://prod.example.com': 'prod-token',
+    });
   });
 });
