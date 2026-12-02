@@ -12,7 +12,7 @@ use tauri::{
 };
 
 use crate::{
-    models::{AudioState, PlayRequest},
+    models::{AudioState, ConfigureArgs, OpenPlayerState, PlayRequest},
     Result,
 };
 
@@ -41,6 +41,15 @@ impl<R: Runtime> Audiobook<R> {
     /// Creates the player (if needed) and returns the current snapshot.
     pub fn initialize(&self) -> Result<AudioState> {
         self.call("initialize", serde_json::json!({}))
+    }
+
+    /// Installs (or clears) the background progress writer configuration.
+    ///
+    /// The arguments are forwarded exactly like `play`'s `PlayRequest`: serde
+    /// serializes the struct with `camelCase` keys and the Kotlin side parses
+    /// the whole payload into the same-shaped `@InvokeArg` class.
+    pub fn configure(&self, args: ConfigureArgs) -> Result<AudioState> {
+        self.call("configure", args)
     }
 
     /// Starts the foreground service, prepares the media item and plays it.
@@ -82,6 +91,11 @@ impl<R: Runtime> Audiobook<R> {
 
     pub fn dispose(&self) -> Result<()> {
         self.call("dispose", serde_json::json!({}))
+    }
+
+    /// Consumes the pending "open the player" request on the Kotlin side.
+    pub fn consume_open_player(&self) -> Result<OpenPlayerState> {
+        self.call("consumeOpenPlayer", serde_json::json!({}))
     }
 
     /// Registers a JS channel with the Kotlin plugin's listener map.

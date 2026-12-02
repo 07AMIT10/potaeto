@@ -92,6 +92,13 @@ def _complete(client, headers, session_id: str, ended_at: datetime, point_count:
     )
 
 
+def _set_rate_limits(client, **overrides) -> None:
+    """Point the test app's settings at tighter movement budgets."""
+    from dataclasses import replace
+
+    client.app.state.settings = replace(client.app.state.settings, **overrides)
+
+
 def _seed(db, session_id: str, *, started: datetime, kind="walk", status="recorded"):
     SessionRepo(db).create(
         "auth-user",
@@ -206,6 +213,7 @@ def test_create_is_idempotent_and_pending_is_hidden(client, auth_headers):
 
 
 def test_point_upload_is_idempotent(client, auth_headers):
+
     session_id = "act_points1"
     _create(client, auth_headers, id=session_id)
     points = _track(2)
@@ -220,6 +228,25 @@ def test_point_upload_is_idempotent(client, auth_headers):
 
     detail = client.get(f"{PREFIX}/sessions/{session_id}", headers=auth_headers).json()
     assert detail["point_count"] == 3
+
+
+def test_point_upload_rejects_an_out_of_range_t_ms(client, auth_headers):
+    session_id = "act_tmsbound"
+    _create(client, auth_headers, id=session_id)
+    points = _track(2)
+
+    far_future = [dict(point) for point in points]
+    far_future[0]["t_ms"] = 10**20
+    assert _upload(client, auth_headers, session_id, far_future).status_code == 422
+
+    before_epoch = [dict(point) for point in points]
+    before_epoch[0]["t_ms"] = -1
+    assert _upload(client, auth_headers, session_id, before_epoch).status_code == 422
+
+    # The epoch-through-2100 range itself is accepted.
+    boundary = [dict(point) for point in points]
+    boundary[0]["t_ms"] = 4_102_444_800_000
+    assert _upload(client, auth_headers, session_id, boundary).status_code == 200
 
 
 def test_event_upload_is_idempotent(client, auth_headers):
@@ -253,6 +280,41 @@ def test_event_upload_is_idempotent(client, auth_headers):
         [{"seq": 6, "t_ms": BASE_MS, "kind": "warmup"}],
     )
     assert bad.status_code == 422
+
+
+def test_event_batch_and_payload_are_capped(client, auth_headers):
+    session_id = "act_eventcap"
+    _create(client, auth_headers, id=session_id)
+
+    too_many = [
+        {"seq": index, "t_ms": BASE_MS, "kind": "start"}
+        for index in range(1_001)
+    ]
+    assert _upload_events(client, auth_headers, session_id, too_many).status_code == 422
+
+    oversized = [
+        {
+            "seq": 0,
+            "t_ms": BASE_MS,
+            "kind": "start",
+            "payload": {"blob": "x" * 5_000},
+        }
+    ]
+    assert (
+        _upload_events(client, auth_headers, session_id, oversized).status_code == 422
+    )
+
+    # A batch at the cap with payloads at the cap is accepted.
+    at_cap = [
+        {
+            "seq": index,
+            "t_ms": BASE_MS,
+            "kind": "start",
+            "payload": {"blob": "x" * 4_080},
+        }
+        for index in range(1_000)
+    ]
+    assert _upload_events(client, auth_headers, session_id, at_cap).status_code == 200
 
 
 def test_complete_computes_metrics_and_is_idempotent(client, auth_headers):
@@ -297,6 +359,52 @@ def test_complete_validates_point_count(client, auth_headers):
         client, auth_headers, session_id, BASE + timedelta(seconds=2), 99
     )
     assert response.status_code == 400
+
+
+def test_complete_is_rate_limited_per_device(client, auth_headers):
+    _set_rate_limits(client, rate_limit_movement_complete_per_min=2)
+    session_id = "act_rlcomplete"
+    points = _track(120)
+    _create(client, auth_headers, id=session_id)
+    _upload(client, auth_headers, session_id, points)
+
+    ended_at = BASE + timedelta(seconds=120)
+    # Completion is idempotent, so the honest replay stays inside the budget.
+    assert (
+        _complete(client, auth_headers, session_id, ended_at, len(points)).status_code
+        == 200
+    )
+    assert (
+        _complete(client, auth_headers, session_id, ended_at, len(points)).status_code
+        == 200
+    )
+
+    exceeded = _complete(client, auth_headers, session_id, ended_at, len(points))
+    assert exceeded.status_code == 429
+    assert exceeded.headers["retry-after"] == "60"
+    body = exceeded.json()
+    assert body["error"]["code"] == "rate_limited"
+    assert body["error"]["message"]
+
+
+def test_recompute_is_rate_limited_per_device(client, auth_headers):
+    _set_rate_limits(client, rate_limit_movement_recompute_per_min=2)
+    session_id = "act_rlrecompute"
+    points = _track(120)
+    _create(client, auth_headers, id=session_id)
+    _upload(client, auth_headers, session_id, points)
+    _complete(
+        client, auth_headers, session_id, BASE + timedelta(seconds=120), len(points)
+    )
+
+    url = f"{PREFIX}/sessions/{session_id}/recompute"
+    assert client.post(url, headers=auth_headers).status_code == 200
+    assert client.post(url, headers=auth_headers).status_code == 200
+
+    exceeded = client.post(url, headers=auth_headers)
+    assert exceeded.status_code == 429
+    assert exceeded.headers["retry-after"] == "60"
+    assert exceeded.json()["error"]["code"] == "rate_limited"
 
 
 def test_complete_dedupes_auto_against_tap(client, auth_headers):
@@ -557,7 +665,6 @@ def test_list_filters_by_date_kind_and_status(client, api_db, auth_headers):
         f"{PREFIX}/sessions?status=candidate", headers=auth_headers
     ).json()
     assert [session["id"] for session in candidates["sessions"]] == ["act_l4"]
-
     everything = client.get(
         f"{PREFIX}/sessions?status=all", headers=auth_headers
     ).json()
@@ -576,6 +683,35 @@ def test_list_filters_by_date_kind_and_status(client, api_db, auth_headers):
         ).status_code
         == 422
     )
+
+
+def test_list_searches_notes_labels_and_place_names(client, api_db, auth_headers):
+    """The archive's ``q`` filter reaches the note, label, and place name."""
+    _seed(api_db, "act_q1", started=BASE)
+    SessionRepo(api_db).update("auth-user", "act_q1", note="Riverside loop")
+    _seed(api_db, "act_q2", started=BASE + timedelta(days=1))
+    SessionRepo(api_db).update("auth-user", "act_q2", route_label="Hill start")
+    place = PlaceRepo(api_db).create(
+        "auth-user", name="Home trail", lat=0.001, lon=0.001
+    )
+    SessionRepo(api_db).update("auth-user", "act_q2", place_id=place.id)
+    # A third session with no note, label, or place never matches anything.
+    _seed(api_db, "act_q3", started=BASE + timedelta(days=2))
+
+    def search(term: str) -> list[str]:
+        body = client.get(
+            f"{PREFIX}/sessions", params={"q": term}, headers=auth_headers
+        ).json()
+        return [session["id"] for session in body["sessions"]]
+
+    # SQLite LIKE is case-insensitive for ASCII.
+    assert search("riverside") == ["act_q1"]
+    assert search("hill") == ["act_q2"]
+    assert search("home trail") == ["act_q2"]
+
+    # SQL wildcards stay literal, and ids are not searchable text.
+    assert search("%") == []
+    assert search("act_q") == []
 
 
 def test_patch_updates_fields_clears_place_and_restores(client, api_db, auth_headers):

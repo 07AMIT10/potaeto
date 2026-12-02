@@ -43,6 +43,9 @@ export type MovementSettingsTarget = 'background_location' | 'battery' | 'app';
 /** Event name for `addPluginListener('movement', 'state')`. */
 export const MOVEMENT_STATE_EVENT = 'state';
 
+/** Event name for `addPluginListener('movement', 'position')`. */
+export const MOVEMENT_POSITION_EVENT = 'position';
+
 /** Error code used when the native plugin cannot be reached. */
 export const MOVEMENT_UNAVAILABLE_CODE = 'unavailable';
 
@@ -78,6 +81,31 @@ export interface MovementState {
   error: string | null;
 }
 
+/**
+ * A live GPS fix pushed on the `position` event. Field names match the Kotlin
+ * `MovementPosition`; optional values are null when the platform omits them.
+ */
+export interface MovementPosition {
+  /** Server-side `act_...` id of the session that recorded the fix. */
+  sessionId: string;
+  /** Monotonic sample index within the session. */
+  seq: number;
+  /** Fix time, UTC epoch milliseconds. */
+  tMs: number;
+  /** Latitude in degrees, -90..90. */
+  lat: number;
+  /** Longitude in degrees, -180..180. */
+  lon: number;
+  /** Altitude in metres, or null. */
+  eleM: number | null;
+  /** Ground speed in metres per second, or null. */
+  speedMps: number | null;
+  /** GPS bearing in degrees, or null. */
+  headingDeg: number | null;
+  /** Horizontal accuracy in metres, or null. */
+  accuracyM: number | null;
+}
+
 /** Runtime/background grants reported by `request_permissions`. */
 export interface MovementPermissions {
   activityRecognition: boolean;
@@ -110,6 +138,8 @@ export interface MovementBridge {
   openSystemSettings: (target: MovementSettingsTarget) => Promise<MovementPermissions>;
   /** Subscribes to the `state` event; call `handle.unregister()` to stop. */
   onState: (callback: (state: MovementState) => void) => Promise<PluginListenerHandle>;
+  /** Subscribes to the `position` event; call `handle.unregister()` to stop. */
+  onPosition: (callback: (position: MovementPosition) => void) => Promise<PluginListenerHandle>;
 }
 
 /** Rejection type for callers outside the Android app. */
@@ -221,6 +251,54 @@ export function normalizeMovementState(raw: unknown): MovementState {
   };
 }
 
+/** A numeric field is only usable when it is an actual finite number. */
+function finiteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+/**
+ * Coerces a native position payload into [`MovementPosition`].
+ *
+ * Returns `null` (rather than throwing or inventing coordinates) when the
+ * identity, sequence, time, or coordinates are missing or invalid. Optional
+ * measurements degrade to `null` independently so a fix is still usable.
+ */
+export function normalizeMovementPosition(raw: unknown): MovementPosition | null {
+  const value = (raw ?? {}) as Record<string, unknown>;
+  const sessionId = value.sessionId;
+  if (typeof sessionId !== 'string' || sessionId.trim().length === 0) return null;
+
+  const seq = value.seq;
+  const tMs = value.tMs;
+  if (
+    typeof seq !== 'number' || !Number.isFinite(seq) || seq < 0 ||
+    typeof tMs !== 'number' || !Number.isFinite(tMs)
+  ) {
+    return null;
+  }
+
+  const lat = value.lat;
+  const lon = value.lon;
+  if (
+    typeof lat !== 'number' || !Number.isFinite(lat) || Math.abs(lat) > 90 ||
+    typeof lon !== 'number' || !Number.isFinite(lon) || Math.abs(lon) > 180
+  ) {
+    return null;
+  }
+
+  return {
+    sessionId,
+    seq,
+    tMs,
+    lat,
+    lon,
+    eleM: finiteOrNull(value.eleM),
+    speedMps: finiteOrNull(value.speedMps),
+    headingDeg: finiteOrNull(value.headingDeg),
+    accuracyM: finiteOrNull(value.accuracyM),
+  };
+}
+
 /** Coerces a native permission payload; every field defaults to `false`. */
 export function normalizeMovementPermissions(raw: unknown): MovementPermissions {
   const value = (raw ?? {}) as Record<string, unknown>;
@@ -310,6 +388,11 @@ export async function loadMovementBridge(): Promise<MovementBridge> {
       core.addPluginListener<unknown>(PLUGIN, MOVEMENT_STATE_EVENT, (payload) =>
         callback(normalizeMovementState(payload)),
       ),
+    onPosition: (callback) =>
+      core.addPluginListener<unknown>(PLUGIN, MOVEMENT_POSITION_EVENT, (payload) => {
+        const position = normalizeMovementPosition(payload);
+        if (position) callback(position);
+      }),
   };
 }
 
@@ -323,4 +406,16 @@ export async function subscribeMovementState(
 ): Promise<PluginListenerHandle> {
   const bridge = await loadMovementBridge();
   return bridge.onState(callback);
+}
+
+/**
+ * Convenience wrapper: load the bridge and subscribe to live fixes in one step.
+ *
+ * Rejects with `MovementUnavailableError` outside the Android app.
+ */
+export async function subscribeMovementPosition(
+  callback: (position: MovementPosition) => void,
+): Promise<PluginListenerHandle> {
+  const bridge = await loadMovementBridge();
+  return bridge.onPosition(callback);
 }

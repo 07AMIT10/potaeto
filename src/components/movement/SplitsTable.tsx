@@ -6,13 +6,26 @@ import type { MovementKind, MovementSplit } from '@/lib/movement/types';
 export interface SplitsTableProps {
   laps: MovementSplit[];
   kind: MovementKind;
+  /** Index of the currently highlighted split, when selection is enabled. */
+  selectedIdx?: number | null;
+  /** Selecting a split toggles it; `null` clears the highlight. */
+  onSelect?: (idx: number | null) => void;
 }
 
 /**
  * Derived 1 km splits. Duration and pace are elapsed-time values from the
  * pipeline's split boundaries; the header carries the moving-time pace.
+ *
+ * When `onSelect` is supplied each split number is a real button, so a row can
+ * be chosen with a keyboard or a screen reader without leaving the table.
  */
-export function SplitsTable({ laps, kind }: SplitsTableProps) {
+export function SplitsTable({
+  laps,
+  kind,
+  selectedIdx = null,
+  onSelect,
+}: SplitsTableProps) {
+  const selectable = typeof onSelect === 'function';
   return (
     <section data-testid="splits" className="card min-w-0 p-4" aria-label="Splits">
       <h2 className="text-sm font-semibold text-[var(--foreground)]">Splits</h2>
@@ -46,10 +59,27 @@ export function SplitsTable({ laps, kind }: SplitsTableProps) {
                   lap.distanceM > 0
                     ? lap.durationS / (lap.distanceM / 1000)
                     : null;
+                const selected = selectedIdx === lap.idx;
                 return (
                   <tr key={lap.idx} className="tabular-nums">
                     <th scope="row" className="py-2 pr-2 font-medium text-[var(--foreground)]">
-                      {lap.idx + 1}
+                      {selectable ? (
+                        <button
+                          type="button"
+                          aria-label={`Split ${lap.idx + 1}`}
+                          aria-pressed={selected}
+                          onClick={() =>
+                            onSelect?.(selected ? null : lap.idx)
+                          }
+                          className={`min-h-8 rounded px-1.5 py-0.5 underline decoration-dotted underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-potato-500 ${
+                            selected ? 'bg-potato-500/15 text-potato-600' : ''
+                          }`}
+                        >
+                          {lap.idx + 1}
+                        </button>
+                      ) : (
+                        lap.idx + 1
+                      )}
                     </th>
                     <td className="py-2 pr-2 text-[var(--muted)]">
                       {distance(lap.distanceM)}

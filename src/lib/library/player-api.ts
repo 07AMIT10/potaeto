@@ -425,6 +425,9 @@ export async function resolvePlayRequest(
     mediaId: assetId,
     assetId,
     workId: work.id,
+    // The native reporter writes progress for this chapter while the app is
+    // backgrounded, so carry the resolved chapter onto the request.
+    ...(chapter?.id ? { chapterId: chapter.id } : {}),
     title: work.title,
     artist: work.author ?? 'Unknown author',
     durationMs: Math.round(durationSeconds * 1000),

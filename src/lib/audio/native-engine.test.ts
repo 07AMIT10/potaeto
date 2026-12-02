@@ -5,7 +5,15 @@ vi.mock('@/lib/native/platform', () => ({
   isTauri: () => false,
 }));
 
-import { AUDIOBOOK_COMMANDS, type AudiobookBridge } from '@/lib/native/audiobook';
+vi.mock('@/lib/core/config', () => ({
+  resolveCoreBaseUrl: vi.fn(() => ''),
+}));
+
+import { resolveCoreBaseUrl } from '@/lib/core/config';
+import {
+  AUDIOBOOK_COMMANDS,
+  type AudiobookBridge,
+} from '@/lib/native/audiobook';
 import type { HtmlAudioEngine } from './html-engine';
 import { mapNativeState, NativeAudioEngine, toNativePlayRequest } from './native-engine';
 import { idlePlayerState, type PlayRequest, type PlayerState } from './types';
@@ -170,6 +178,11 @@ describe('toNativePlayRequest', () => {
       { title: 'Two', startMs: 60_000 },
     ]);
   });
+
+  it('forwards the progress chapter id only when one is set', () => {
+    expect(toNativePlayRequest(makeRequest({ chapterId: 'c2' })).chapterId).toBe('c2');
+    expect('chapterId' in toNativePlayRequest(makeRequest())).toBe(false);
+  });
 });
 
 describe('NativeAudioEngine', () => {
@@ -293,5 +306,153 @@ describe('NativeAudioEngine', () => {
 
     expect(harness.unregister).toHaveBeenCalledTimes(1);
     expect(harness.invoke).toHaveBeenCalledWith(AUDIOBOOK_COMMANDS.dispose);
+  });
+
+  it('getState warms the bridge and reports a session that is already playing', async () => {
+    const harness = makeBridge((command) => {
+      if (command === AUDIOBOOK_COMMANDS.initialize) {
+        return { status: 'idle' };
+      }
+      if (command === AUDIOBOOK_COMMANDS.getState) {
+        return {
+          status: 'playing',
+          positionMs: 5_000_000,
+          durationMs: 7_200_000,
+          rate: 1,
+          mediaId: 'asset-9',
+        };
+      }
+      return { status: 'paused', positionMs: 0, durationMs: 0, rate: 1 };
+    });
+    const engine = new NativeAudioEngine({ loadBridge: async () => harness.bridge });
+
+    const state = await engine.getState();
+
+    expect(harness.invoke).toHaveBeenCalledWith(AUDIOBOOK_COMMANDS.initialize);
+    expect(
+      harness.invoke.mock.calls.some(
+        ([command]) => command === AUDIOBOOK_COMMANDS.getState,
+      ),
+    ).toBe(true);
+    expect(state).toMatchObject({
+      status: 'playing',
+      isPlaying: true,
+      positionMs: 5_000_000,
+      mediaId: 'asset-9',
+    });
+  });
+
+  it('sends configure once after initialization with the injected args', async () => {
+    const harness = makeBridge((command) => {
+      if (command === AUDIOBOOK_COMMANDS.initialize) return { status: 'idle' };
+      if (command === AUDIOBOOK_COMMANDS.getState) {
+        return { status: 'paused', positionMs: 0, durationMs: 0, rate: 1 };
+      }
+      return { status: 'idle' };
+    });
+    const configureArgsProvider = vi.fn(() => ({
+      coreBaseUrl: 'https://core.example',
+      authToken: 'device-token',
+    }));
+    const engine = new NativeAudioEngine({
+      loadBridge: async () => harness.bridge,
+      configureArgsProvider,
+    });
+
+    await engine.getState();
+    // ensureBridge is memoised: a second call must not re-configure.
+    await engine.getState();
+
+    const configureCalls = harness.invoke.mock.calls.filter(
+      ([command]) => command === AUDIOBOOK_COMMANDS.configure,
+    );
+    expect(configureCalls).toHaveLength(1);
+    expect(harness.invoke).toHaveBeenCalledWith(AUDIOBOOK_COMMANDS.configure, {
+      coreBaseUrl: 'https://core.example',
+      authToken: 'device-token',
+    });
+  });
+
+  it('builds the default configure args from core config and the device token', async () => {
+    vi.mocked(resolveCoreBaseUrl).mockReturnValue('https://core.example');
+    window.localStorage.setItem('potaeto_device_token', 'device-token');
+    const harness = makeBridge((command) => {
+      if (command === AUDIOBOOK_COMMANDS.getState) {
+        return { status: 'paused', positionMs: 0, durationMs: 0, rate: 1 };
+      }
+      return { status: 'idle' };
+    });
+    const engine = new NativeAudioEngine({ loadBridge: async () => harness.bridge });
+
+    try {
+      await engine.getState();
+      expect(harness.invoke).toHaveBeenCalledWith(AUDIOBOOK_COMMANDS.configure, {
+        coreBaseUrl: 'https://core.example',
+        authToken: 'device-token',
+      });
+    } finally {
+      vi.mocked(resolveCoreBaseUrl).mockReturnValue('');
+      window.localStorage.removeItem('potaeto_device_token');
+    }
+  });
+
+  it('skips configure when the core URL or token is missing', async () => {
+    vi.mocked(resolveCoreBaseUrl).mockReturnValue('');
+    const harness = makeBridge((command) => {
+      if (command === AUDIOBOOK_COMMANDS.getState) {
+        return { status: 'paused', positionMs: 0, durationMs: 0, rate: 1 };
+      }
+      return { status: 'idle' };
+    });
+    const engine = new NativeAudioEngine({ loadBridge: async () => harness.bridge });
+
+    await engine.getState();
+    // No token in storage either.
+    expect(
+      harness.invoke.mock.calls.some(
+        ([command]) => command === AUDIOBOOK_COMMANDS.configure,
+      ),
+    ).toBe(false);
+
+    // Token present but still no core URL.
+    window.localStorage.setItem('potaeto_device_token', 'device-token');
+    const second = new NativeAudioEngine({ loadBridge: async () => harness.bridge });
+    try {
+      await second.getState();
+      expect(
+        harness.invoke.mock.calls.some(
+          ([command]) => command === AUDIOBOOK_COMMANDS.configure,
+        ),
+      ).toBe(false);
+    } finally {
+      window.localStorage.removeItem('potaeto_device_token');
+    }
+  });
+
+  it('ignores a rejected configure and still reports state', async () => {
+    const harness = makeBridge((command) => {
+      if (command === AUDIOBOOK_COMMANDS.configure) {
+        throw new Error('configure rejected');
+      }
+      if (command === AUDIOBOOK_COMMANDS.getState) {
+        return { status: 'playing', positionMs: 1_000, durationMs: 600_000, rate: 1 };
+      }
+      return { status: 'idle' };
+    });
+    const engine = new NativeAudioEngine({
+      loadBridge: async () => harness.bridge,
+      configureArgsProvider: () => ({
+        coreBaseUrl: 'https://core.example',
+        authToken: 'device-token',
+      }),
+    });
+
+    const state = await engine.getState();
+
+    expect(state.status).toBe('playing');
+    expect(harness.invoke).toHaveBeenCalledWith(
+      AUDIOBOOK_COMMANDS.configure,
+      expect.objectContaining({ authToken: 'device-token' }),
+    );
   });
 });

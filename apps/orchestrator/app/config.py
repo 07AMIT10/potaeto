@@ -166,6 +166,12 @@ class Settings:
     #: Per-caller request budgets, both over a 60-second window.
     rate_limit_pair_per_min: int = 10
     rate_limit_chat_per_min: int = 30
+    #: Movement budgets over the same window. Import parses untrusted XML and
+    #: runs the pipeline; complete/recompute replay safely, so a modest cap
+    #: never hurts an honest client that retries.
+    rate_limit_movement_import_per_min: int = 6
+    rate_limit_movement_complete_per_min: int = 10
+    rate_limit_movement_recompute_per_min: int = 10
     #: Path to standalone Lens MCP sidecar binary (or empty for auto-detect).
     lens_mcp_path: str = ""
     opencode: OpenCodeSettings = field(default_factory=OpenCodeSettings)
@@ -217,6 +223,15 @@ def get_settings() -> Settings:
         smoke_provider=_env_bool("POTAETO_SMOKE_PROVIDER"),
         rate_limit_pair_per_min=_env_int("RATE_LIMIT_PAIR_PER_MIN", 10),
         rate_limit_chat_per_min=_env_int("RATE_LIMIT_CHAT_PER_MIN", 30),
+        rate_limit_movement_import_per_min=_env_int(
+            "RATE_LIMIT_MOVEMENT_IMPORT_PER_MIN", 6
+        ),
+        rate_limit_movement_complete_per_min=_env_int(
+            "RATE_LIMIT_MOVEMENT_COMPLETE_PER_MIN", 10
+        ),
+        rate_limit_movement_recompute_per_min=_env_int(
+            "RATE_LIMIT_MOVEMENT_RECOMPUTE_PER_MIN", 10
+        ),
         lens_mcp_path=_env_str("LENS_MCP_PATH", default=""),
         opencode=OpenCodeSettings(
             api_key=_env_str("OPENCODE_API_KEY", "OPENCODE_GO_API_KEY"),

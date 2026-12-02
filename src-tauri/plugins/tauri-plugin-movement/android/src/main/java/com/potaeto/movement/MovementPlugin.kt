@@ -16,6 +16,9 @@ import java.security.SecureRandom
 /** Name of the plugin event used by `addPluginListener('movement', 'state')`. */
 const val MOVEMENT_STATE_EVENT = "state"
 
+/** Name of the plugin event used by `addPluginListener('movement', 'position')`. */
+const val MOVEMENT_POSITION_EVENT = "position"
+
 /** Payload of `plugin:movement|configure`. */
 @InvokeArg
 class ConfigureArgs {
@@ -43,6 +46,25 @@ class MovementState(
   var startedAt: Long? = null,
   var points: Long = 0,
   var error: String? = null
+)
+
+/**
+ * A single live GPS fix pushed on the `position` event.
+ *
+ * Property names are the wire keys (Jackson field visibility), matching the
+ * frontend `MovementPosition` contract. Optional fields stay null when the
+ * platform did not report them; no value is ever fabricated.
+ */
+class MovementPosition(
+  var sessionId: String = "",
+  var seq: Long = 0L,
+  var tMs: Long = 0L,
+  var lat: Double = 0.0,
+  var lon: Double = 0.0,
+  var eleM: Double? = null,
+  var speedMps: Double? = null,
+  var headingDeg: Double? = null,
+  var accuracyM: Double? = null,
 )
 
 /**
@@ -106,6 +128,17 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
     @JvmStatic
     fun emitState(state: MovementState) {
       instance?.triggerObject(MOVEMENT_STATE_EVENT, state)
+    }
+
+    /**
+     * Pushes a live fix to every JS listener of the `position` event.
+     *
+     * Like [emitState], the fix is silently dropped when no webview has loaded
+     * the plugin yet; the live view backfills from the core on attach.
+     */
+    @JvmStatic
+    fun emitPosition(position: MovementPosition) {
+      instance?.triggerObject(MOVEMENT_POSITION_EVENT, position)
     }
 
     /** Server-compatible lower-case id: `act_` + 24 hex characters. */

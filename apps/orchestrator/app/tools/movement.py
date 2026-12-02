@@ -13,27 +13,20 @@ Errors are returned, not raised, so a bad id does not end a turn.
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from collections.abc import Callable
-from datetime import UTC, date, datetime, timedelta, tzinfo
-from datetime import time as dt_time
+from datetime import UTC, date, datetime, tzinfo
 from typing import Any, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from app.db.repositories.base import fetch_all, fetch_one
+from app.db.repositories.base import fetch_all
 from app.db.repositories.movement import PlaceRepo, SessionRepo
-from app.movement.settings import movement_settings
+from app.movement import analytics
 from app.movement.types import Session
 
 #: Output caps: a model never needs more than this in one tool result.
 LIST_ROW_CAP = 20
 NOTE_CHAR_CAP = 400
 SPLIT_CAP = 20
-#: Weekly trend buckets are bounded the same way the HTTP surface bounds them.
-MAX_TREND_WEEKS = 104
-#: A local day only counts as active at this much moving time.
-ACTIVE_DAY_MOVING_S = 300
 
 #: Enum values surfaced to the model as JSON-schema enums.
 MovementStatus = Literal["recorded", "candidate", "dismissed", "all"]
@@ -96,146 +89,13 @@ def _parse(value: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def _iso(value: datetime) -> str:
-    """Format an instant as second-precision UTC ISO-8601 text."""
-    return value.astimezone(UTC).isoformat(timespec="seconds")
-
-
-def _server_zone() -> tzinfo:
-    """The host's local zone, preferring ``TZ`` then ``/etc/localtime``."""
-    candidate = os.getenv("TZ", "").strip().lstrip(":")
-    if candidate:
-        try:
-            return ZoneInfo(candidate)
-        except (ZoneInfoNotFoundError, ValueError):
-            pass
-    try:
-        with open("/etc/localtime", "rb") as handle:
-            return ZoneInfo.from_file(handle)
-    except (OSError, ValueError):
-        return datetime.now().astimezone().tzinfo or UTC
-
-
 def _zone(tz_name: str | None) -> tzinfo:
-    """Resolve the grouping zone: argument -> env -> server local zone."""
-    candidate = (tz_name or "").strip() or movement_settings().timezone.strip()
-    if not candidate:
-        return _server_zone()
-    try:
-        return ZoneInfo(candidate)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise ValueError(f"unknown timezone: {candidate}") from exc
+    """Resolve the grouping zone: argument -> env -> server local zone.
 
-
-def _local_date(value: datetime, zone: tzinfo) -> date:
-    """The instant's calendar date in ``zone``."""
-    return value.astimezone(zone).date()
-
-
-def _local_midnight_utc(day: date, zone: tzinfo) -> datetime:
-    """The UTC instant at which ``day`` starts in ``zone``."""
-    return datetime.combine(day, dt_time.min, tzinfo=zone).astimezone(UTC)
-
-
-def _sessions_between(
-    db: sqlite3.Connection,
-    user_id: str,
-    status: str,
-    start: date,
-    end: date,
-    zone: tzinfo,
-) -> list[Session]:
-    """Load sessions of one status whose local start date is in ``start..end``."""
-    start_utc = _local_midnight_utc(start, zone)
-    end_utc = _local_midnight_utc(end + timedelta(days=1), zone)
-    rows = fetch_all(
-        db,
-        """
-        SELECT * FROM movement_sessions
-        WHERE user_id = ? AND status = ? AND started_at >= ? AND started_at < ?
-        ORDER BY started_at, id
-        """,
-        (user_id, status, _iso(start_utc), _iso(end_utc)),
-    )
-    return [Session.from_row(row) for row in rows]
-
-
-def _bounds(
-    db: sqlite3.Connection,
-    user_id: str,
-    period: str,
-    zone: tzinfo,
-) -> tuple[date, date]:
-    """Resolve a period to the explicit local-date range the tool used."""
-    today = datetime.now(UTC).astimezone(zone).date()
-    if period == "week":
-        start = today - timedelta(days=today.weekday())
-        return start, start + timedelta(days=6)
-    if period == "month":
-        start = today.replace(day=1)
-        next_month = (start + timedelta(days=32)).replace(day=1)
-        return start, next_month - timedelta(days=1)
-    if period == "year":
-        return today.replace(month=1, day=1), today.replace(month=12, day=31)
-    row = fetch_one(
-        db,
-        "SELECT MIN(started_at) FROM movement_sessions "
-        "WHERE user_id = ? AND status IN ('recorded', 'candidate')",
-        (user_id,),
-    )
-    earliest = None if row is None else row[0]
-    if earliest is None:
-        return today, today
-    return min(_local_date(_parse(earliest), zone), today), today
-
-
-def _summary_block(
-    db: sqlite3.Connection,
-    user_id: str,
-    start: date,
-    end: date,
-    zone: tzinfo,
-) -> dict[str, Any]:
-    """Totals over recorded sessions plus a separate candidate count.
-
-    Pending, candidate, and dismissed rows never enter a total. ``candidate``
-    rows are only counted so the model can say the Unsure list has something
-    waiting when the owner asks about it.
+    The shared analytics module raises ``ValueError`` for an unknown zone,
+    which is this module's own argument-error contract.
     """
-    sessions = _sessions_between(db, user_id, "recorded", start, end, zone)
-    candidates = _sessions_between(db, user_id, "candidate", start, end, zone)
-    active_days = {
-        _local_date(_parse(session.started_at), zone)
-        for session in sessions
-        if session.moving_s >= ACTIVE_DAY_MOVING_S
-    }
-    longest = (
-        max(sessions, key=lambda session: (session.moving_s, session.distance_m))
-        if sessions
-        else None
-    )
-    moving_s = sum(session.moving_s for session in sessions)
-    distance_m = sum(session.distance_m for session in sessions)
-    count = len(sessions)
-    return {
-        "from_date": start.isoformat(),
-        "to_date": end.isoformat(),
-        "sessions": count,
-        "active_days": len(active_days),
-        "moving_s": moving_s,
-        "distance_m": distance_m,
-        "avg_moving_s": round(moving_s / count) if count else 0,
-        "avg_distance_m": round(distance_m / count, 1) if count else 0.0,
-        "longest": None
-        if longest is None
-        else {
-            "activity_id": longest.id,
-            "started_at": longest.started_at,
-            "moving_s": longest.moving_s,
-            "distance_m": longest.distance_m,
-        },
-        "candidate_count": len(candidates),
-    }
+    return analytics.resolve_zone(tz_name)
 
 
 def _place_map(db: sqlite3.Connection, user_id: str) -> dict[str, str]:
@@ -430,12 +290,12 @@ class MovementTools:
         try:
             period_value = _choice(period, _PERIODS, "period")
             zone = _zone(tz)
-            start, end = _bounds(self.conn, user_id, period_value, zone)
+            start, end = analytics.summary_bounds(self.conn, user_id, period_value, zone)
         except ValueError as exc:
             return _error("invalid_argument", str(exc))
         return {
             "ok": True,
-            "summary": _summary_block(self.conn, user_id, start, end, zone),
+            "summary": analytics.summary_block(self.conn, user_id, start, end, zone),
         }
 
     def movement_compare(
@@ -461,8 +321,8 @@ class MovementTools:
         except ValueError as exc:
             return _error("invalid_argument", str(exc))
 
-        a = _summary_block(self.conn, user_id, start_a, end_a, zone)
-        b = _summary_block(self.conn, user_id, start_b, end_b, zone)
+        a = analytics.summary_block(self.conn, user_id, start_a, end_a, zone)
+        b = analytics.summary_block(self.conn, user_id, start_b, end_b, zone)
         return {
             "ok": True,
             "a": a,
@@ -485,44 +345,15 @@ class MovementTools:
         """Monday-anchored weekly buckets, oldest first, with empty weeks kept."""
         try:
             metric_value = _choice(metric, _METRICS, "metric")
-            safe_weeks = max(1, min(MAX_TREND_WEEKS, _safe_int(weeks, "weeks")))
+            safe_weeks = max(
+                1, min(analytics.MAX_TREND_WEEKS, _safe_int(weeks, "weeks"))
+            )
             zone = _zone(tz)
         except ValueError as exc:
             return _error("invalid_argument", str(exc))
 
-        today = datetime.now(UTC).astimezone(zone).date()
-        current_monday = today - timedelta(days=today.weekday())
-        starts = [
-            current_monday - timedelta(days=7 * (safe_weeks - 1 - index))
-            for index in range(safe_weeks)
-        ]
-        sessions = _sessions_between(
-            self.conn,
-            user_id,
-            "recorded",
-            starts[0],
-            starts[-1] + timedelta(days=6),
-            zone,
-        )
-        buckets: dict[date, dict[str, Any]] = {
-            start: {
-                "sessions": 0,
-                "moving_s": 0,
-                "distance_m": 0.0,
-                "active_days": set(),
-            }
-            for start in starts
-        }
-        for session in sessions:
-            local = _local_date(_parse(session.started_at), zone)
-            bucket = buckets.get(local - timedelta(days=local.weekday()))
-            if bucket is None:
-                continue
-            bucket["sessions"] += 1
-            bucket["moving_s"] += session.moving_s
-            bucket["distance_m"] += session.distance_m
-            if session.moving_s >= ACTIVE_DAY_MOVING_S:
-                bucket["active_days"].add(local)
+        starts = analytics.week_starts(zone, safe_weeks)
+        buckets = analytics.weekly_buckets(self.conn, user_id, starts, zone)
 
         rows: list[dict[str, Any]] = []
         for start in starts:
@@ -555,58 +386,12 @@ class MovementTools:
             kind_value = None if kind is None else _choice(kind, _KINDS, "kind")
         except ValueError as exc:
             return _error("invalid_argument", str(exc))
-
-        rows = fetch_all(
-            self.conn,
-            "SELECT * FROM movement_sessions "
-            "WHERE user_id = ? AND status = 'recorded' ORDER BY started_at, id",
-            (user_id,),
-        )
-        sessions = [Session.from_row(row) for row in rows]
-        if kind_value is not None:
-            sessions = [session for session in sessions if session.kind == kind_value]
-
-        records: list[dict[str, Any]] = []
-        if sessions:
-            longest = max(sessions, key=lambda session: session.duration_s)
-            records.append(
-                {
-                    "name": "longest_duration",
-                    "value": float(longest.duration_s),
-                    "unit": "s",
-                    "activity_id": longest.id,
-                    "started_at": longest.started_at,
-                }
-            )
-            farthest = max(sessions, key=lambda session: session.distance_m)
-            records.append(
-                {
-                    "name": "longest_distance",
-                    "value": float(farthest.distance_m),
-                    "unit": "m",
-                    "activity_id": farthest.id,
-                    "started_at": farthest.started_at,
-                }
-            )
-            runs = [
-                session
-                for session in sessions
-                if session.kind == "run"
-                and session.distance_m >= 1_000.0
-                and session.avg_pace_s_km is not None
-            ]
-            if runs:
-                fastest = min(runs, key=lambda session: session.avg_pace_s_km or 0.0)
-                records.append(
-                    {
-                        "name": "fastest_run_pace",
-                        "value": float(fastest.avg_pace_s_km or 0.0),
-                        "unit": "s/km",
-                        "activity_id": fastest.id,
-                        "started_at": fastest.started_at,
-                    }
-                )
-        return {"ok": True, "records": records}
+        return {
+            "ok": True,
+            "records": analytics.personal_records(
+                self.conn, user_id, kind=kind_value
+            ),
+        }
 
     def movement_places(self, user_id: str) -> dict[str, Any]:
         """Named places with recorded-visit counts (never coordinates)."""

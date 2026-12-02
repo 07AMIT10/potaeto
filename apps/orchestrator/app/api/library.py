@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 
 from app.api import library_hls
 from app.auth.dependencies import AuthContext, get_db, require_device
-from app.db.repositories.base import fetch_one
+from app.db.repositories.base import fetch_one, load_json
 from app.db.repositories.library import (
     AssetRepo,
     ChapterRepo,
@@ -20,6 +20,7 @@ from app.db.repositories.library import (
 )
 from app.db.repositories.library_ingest import ImportRepo
 from app.db.repositories.listening import BookmarkRepo, ProgressRepo
+from app.db.repositories.progress_trace import ProgressTraceRepo
 from app.library.capabilities import detect_capabilities
 from app.library.media_token import MediaTicketError, MediaTicketSigner
 from app.library.settings import library_settings
@@ -192,6 +193,18 @@ def _work_for_asset(db, asset_id: str) -> str | None:
         (asset_id,),
     )
     return str(row["work_id"]) if row else None
+
+
+def _asset_for_user(db, asset_id: str, user_id: str) -> bool:
+    """True only when the asset belongs to a live work owned by ``user_id``."""
+    return fetch_one(
+        db,
+        "SELECT a.id FROM assets a "
+        "JOIN recordings r ON r.id = a.recording_id "
+        "JOIN works w ON w.id = r.work_id "
+        "WHERE a.id = ? AND w.user_id = ? AND w.deleted = 0 AND r.deleted = 0",
+        (asset_id, user_id),
+    ) is not None
 
 
 def _recording_asset(db, recording_id: str | None) -> sqlite3.Row | None:
@@ -382,9 +395,34 @@ def put_progress(
         duration_seconds=body.duration_seconds,
         chapter_id=body.chapter_id,
         finished=body.finished,
+        # The native background reporter has no body field for this; attribute
+        # the write to the device that authenticated the request.
+        device_id=auth.device_id,
         client_updated_at=body.client_updated_at,
+        source="progress_api",
+        endpoint="/v1/library/progress/{asset_id}",
     )
     return _progress(row, db)
+
+
+@router.get("/progress/{asset_id}/trace")
+def get_progress_trace(
+    asset_id: str,
+    limit: int = 100,
+    auth: AuthContext = Depends(require_device),
+    db=Depends(get_db),
+) -> dict[str, Any]:
+    """Return this user's progress-write trace for an asset, newest first.
+
+    ``limit`` is clamped to 500 by the repository. Foreign or missing assets
+    get a 404 so no other user's events can be read through this route.
+    """
+    if not _asset_for_user(db, asset_id, auth.user_id):
+        raise HTTPException(status_code=404, detail="asset_not_found")
+    rows = ProgressTraceRepo(db).list_for_asset(auth.user_id, asset_id, limit=limit)
+    return {
+        "events": [{**dict(row), "raw_json": load_json(row["raw_json"])} for row in rows]
+    }
 
 
 @router.delete("/progress/{asset_id}", status_code=204)

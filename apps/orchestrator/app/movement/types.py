@@ -210,11 +210,65 @@ class Place:
         )
 
 
+def _json_list(value: Any) -> list[Any]:
+    """Decode a JSON array, tolerating an invalid legacy value."""
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return decoded if isinstance(decoded, list) else []
+
+
+def _json_object(value: Any) -> dict[str, Any]:
+    """Decode a JSON object, tolerating an invalid legacy value."""
+    try:
+        decoded = json.loads(value)
+    except (TypeError, ValueError):
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
+@dataclass(frozen=True)
+class PlannedRoute:
+    """One saved walking route with JSON geometry and instructions decoded."""
+
+    id: str
+    user_id: str
+    name: str
+    profile: str
+    waypoints: list[dict[str, Any]]
+    geometry: dict[str, Any]
+    steps: list[dict[str, Any]]
+    distance_m: float
+    duration_s: int
+    created_at: str
+    updated_at: str
+
+    @classmethod
+    def from_row(cls, row: sqlite3.Row) -> PlannedRoute:
+        """Build a planned route from a ``movement_planned_routes`` row."""
+        data = dict(row)
+        return cls(
+            id=data["id"],
+            user_id=data["user_id"],
+            name=data["name"],
+            profile=data["profile"],
+            waypoints=_json_list(data["waypoints_json"]),
+            geometry=_json_object(data["geometry_json"]),
+            steps=_json_list(data["steps_json"]),
+            distance_m=float(data["distance_m"]),
+            duration_s=int(data["duration_s"]),
+            created_at=data["created_at"],
+            updated_at=data["updated_at"],
+        )
+
+
 __all__ = [
     "E7_SCALE",
     "Derived",
     "Event",
     "Place",
+    "PlannedRoute",
     "Point",
     "Session",
     "Split",

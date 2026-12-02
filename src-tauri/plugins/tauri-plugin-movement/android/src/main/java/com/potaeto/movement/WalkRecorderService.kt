@@ -814,10 +814,12 @@ class WalkRecorderService : Service() {
     } else {
       SystemClock.elapsedRealtimeNanos()
     }
+    val seq = nextSeq++
+    val tWall = System.currentTimeMillis()
     buffer.add(
       StoredPoint(
-        seq = nextSeq++,
-        tWall = System.currentTimeMillis(),
+        seq = seq,
+        tWall = tWall,
         tElapsedNs = elapsed,
         lat = location.latitude,
         lon = location.longitude,
@@ -826,6 +828,23 @@ class WalkRecorderService : Service() {
         speed = if (location.hasSpeed()) location.speed.toDouble() else null,
       )
     )
+    // Mirror the accepted fix to the live view. Best-effort only: a missing
+    // webview (or any plugin-side failure) must never interrupt recording.
+    runCatching {
+      MovementPlugin.emitPosition(
+        MovementPosition(
+          sessionId = id,
+          seq = seq,
+          tMs = tWall,
+          lat = location.latitude,
+          lon = location.longitude,
+          eleM = if (location.hasAltitude()) location.altitude else null,
+          speedMps = if (location.hasSpeed()) location.speed.toDouble() else null,
+          headingDeg = if (location.hasBearing()) location.bearing.toDouble() else null,
+          accuracyM = if (location.hasAccuracy()) location.accuracy.toDouble() else null,
+        )
+      )
+    }
     if (autoSession) {
       routeStats.add(location)
       detector?.updateSpeed(if (location.hasSpeed()) location.speed.toDouble() else null)

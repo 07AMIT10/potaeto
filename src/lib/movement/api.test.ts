@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { CoreClient, CoreError } from '@/lib/core/client';
-import { MovementApi } from './api';
+import {
+  MovementApi,
+  normalizePlannedRoute,
+  normalizePlannedRouteStep,
+  normalizeRoutePlanResult,
+} from './api';
 import { format } from './format';
+import type { PlannedRouteGeometry, PlannedRouteStep } from './types';
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), {
@@ -472,5 +478,214 @@ describe('MovementApi errors', () => {
       message: 'not found',
     });
     await expect(api.getSession('act_missing')).rejects.toBeInstanceOf(CoreError);
+  });
+});
+
+describe('MovementApi planned routes', () => {
+  const geometry: PlannedRouteGeometry = {
+    type: 'LineString',
+    coordinates: [[20, 10], [20.001, 10.001]],
+  };
+  const steps: PlannedRouteStep[] = [{
+    index: 0,
+    distanceM: 125.4,
+    durationS: 93,
+    name: 'Park Lane',
+    type: 'turn',
+    modifier: 'left',
+    location: [20.001, 10.001],
+  }];
+
+  function planWire() {
+    return {
+      geometry,
+      distanceM: 125.4,
+      durationS: 93,
+      steps: [{
+        index: 0,
+        distanceM: 125.4,
+        durationS: 93,
+        name: 'Park Lane',
+        type: 'turn',
+        modifier: 'left',
+        location: [20.001, 10.001],
+      }],
+      waypoints: [[20, 10], [20.001, 10.001]],
+      provider: 'osrm',
+    };
+  }
+
+  function routeWire(overrides: Record<string, unknown> = {}) {
+    return {
+      id: 'route_1',
+      userId: 'u1',
+      name: 'Park loop',
+      profile: 'foot',
+      waypoints: [{ lat: 10, lon: 20 }, { lat: 10.001, lon: 20.001 }],
+      geometry,
+      steps: [{
+        index: 0,
+        distanceM: 125.4,
+        durationS: 93,
+        name: 'Park Lane',
+        type: 'turn',
+        modifier: 'left',
+        location: [20.001, 10.001],
+      }],
+      distanceM: 125.4,
+      durationS: 93,
+      createdAt: '2026-11-29T09:00:00+00:00',
+      updatedAt: '2026-11-29T09:00:00+00:00',
+      ignored: 'future-field',
+      ...overrides,
+    };
+  }
+
+  it('plans a foot route with snake_case input, an abort signal, and camelCase output', async () => {
+    const mock = fetchMock(planWire());
+    const api = new MovementApi(client());
+    const controller = new AbortController();
+
+    const result = await api.planRoute({
+      profile: 'foot',
+      waypoints: [{ lat: 10, lon: 20 }, { lat: 10.001, lon: 20.001 }],
+    }, controller.signal);
+
+    expect(mock.mock.calls[0][0]).toBe('http://core/v1/movement/routes/plan');
+    const init = mock.mock.calls[0][1] as RequestInit;
+    expect(init.method).toBe('POST');
+    expect(init.signal).toBe(controller.signal);
+    expect(JSON.parse(String(init.body))).toEqual({
+      profile: 'foot',
+      waypoints: [{ lat: 10, lon: 20 }, { lat: 10.001, lon: 20.001 }],
+    });
+    expect(result).toEqual({
+      geometry,
+      distanceM: 125.4,
+      durationS: 93,
+      steps,
+      waypoints: [[20, 10], [20.001, 10.001]],
+      provider: 'osrm',
+    });
+  });
+
+  it('normalizes saved-route CRUD and sends snake_case create/rename bodies', async () => {
+    const api = new MovementApi(client());
+    const listMock = fetchMock({ routes: [routeWire()], count: 1 });
+    await expect(api.listRoutes()).resolves.toEqual([{
+      id: 'route_1',
+      userId: 'u1',
+      name: 'Park loop',
+      profile: 'foot',
+      waypoints: [{ lat: 10, lon: 20 }, { lat: 10.001, lon: 20.001 }],
+      geometry,
+      steps,
+      distanceM: 125.4,
+      durationS: 93,
+      createdAt: '2026-11-29T09:00:00+00:00',
+      updatedAt: '2026-11-29T09:00:00+00:00',
+    }]);
+    expect(listMock.mock.calls[0][0]).toBe('http://core/v1/movement/routes');
+
+    const getMock = fetchMock(routeWire());
+    expect((await api.getRoute('route/1')).id).toBe('route_1');
+    expect(getMock.mock.calls[0][0]).toBe('http://core/v1/movement/routes/route%2F1');
+
+    const createMock = fetchMock(routeWire({ id: 'route_2' }), 201);
+    const created = await api.createRoute({
+      name: 'Park loop',
+      profile: 'foot',
+      waypoints: [{ lat: 10, lon: 20 }, { lat: 10.001, lon: 20.001 }],
+      geometry,
+      steps,
+      distanceM: 125.4,
+      durationS: 93.4,
+    });
+    expect(created.id).toBe('route_2');
+    const createInit = createMock.mock.calls[0][1] as RequestInit;
+    expect(createMock.mock.calls[0][0]).toBe('http://core/v1/movement/routes');
+    expect(createInit.method).toBe('POST');
+    expect(JSON.parse(String(createInit.body))).toEqual({
+      name: 'Park loop',
+      profile: 'foot',
+      waypoints: [{ lat: 10, lon: 20 }, { lat: 10.001, lon: 20.001 }],
+      geometry,
+      steps: [{
+        index: 0,
+        distance_m: 125.4,
+        duration_s: 93,
+        name: 'Park Lane',
+        type: 'turn',
+        modifier: 'left',
+        location: [20.001, 10.001],
+      }],
+      distance_m: 125.4,
+      duration_s: 93,
+    });
+
+    const renameMock = fetchMock(routeWire({ name: 'Evening loop' }));
+    expect((await api.renameRoute('route_2', 'Evening loop')).name).toBe('Evening loop');
+    const renameInit = renameMock.mock.calls[0][1] as RequestInit;
+    expect(renameInit.method).toBe('PATCH');
+    expect(JSON.parse(String(renameInit.body))).toEqual({ name: 'Evening loop' });
+
+    const deleteMock = fetchOnce(new Response(null, { status: 204 }));
+    await expect(api.deleteRoute('route_2')).resolves.toBeUndefined();
+    expect((deleteMock.mock.calls[0][1] as RequestInit).method).toBe('DELETE');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse({ detail: 'gone' }, 404)));
+    await expect(api.deleteRoute('route_gone')).resolves.toBeUndefined();
+  });
+
+  it('drops invalid coordinates and steps without throwing on missing or unknown fields', () => {
+    expect(normalizeRoutePlanResult({ ignored: true })).toEqual({
+      geometry: { type: 'LineString', coordinates: [] },
+      distanceM: 0,
+      durationS: 0,
+      steps: [],
+      waypoints: [],
+      provider: 'osrm',
+    });
+    expect(normalizePlannedRoute({})).toMatchObject({
+      id: '',
+      userId: '',
+      name: '',
+      profile: 'foot',
+      waypoints: [],
+      geometry: { type: 'LineString', coordinates: [] },
+      steps: [],
+      distanceM: 0,
+      durationS: 0,
+      createdAt: '',
+      updatedAt: '',
+    });
+    expect(normalizePlannedRouteStep({ type: 'turn', modifier: null })).toBeNull();
+    expect(normalizeRoutePlanResult({
+      geometry: { type: 'LineString', coordinates: [[20, 10], [999, 10], [20, 'bad']] },
+      waypoints: [[20, 10], [20, 91]],
+      steps: [{ name: 'missing location' }, {
+        index: '2', distance_m: '12.5', duration_s: '9', name: 'Lane',
+        type: 'continue', modifier: '', location: [20.001, 10.001],
+      }],
+    })).toMatchObject({
+      geometry: { coordinates: [[20, 10]] },
+      waypoints: [[20, 10]],
+      steps: [{
+        index: 2, distanceM: 12.5, durationS: 9, name: 'Lane',
+        type: 'continue', modifier: null, location: [20.001, 10.001],
+      }],
+    });
+  });
+
+  it('surfaces the router_unavailable detail as a CoreError', async () => {
+    fetchOnce(jsonResponse({
+      detail: { code: 'router_unavailable', message: 'routing service unavailable' },
+    }, 502));
+    const api = new MovementApi(client());
+
+    await expect(api.planRoute({
+      waypoints: [{ lat: 10, lon: 20 }, { lat: 10.001, lon: 20.001 }],
+    })).rejects.toMatchObject({
+      name: 'CoreError', status: 502, message: 'routing service unavailable',
+    });
   });
 });

@@ -13,6 +13,7 @@ duplicating a point or changing any total.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import sqlite3
@@ -20,12 +21,22 @@ from datetime import UTC, date, datetime
 from typing import Any
 
 from app.db.repositories.base import BaseRepo, dump_json, new_id
-from app.movement.types import Derived, Event, Place, Point, Session, Split, deg_to_e7
+from app.movement.types import (
+    Derived,
+    Event,
+    Place,
+    PlannedRoute,
+    Point,
+    Session,
+    Split,
+    deg_to_e7,
+)
 
 SESSION_KINDS = ("walk", "run", "other")
 SESSION_SOURCES = ("auto", "tap", "manual", "import")
 SESSION_STATUSES = ("pending", "recorded", "candidate", "dismissed")
 PLACE_KINDS = ("place", "home", "park", "trail", "other")
+ROUTE_PROFILES = ("foot",)
 EVENT_KINDS = (
     "start",
     "pause",
@@ -42,6 +53,11 @@ MAX_NOTE_CHARS = 4_000
 MAX_ROUTE_LABEL_CHARS = 300
 MAX_PLACE_NAME_CHARS = 300
 MAX_LIST_LIMIT = 100
+MAX_ROUTE_NAME_CHARS = 80
+MAX_ROUTE_WAYPOINTS = 25
+MAX_ROUTE_GEOMETRY_POINTS = 50_000
+MAX_ROUTE_STEPS = 5_000
+MAX_ROUTE_PAYLOAD_BYTES = 5 * 1024 * 1024
 #: Complete/recompute must load a whole session (24 h at 1 Hz is 86 400).
 MAX_POINTS_LIMIT = 100_000
 MAX_RADIUS_M = 100_000
@@ -79,7 +95,9 @@ def _choice(value: str, allowed: tuple[str, ...], field: str) -> str:
 def _text(value: str, field: str, cap: int) -> str:
     """Require a non-blank string capped at ``cap`` characters."""
     if not isinstance(value, str):
-        raise ValueError(f"{field} must be text")
+        # ValueError, not TypeError: every validation failure in this module is
+        # a ValueError so the HTTP layer maps it to one 400 path.
+        raise ValueError(f"{field} must be text")  # noqa: TRY004
     cleaned = value.strip()
     if not cleaned:
         raise ValueError(f"{field} must not be empty")
@@ -111,7 +129,9 @@ def _timestamp(value: str, field: str) -> str:
 def _finite(value: Any, field: str) -> float:
     """Coerce a finite number, rejecting bools and NaN/inf."""
     if isinstance(value, bool):
-        raise ValueError(f"{field} must be a number")
+        # ValueError, not TypeError: every validation failure in this module is
+        # a ValueError so the HTTP layer maps it to one 400 path.
+        raise ValueError(f"{field} must be a number")  # noqa: TRY004
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
@@ -135,9 +155,80 @@ def _longitude(value: Any) -> float:
     return number
 
 
+def _route_name(value: Any) -> str:
+    """Require a non-blank route name of at most 80 characters."""
+    if not isinstance(value, str):
+        raise ValueError("name must be text")  # noqa: TRY004 - repository contract
+    cleaned = value.strip()
+    if not 1 <= len(cleaned) <= MAX_ROUTE_NAME_CHARS:
+        raise ValueError(f"name must be between 1 and {MAX_ROUTE_NAME_CHARS} characters")
+    return cleaned
+
+
+def _route_waypoints(value: Any) -> list[dict[str, float]]:
+    """Validate ordered ``{lat, lon}`` waypoints and return a clean copy."""
+    if not isinstance(value, (list, tuple)) or not 2 <= len(value) <= MAX_ROUTE_WAYPOINTS:
+        raise ValueError(f"waypoints must contain between 2 and {MAX_ROUTE_WAYPOINTS} points")
+    cleaned: list[dict[str, float]] = []
+    for waypoint in value:
+        if not isinstance(waypoint, dict) or "lat" not in waypoint or "lon" not in waypoint:
+            raise ValueError("each waypoint must contain lat and lon")
+        cleaned.append(
+            {"lat": _latitude(waypoint["lat"]), "lon": _longitude(waypoint["lon"])}
+        )
+    return cleaned
+
+
+def _route_geometry(value: Any) -> dict[str, Any]:
+    """Validate a bounded GeoJSON LineString with finite ``[lon, lat]`` pairs."""
+    if not isinstance(value, dict) or value.get("type") != "LineString":
+        raise ValueError("geometry must be a GeoJSON LineString")
+    coordinates = value.get("coordinates")
+    if not isinstance(coordinates, (list, tuple)) or not (
+        2 <= len(coordinates) <= MAX_ROUTE_GEOMETRY_POINTS
+    ):
+        raise ValueError(
+            f"geometry must have between 2 and {MAX_ROUTE_GEOMETRY_POINTS} positions"
+        )
+    cleaned: list[list[float]] = []
+    for position in coordinates:
+        if not isinstance(position, (list, tuple)) or len(position) != 2:
+            raise ValueError("geometry positions must be [lon, lat] pairs")
+        cleaned.append([_longitude(position[0]), _latitude(position[1])])
+    return {"type": "LineString", "coordinates": cleaned}
+
+
+def _route_steps(value: Any) -> list[dict[str, Any]]:
+    """Require a bounded JSON array of instruction objects."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)) or len(value) > MAX_ROUTE_STEPS:
+        raise ValueError(f"steps must contain at most {MAX_ROUTE_STEPS} instructions")
+    if any(not isinstance(step, dict) for step in value):
+        raise ValueError("each step must be an object")
+    return list(value)
+
+
+def _route_duration(value: Any) -> int:
+    """Require an integer duration without coercing floats or booleans."""
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError("duration_s must be a non-negative integer")
+    return value
+
+
+def _route_json(value: Any, field: str) -> str:
+    """Serialize strict JSON so NaN/Infinity never reach SQLite's JSON CHECK."""
+    try:
+        return json.dumps(value, separators=(",", ":"), sort_keys=True, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must contain valid JSON values") from exc
+
+
 def _radius(value: Any) -> int:
     if isinstance(value, bool):
-        raise ValueError("radius_m must be a positive integer")
+        # ValueError, not TypeError: every validation failure in this module is
+        # a ValueError so the HTTP layer maps it to one 400 path.
+        raise ValueError("radius_m must be a positive integer")  # noqa: TRY004
     try:
         number = int(value)
     except (TypeError, ValueError) as exc:
@@ -814,12 +905,134 @@ class PlaceRepo(BaseRepo):
         return best
 
 
+class PlannedRouteRepo(BaseRepo):
+    """Saved walking routes; every operation is scoped to the owning user."""
+
+    table = "movement_planned_routes"
+
+    def create(
+        self,
+        user_id: str,
+        *,
+        name: str,
+        profile: str = "foot",
+        waypoints: list[dict[str, Any]],
+        geometry: dict[str, Any],
+        steps: list[dict[str, Any]] | None = None,
+        distance_m: float,
+        duration_s: int,
+    ) -> PlannedRoute:
+        """Validate and insert a planned route, returning the stored row.
+
+        Raises:
+            ValueError: if a name, profile, coordinate, metric, or payload is invalid.
+        """
+        clean_name = _route_name(name)
+        clean_profile = _choice(profile, ROUTE_PROFILES, "profile")
+        clean_waypoints = _route_waypoints(waypoints)
+        clean_geometry = _route_geometry(geometry)
+        clean_steps = _route_steps(steps)
+        clean_distance = _finite(distance_m, "distance_m")
+        if clean_distance < 0:
+            raise ValueError("distance_m must be non-negative")
+        clean_duration = _route_duration(duration_s)
+
+        waypoints_json = _route_json(clean_waypoints, "waypoints")
+        geometry_json = _route_json(clean_geometry, "geometry")
+        steps_json = _route_json(clean_steps, "steps")
+        payload_bytes = sum(
+            len(value.encode("utf-8"))
+            for value in (waypoints_json, geometry_json, steps_json)
+        )
+        if payload_bytes > MAX_ROUTE_PAYLOAD_BYTES:
+            raise ValueError(
+                f"route payload must not exceed {MAX_ROUTE_PAYLOAD_BYTES} bytes"
+            )
+
+        route_id = new_id("rte")
+        now = _now()
+        with self.write_transaction():
+            self.conn.execute(
+                """
+                INSERT INTO movement_planned_routes (
+                    id, user_id, name, profile, waypoints_json, geometry_json,
+                    steps_json, distance_m, duration_s, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    route_id,
+                    user_id,
+                    clean_name,
+                    clean_profile,
+                    waypoints_json,
+                    geometry_json,
+                    steps_json,
+                    clean_distance,
+                    clean_duration,
+                    now,
+                    now,
+                ),
+            )
+        return self.get(user_id, route_id)
+
+    def get(self, user_id: str, route_id: str) -> PlannedRoute:
+        """Fetch one route owned by ``user_id`` or raise ``LookupError``."""
+        row = self._one(
+            "SELECT * FROM movement_planned_routes WHERE id = ? AND user_id = ?",
+            (route_id, user_id),
+        )
+        if row is None:
+            raise LookupError(f"planned route {route_id!r} not found")
+        return PlannedRoute.from_row(row)
+
+    def list(self, user_id: str, *, limit: int = 50) -> list[PlannedRoute]:
+        """List the user's routes newest first, capped at 100 rows."""
+        safe_limit = max(1, min(MAX_LIST_LIMIT, int(limit)))
+        rows = self._all(
+            """
+            SELECT * FROM movement_planned_routes
+            WHERE user_id = ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (user_id, safe_limit),
+        )
+        return [PlannedRoute.from_row(row) for row in rows]
+
+    def rename(self, user_id: str, route_id: str, name: str) -> PlannedRoute:
+        """Rename an owned route and bump ``updated_at``."""
+        self.get(user_id, route_id)
+        clean_name = _route_name(name)
+        with self.write_transaction():
+            self.conn.execute(
+                "UPDATE movement_planned_routes SET name = ?, updated_at = ? "
+                "WHERE id = ? AND user_id = ?",
+                (clean_name, _now(), route_id, user_id),
+            )
+        return self.get(user_id, route_id)
+
+    def delete(self, user_id: str, route_id: str) -> None:
+        """Hard-delete an owned route; missing and foreign ids are no-ops."""
+        with self.write_transaction():
+            self.conn.execute(
+                "DELETE FROM movement_planned_routes WHERE id = ? AND user_id = ?",
+                (route_id, user_id),
+            )
+
+
 __all__ = [
     "EVENT_KINDS",
+    "MAX_ROUTE_GEOMETRY_POINTS",
+    "MAX_ROUTE_NAME_CHARS",
+    "MAX_ROUTE_PAYLOAD_BYTES",
+    "MAX_ROUTE_STEPS",
+    "MAX_ROUTE_WAYPOINTS",
     "PLACE_KINDS",
+    "ROUTE_PROFILES",
     "SESSION_KINDS",
     "SESSION_SOURCES",
     "SESSION_STATUSES",
     "PlaceRepo",
+    "PlannedRouteRepo",
     "SessionRepo",
 ]

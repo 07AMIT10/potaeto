@@ -43,7 +43,7 @@
 ### Task 1: Pattern and episode schema + repositories
 
 **Files:**
-- Create: `apps/orchestrator/app/db/migrations/0019_patterns.sql`
+- Create: `apps/orchestrator/app/db/migrations/0022_patterns.sql`
 - Create: `apps/orchestrator/app/db/repositories/patterns.py`
 - Test: `apps/orchestrator/tests/test_patterns_repo.py`
 
@@ -140,7 +140,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add apps/orchestrator/app/db/migrations/0019_patterns.sql apps/orchestrator/app/db/repositories/patterns.py apps/orchestrator/tests/test_patterns_repo.py
+git add apps/orchestrator/app/db/migrations/0022_patterns.sql apps/orchestrator/app/db/repositories/patterns.py apps/orchestrator/tests/test_patterns_repo.py
 git commit -m "feat(patterns): add pattern and episode schema and repositories"
 ```
 

@@ -12,9 +12,11 @@ import {
   AUDIOBOOK_STATE_EVENT,
   loadAudiobookBridge,
   type AudiobookBridge,
+  type AudiobookConfigureArgs,
   type AudiobookNativePlayRequest,
   type AudiobookNativeState,
 } from '@/lib/native/audiobook';
+import { resolveCoreBaseUrl } from '@/lib/core/config';
 import { HtmlAudioEngine } from './html-engine';
 import {
   clampPosition,
@@ -145,17 +147,49 @@ export function toNativePlayRequest(request: PlayRequest): AudiobookNativePlayRe
       title: chapter.title,
       startMs: chapter.startMs,
     })),
+    ...(request.chapterId ? { chapterId: request.chapterId } : {}),
   };
+}
+
+const DEVICE_TOKEN_STORAGE_KEY = 'potaeto_device_token';
+
+/**
+ * Core access for the native progress reporter. `null` when the WebView has no
+ * base URL or device token yet (unpaired, storage blocked, server render): the
+ * plugin then runs without background progress reporting.
+ */
+function buildConfigureArgs(): AudiobookConfigureArgs | null {
+  if (typeof window === 'undefined') return null;
+  let coreBaseUrl: string | null = null;
+  let authToken: string | null = null;
+  try {
+    coreBaseUrl = resolveCoreBaseUrl() || null;
+  } catch {
+    coreBaseUrl = null;
+  }
+  try {
+    authToken = window.localStorage.getItem(DEVICE_TOKEN_STORAGE_KEY);
+  } catch {
+    authToken = null;
+  }
+  if (!coreBaseUrl || !authToken) return null;
+  return { coreBaseUrl, authToken };
 }
 
 export interface NativeAudioEngineOptions {
   /** Injection point for tests and for a pre-warmed bridge. */
   loadBridge?: () => Promise<AudiobookBridge>;
   fallback?: HtmlAudioEngine;
+  /**
+   * Test injection for the `configure` arguments; returning `null` skips the
+   * call. Defaults to the core base URL plus the stored device token.
+   */
+  configureArgsProvider?: () => AudiobookConfigureArgs | null;
 }
 
 export class NativeAudioEngine implements AudioEngine {
   private readonly loadBridge: () => Promise<AudiobookBridge>;
+  private readonly configureArgsProvider: (() => AudiobookConfigureArgs | null) | null;
   private bridge: AudiobookBridge | null = null;
   private bridgePromise: Promise<boolean> | null = null;
   private fallback: HtmlAudioEngine | null = null;
@@ -168,12 +202,24 @@ export class NativeAudioEngine implements AudioEngine {
 
   constructor(options: NativeAudioEngineOptions = {}) {
     this.loadBridge = options.loadBridge ?? loadAudiobookBridge;
+    this.configureArgsProvider = options.configureArgsProvider ?? null;
     this.injectedFallback = options.fallback ?? null;
   }
 
-  getState(): Promise<PlayerState> {
+  async getState(): Promise<PlayerState> {
     if (this.fallback) return this.fallback.getState();
-    if (!this.bridge) return Promise.resolve({ ...this.state });
+    // The bridge is usually cold here (no load/play yet, e.g. on mount): warm
+    // it so a native session that is already playing is reported. On web or
+    // desktop `ensureBridge` degrades to the HTML engine exactly as before.
+    if (!this.bridge) {
+      const ready = await this.ensureBridge();
+      if (!ready) {
+        // `this.fallback` may have been set by the degrade inside
+        // `ensureBridge`; the assertion defeats the stale null-narrowing.
+        const engine = this.fallback as HtmlAudioEngine | null;
+        return engine ? engine.getState() : { ...this.state };
+      }
+    }
     return this.runCommand(AUDIOBOOK_COMMANDS.getState).then((state) => state ?? { ...this.state });
   }
 
@@ -298,6 +344,7 @@ export class NativeAudioEngine implements AudioEngine {
           this.bridge = bridge;
           this.publish(mapNativeState(raw, this.state));
           await this.attachListener(bridge);
+          await this.configureBridge(bridge);
           return true;
         } catch {
           if (attempt < 5) {
@@ -313,6 +360,22 @@ export class NativeAudioEngine implements AudioEngine {
       return false;
     })();
     return this.bridgePromise;
+  }
+
+  /**
+   * Hand the plugin the core base URL and device token once, so the native
+   * reporter can persist progress while the WebView is backgrounded. The token
+   * is only passed as a command argument and is never logged. Best-effort: a
+   * rejected `configure` must not fail the (already successful) initialization.
+   */
+  private async configureBridge(bridge: AudiobookBridge): Promise<void> {
+    const args = this.configureArgsProvider?.() ?? buildConfigureArgs();
+    if (!args) return;
+    try {
+      await bridge.invoke(AUDIOBOOK_COMMANDS.configure, { ...args });
+    } catch {
+      // Background progress reporting is optional; playback continues.
+    }
   }
 
   private async attachListener(bridge: AudiobookBridge): Promise<void> {

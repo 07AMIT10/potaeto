@@ -14,6 +14,7 @@ const PLUGIN = 'audiobook';
 /** Commands registered by the Rust bridge. */
 export const AUDIOBOOK_COMMANDS = {
   initialize: `plugin:${PLUGIN}|initialize`,
+  configure: `plugin:${PLUGIN}|configure`,
   play: `plugin:${PLUGIN}|play`,
   pause: `plugin:${PLUGIN}|pause`,
   resume: `plugin:${PLUGIN}|resume`,
@@ -22,10 +23,13 @@ export const AUDIOBOOK_COMMANDS = {
   setRate: `plugin:${PLUGIN}|set_rate`,
   setSleepTimer: `plugin:${PLUGIN}|set_sleep_timer`,
   getState: `plugin:${PLUGIN}|get_state`,
+  consumeOpenPlayer: `plugin:${PLUGIN}|consume_open_player`,
   dispose: `plugin:${PLUGIN}|dispose`,
 } as const;
 
 export const AUDIOBOOK_STATE_EVENT = 'state';
+/** Pushed when the media notification / session activity asks for the player. */
+export const AUDIOBOOK_OPEN_EVENT = 'open_player';
 
 export interface PluginListenerHandle {
   unregister: () => Promise<void> | void;
@@ -80,6 +84,58 @@ export async function loadAudiobookBridge(): Promise<AudiobookBridge> {
 }
 
 /**
+ * Ask the plugin whether the media notification requested the player (the
+ * Kotlin side exposes the pending flag through the session-activity intent).
+ * Best effort: `null` when the bridge or the command is unavailable.
+ */
+export async function consumeOpenPlayer(): Promise<AudiobookOpenPlayerResult | null> {
+  try {
+    const bridge = await loadAudiobookBridge();
+    const result = await bridge.invoke<AudiobookOpenPlayerResult>(
+      AUDIOBOOK_COMMANDS.consumeOpenPlayer,
+    );
+    return {
+      open: Boolean(result?.open),
+      mediaId: typeof result?.mediaId === 'string' ? result.mediaId : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Listen for `open_player` pushes (media notification tap). Returns an
+ * unregister handle, or `null` when the bridge is unavailable.
+ */
+export async function addOpenPlayerListener(
+  callback: (payload: AudiobookOpenPlayerResult) => void,
+): Promise<PluginListenerHandle | null> {
+  try {
+    const bridge = await loadAudiobookBridge();
+    return await bridge.addPluginListener<AudiobookOpenPlayerResult>(
+      PLUGIN,
+      AUDIOBOOK_OPEN_EVENT,
+      callback,
+    );
+  } catch {
+    return null;
+  }
+}
+
+/** Arguments for `plugin:audiobook|configure` (core access for the reporter). */
+export interface AudiobookConfigureArgs {
+  coreBaseUrl: string | null;
+  /** Device bearer token. Only ever passed to the plugin, never logged. */
+  authToken: string | null;
+}
+
+/** Result of `plugin:audiobook|consume_open_player` (camelCase keys). */
+export interface AudiobookOpenPlayerResult {
+  open: boolean;
+  mediaId: string | null;
+}
+
+/**
  * Raw `AudioState` pushed by the Kotlin/Rust side. Field names are accepted in
  * both camelCase and snake_case so a plugin JSON rename cannot break the UI.
  */
@@ -113,4 +169,6 @@ export interface AudiobookNativePlayRequest {
   rate: number;
   isHls: boolean;
   chapters: Array<{ title: string; startMs: number }>;
+  /** Chapter the native progress reporter should attribute playback to. */
+  chapterId?: string;
 }

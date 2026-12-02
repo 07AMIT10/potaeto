@@ -65,6 +65,7 @@ function makeBridge(overrides: Partial<MovementBridge> = {}): MovementBridge {
     requestForegroundPermissions: vi.fn(async () => allGranted),
     openSystemSettings: vi.fn(async () => allGranted),
     onState: vi.fn(async () => ({ unregister: vi.fn() })),
+    onPosition: vi.fn(async () => ({ unregister: vi.fn() })),
     ...overrides,
   };
 }

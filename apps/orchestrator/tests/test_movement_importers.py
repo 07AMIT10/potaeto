@@ -82,6 +82,41 @@ def test_parsers_reject_malformed_input():
         parse_gpx(b'<?xml version="1.0"?><notgpx/>')
 
 
+def test_parsers_reject_dtd_bearing_documents():
+    # Well-formed documents that differ from the clean fixtures only by a
+    # harmless DTD: the declaration alone is the reason they are rejected,
+    # because GPX/TCX never need one.
+    gpx_body = CLEAN_GPX.read_bytes().split(b"?>", 1)[1]
+    tcx_body = CLEAN_TCX.read_bytes().split(b"?>", 1)[1]
+    doctype_gpx = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<!DOCTYPE gpx [<!ENTITY laughs "ha">]>' + gpx_body
+    )
+    doctype_tcx = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b"<!DOCTYPE TrainingCenterDatabase>" + tcx_body
+    )
+
+    with pytest.raises(ValueError, match="must not declare a DTD"):
+        parse_gpx(doctype_gpx)
+    with pytest.raises(ValueError, match="must not declare a DTD"):
+        parse_tcx(doctype_tcx)
+
+    # Case-insensitive: lowercase and entity-only variants are equally rejected.
+    with pytest.raises(ValueError, match="must not declare a DTD"):
+        parse_gpx(doctype_gpx.replace(b"<!DOCTYPE", b"<!doctype"))
+    with pytest.raises(ValueError, match="must not declare a DTD"):
+        parse_tcx(doctype_tcx.replace(b"<!ENTITY", b"<!entity"))
+    with pytest.raises(ValueError, match="must not declare a DTD"):
+        parse_gpx(
+            CLEAN_GPX.read_bytes().replace(b"<gpx ", b'<!ENTITY laughs "ha"><gpx ', 1)
+        )
+
+    # The same bytes without a DTD still parse.
+    assert parse_gpx(CLEAN_GPX.read_bytes())
+    assert parse_tcx(CLEAN_TCX.read_bytes())
+
+
 def test_detect_format_maps_extensions_and_content_types():
     assert detect_format("walk.gpx", None) == "gpx"
     assert detect_format("walk.TCX", None) == "tcx"

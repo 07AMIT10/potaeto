@@ -13,6 +13,7 @@ import type {
 import { MovementApi } from '@/lib/movement/api';
 import { useCore } from '@/components/providers/CoreProvider';
 import { MovementMap } from './MovementMap';
+import { nearestSampleIndex, sampleSummary } from './MovementMapCanvas';
 import { SessionChart } from './SessionChart';
 import { SessionDetail } from './SessionDetail';
 
@@ -100,6 +101,62 @@ vi.mock('uplot', () => ({
     destroy() {}
   },
 }));
+
+// The real canvas needs WebGL2. In capture mode a stub records the props the
+// detail page forwards and exposes a button that selects a sample, so map-only
+// interactions can be exercised without a GL context. Outside capture mode the
+// real canvas is used, preserving the existing MapLibre style tests.
+const canvasSpy = vi.hoisted(() => ({
+  capture: false,
+  props: null as Record<string, any> | null,
+}));
+
+vi.mock('./MovementMapCanvas', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./MovementMapCanvas')>();
+  const React = await import('react');
+  return {
+    ...actual,
+    default: (props: Record<string, any>) => {
+      if (!canvasSpy.capture) return React.createElement(actual.default, props as never);
+      canvasSpy.props = props;
+      return React.createElement(
+        'div',
+        {
+          'data-testid': 'mock-map-canvas',
+          'data-chevrons': String(props.chevrons),
+          'data-highlight': props.highlightRange
+            ? `${props.highlightRange.fromM}-${props.highlightRange.toM}`
+            : 'none',
+        },
+        React.createElement(
+          'button',
+          { type: 'button', onClick: () => props.onSampleSelect?.(1) },
+          'simulate sample select',
+        ),
+      );
+    },
+  };
+});
+
+/** Minimal style response so `MovementMap` renders the canvas stub. */
+function mapStyleResponse(): Response {
+  return {
+    ok: true,
+    status: 200,
+    headers: {
+      get: (name: string) =>
+        name === 'content-type' ? 'application/json' : null,
+    },
+    text: async () =>
+      JSON.stringify({
+        version: 8,
+        glyphs: '/map/glyphs/{fontstack}/{range}.pbf',
+        sprite: '/map/sprites/light',
+        sources: {},
+        layers: [],
+      }),
+  } as unknown as Response;
+}
 
 const lap = (overrides: Partial<MovementSplit> = {}): MovementSplit => ({
   idx: 0,
@@ -208,6 +265,8 @@ const api = {
 beforeEach(() => {
   uplotInstances.length = 0;
   mapInstances.length = 0;
+  canvasSpy.capture = false;
+  canvasSpy.props = null;
   Object.values(api).forEach((mock) => mock.mockReset());
 
   api.getSession.mockResolvedValue(detail());
@@ -237,6 +296,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.clearAllMocks();
@@ -344,8 +404,16 @@ describe('SessionDetail', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /delete this walk/i }));
     expect(api.deleteSession).not.toHaveBeenCalled();
-    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    const dialog = screen.getByRole('alertdialog');
+    expect(dialog).toBeInTheDocument();
+    // Focus moves into the dialog when it opens…
+    expect(dialog).toHaveFocus();
 
+    fireEvent.click(screen.getByRole('button', { name: /cancel/i }));
+    // …and returns to the trigger when it closes.
+    expect(screen.getByRole('button', { name: /delete this walk/i })).toHaveFocus();
+
+    fireEvent.click(screen.getByRole('button', { name: /delete this walk/i }));
     fireEvent.click(screen.getByRole('button', { name: /delete permanently/i }));
     await waitFor(() => {
       expect(api.deleteSession).toHaveBeenCalledWith('act_1');
@@ -465,6 +533,133 @@ describe('SessionDetail', () => {
     expect(screen.getByTestId('map-cursor')).toBeInTheDocument();
     expect(screen.getByTestId('chart-cursor')).toHaveTextContent('1:00');
   });
+
+  it('enables chevrons and sample selection on the map canvas', async () => {
+    canvasSpy.capture = true;
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(mapStyleResponse()));
+
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="/map/style.json" />);
+
+    const canvas = await screen.findByTestId('mock-map-canvas');
+    expect(canvas).toHaveAttribute('data-chevrons', 'true');
+    expect(canvasSpy.props?.onSampleSelect).toEqual(expect.any(Function));
+  });
+
+  it('shows a text equivalent for a sample selected on the route', async () => {
+    canvasSpy.capture = true;
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(mapStyleResponse()));
+
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="/map/style.json" />);
+
+    await screen.findByTestId('mock-map-canvas');
+    expect(screen.getByTestId('sample-readout')).toHaveTextContent(
+      /tap the route/i,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'simulate sample select' }));
+
+    const readout = screen.getByTestId('sample-readout');
+    expect(readout).toHaveTextContent('At 1:00');
+    expect(readout).toHaveTextContent('4:04 /km');
+    expect(screen.getByTestId('chart-cursor')).toHaveTextContent('At 1:00');
+  });
+
+  it('toggles the plotted metric with an accessible pressed state', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+    await screen.findByTestId('session-chart');
+
+    const speed = screen.getByRole('button', { name: 'Speed' });
+    const elevation = screen.getByRole('button', { name: 'Elevation' });
+    expect(speed).toHaveAttribute('aria-pressed', 'true');
+    expect(elevation).toHaveAttribute('aria-pressed', 'false');
+    expect(uplotInstances.at(-1)?.opts.series).toHaveLength(2);
+
+    fireEvent.click(elevation);
+
+    expect(speed).toHaveAttribute('aria-pressed', 'false');
+    expect(elevation).toHaveAttribute('aria-pressed', 'true');
+    const plot = uplotInstances.at(-1);
+    expect(plot?.opts.series).toHaveLength(2);
+    expect(plot?.opts.series[1].scale).toBe('ele');
+    expect(plot?.opts.axes[1].scale).toBe('ele');
+    expect((plot?.data as number[][])[1]).toEqual([10, 13, 18]);
+  });
+
+  it('plays the marker at 10x, pauses, and resumes from the same sample', async () => {
+    render(<SessionDetail sessionId="act_1" mapStyleUrl="" />);
+    await screen.findByTestId('session-chart');
+
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+      expect(screen.getByRole('button', { name: 'Pause' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      act(() => {
+        vi.advanceTimersByTime(6_000);
+      });
+      expect(screen.getByTestId('chart-cursor')).toHaveTextContent('At 1:00');
+      expect(screen.getByTestId('map-cursor')).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Pause' }));
+      act(() => {
+        vi.advanceTimersByTime(20_000);
+      });
+      expect(screen.getByTestId('chart-cursor')).toHaveTextContent('At 1:00');
+      expect(screen.getByRole('button', { name: 'Play' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Play' }));
+      act(() => {
+        vi.advanceTimersByTime(7_000);
+      });
+      expect(screen.getByTestId('chart-cursor')).toHaveTextContent('At 2:00');
+      expect(screen.getByRole('button', { name: 'Play' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('highlights the selected split on the map and clears it on a second click', async () => {
+    canvasSpy.capture = true;
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(mapStyleResponse()));
+    const scrollIntoView = vi.fn();
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: scrollIntoView,
+    });
+
+    try {
+      render(<SessionDetail sessionId="act_1" mapStyleUrl="/map/style.json" />);
+
+      const canvas = await screen.findByTestId('mock-map-canvas');
+      expect(canvas).toHaveAttribute('data-highlight', 'none');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Split 1' }));
+      expect(screen.getByTestId('mock-map-canvas')).toHaveAttribute(
+        'data-highlight',
+        '0-1000',
+      );
+      expect(scrollIntoView).toHaveBeenCalledWith(
+        expect.objectContaining({ block: 'start' }),
+      );
+
+      fireEvent.click(screen.getByRole('button', { name: 'Split 1' }));
+      expect(screen.getByTestId('mock-map-canvas')).toHaveAttribute(
+        'data-highlight',
+        'none',
+      );
+    } finally {
+      Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+    }
+  });
 });
 
 describe('SessionChart', () => {
@@ -476,10 +671,36 @@ describe('SessionChart', () => {
 
     const plot = uplotInstances.at(-1);
     expect(plot).toBeTruthy();
+    expect(plot?.opts.series[1].scale).toBe('speed');
+    expect((plot?.data as number[][])[1]).toEqual([14.04, 14.76, 15.48]);
     act(() => {
       plot!.opts.hooks.setCursor[0]({ cursor: { idx: 2 } });
     });
 
+    expect(onCursor).toHaveBeenCalledWith(2);
+  });
+
+  it('plots only the requested metric with its own axis', () => {
+    const onCursor = vi.fn();
+    render(
+      <SessionChart
+        samples={samples()}
+        cursorIndex={null}
+        onCursor={onCursor}
+        metric="elevation"
+      />,
+    );
+
+    expect(screen.getByRole('region', { name: 'Elevation' })).toBeInTheDocument();
+    const plot = uplotInstances.at(-1);
+    expect(plot?.opts.scales.ele).toEqual({ auto: true });
+    expect(plot?.opts.scales.speed).toBeUndefined();
+    expect(plot?.opts.axes[1].scale).toBe('ele');
+    expect((plot?.data as number[][])[1]).toEqual([10, 13, 18]);
+
+    act(() => {
+      plot!.opts.hooks.setCursor[0]({ cursor: { idx: 2 } });
+    });
     expect(onCursor).toHaveBeenCalledWith(2);
   });
 
@@ -520,6 +741,17 @@ describe('SessionChart', () => {
 
     expect(screen.getByTestId('chart-cursor')).toHaveTextContent('At 1:00');
     expect(screen.getByTestId('map-cursor')).toBeInTheDocument();
+  });
+});
+
+describe('MovementMapCanvas helpers', () => {
+  it('finds the nearest sample in metre space and summarizes it', () => {
+    expect(nearestSampleIndex(samples(), 0.0101, 0.008)).toBe(1);
+    const summary = sampleSummary(samples(), 1);
+    expect(summary?.elapsedS).toBe(60);
+    expect(summary?.paceSecKm).toBeCloseTo(1000 / 4.1, 5);
+    expect(summary?.distanceM).toBeGreaterThan(1300);
+    expect(summary?.elevationM).toBe(13);
   });
 });
 

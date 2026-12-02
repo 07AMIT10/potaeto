@@ -74,6 +74,12 @@ export interface PlayRequest {
   assetId?: string | null;
   /** Work owning the recording, used to scope UI state across chapters. */
   workId?: string;
+  /**
+   * Progress chapter for the native reporter: forwarded in the native play
+   * request so the Kotlin-side reporter can write progress for the right
+   * chapter while the WebView is backgrounded.
+   */
+  chapterId?: string | null;
   title: string;
   artist: string;
   artworkUrl?: string;

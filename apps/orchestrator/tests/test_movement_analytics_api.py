@@ -19,6 +19,7 @@ import pytest
 from app.auth.pairing import PairingService
 from app.db.repositories.movement import SessionRepo
 from app.db.repositories.users import UserRepo
+from app.movement import analytics
 from app.movement.settings import movement_settings
 from app.movement.types import Derived, Point
 
@@ -149,6 +150,13 @@ def _raw_dir(monkeypatch, tmp_path) -> Path:
     return raw
 
 
+def _set_rate_limits(client, **overrides) -> None:
+    """Point the test app's settings at tighter movement budgets."""
+    from dataclasses import replace
+
+    client.app.state.settings = replace(client.app.state.settings, **overrides)
+
+
 def test_analytics_routes_require_device_auth(client):
     assert client.get(f"{PREFIX}/summary").status_code == 401
     assert client.get(f"{PREFIX}/trend").status_code == 401
@@ -268,6 +276,56 @@ def test_summary_places_late_utc_session_on_the_next_local_day(
     assert next_day.json()["sessions"] == 1
     assert next_day.json()["from_date"] == "2026-06-08"
     assert previous_day.json()["sessions"] == 0
+
+
+def test_summary_groups_by_local_days_across_a_dst_change(
+    client, api_db, auth_headers
+):
+    """A spring-forward day must keep real local-midnight windows.
+
+    Europe/Berlin 2026-03-29 springs from UTC+1 to UTC+2. Both sessions below
+    start on the same UTC date (2026-03-29), but they belong to two different
+    local days (23:30 on the 29th and 00:30 on the 30th), so a fixed offset
+    would put them in one bucket while the zone-aware window must not.
+    """
+    # Berlin's local midnights around the transition are not 24 h apart.
+    assert analytics.local_midnight_utc(
+        date(2026, 3, 29), BERLIN
+    ) == datetime(2026, 3, 28, 23, 0, tzinfo=UTC)
+    assert analytics.local_midnight_utc(
+        date(2026, 3, 30), BERLIN
+    ) == datetime(2026, 3, 29, 22, 0, tzinfo=UTC)
+
+    _seed(
+        api_db,
+        "act_dst_sunday",
+        started=_local(date(2026, 3, 29), 23, 30),
+        moving_s=1200,
+        distance_m=1600.0,
+    )
+    _seed(
+        api_db,
+        "act_dst_monday",
+        started=_local(date(2026, 3, 30), 0, 30),
+        moving_s=1200,
+        distance_m=1600.0,
+    )
+
+    sunday = client.get(
+        f"{PREFIX}/summary",
+        params={"from": "2026-03-29", "to": "2026-03-29", "tz": "Europe/Berlin"},
+        headers=auth_headers,
+    )
+    monday = client.get(
+        f"{PREFIX}/summary",
+        params={"from": "2026-03-30", "to": "2026-03-30", "tz": "Europe/Berlin"},
+        headers=auth_headers,
+    )
+
+    assert sunday.status_code == 200
+    assert sunday.json()["sessions"] == 1
+    assert monday.status_code == 200
+    assert monday.json()["sessions"] == 1
 
 
 def test_summary_timezone_precedence_query_then_env_then_server(
@@ -670,6 +728,39 @@ def test_export_gpx_is_privacy_safe(client, api_db, auth_headers):
     assert exported[-1].longitude == pytest.approx(points[-1].lon)
 
 
+def test_export_gpx_clamps_a_legacy_out_of_range_sample(
+    client, api_db, auth_headers
+):
+    """A row written before the ingest bound must not 500 the export."""
+    _seed(api_db, "act_legacy", started=datetime(2024, 1, 1, tzinfo=UTC))
+    # The largest instant SQLite can store (2**63 - 1 ms): far outside the
+    # ingest bound, and fatal for datetime.fromtimestamp without the clamp.
+    legacy = SessionRepo(api_db).add_points(
+        "auth-user",
+        "act_legacy",
+        [
+            Point(
+                t_ms=2**63 - 1,
+                lat=0.0,
+                lon=0.0,
+                ele_m=10.0,
+                accuracy_m=4.0,
+            )
+        ],
+    )
+    assert legacy == 0
+
+    response = client.get(
+        f"{PREFIX}/sessions/act_legacy/export.gpx", headers=auth_headers
+    )
+
+    assert response.status_code == 200
+    document = gpxpy.parse(response.text)
+    assert document.tracks[0].segments[0].points[0].time == datetime(
+        2100, 1, 1, tzinfo=UTC
+    )
+
+
 def test_import_creates_a_recorded_session_and_replays_are_idempotent(
     client, api_db, auth_headers, monkeypatch, tmp_path
 ):
@@ -748,6 +839,79 @@ def test_import_rejects_unsupported_extensions_and_oversized_files(
 
     assert unsupported.status_code == 400
     assert oversized.status_code == 413
+
+
+def test_import_rejects_a_dtd_and_cleans_the_raw_file(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    # Well-formed GPX whose only sin is a DTD declaration.
+    doctype_gpx = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<!DOCTYPE gpx [<!ENTITY laughs "ha">]>'
+        + CLEAN_GPX.read_bytes().split(b"?>", 1)[1]
+    )
+
+    response = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("dtd.gpx", doctype_gpx, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 400
+    assert "DTD" in response.json()["error"]["message"]
+    # The stored raw bytes never outlive the failed parse.
+    assert list(raw_dir.iterdir()) == []
+    assert _count_sessions(api_db) == 0
+
+
+def test_import_rejects_zero_timed_points_and_cleans_the_raw_file(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    """A well-formed GPX with no timed track points is a 400, not a session.
+
+    The parse failure path must also unlink the raw bytes it just stored.
+    """
+    raw_dir = _raw_dir(monkeypatch, tmp_path)
+    untimed = (
+        b'<?xml version="1.0" encoding="UTF-8"?>'
+        b'<gpx version="1.1" creator="fixture" '
+        b'xmlns="http://www.topografix.com/GPX/1/1"><trk><name>no time</name>'
+        b"<trkseg><trkpt lat=\"0.000000000\" lon=\"0.000000000\">"
+        b"<ele>10.00</ele></trkpt></trkseg></trk></gpx>"
+    )
+
+    response = client.post(
+        f"{PREFIX}/import",
+        files={"file": ("untimed.gpx", untimed, "application/gpx+xml")},
+        headers=auth_headers,
+    )
+
+    assert response.status_code == 400
+    assert "timed track points" in response.json()["error"]["message"]
+    assert list(raw_dir.iterdir()) == []
+    assert _count_sessions(api_db) == 0
+
+
+def test_import_is_rate_limited_per_device(
+    client, api_db, auth_headers, monkeypatch, tmp_path
+):
+    _raw_dir(monkeypatch, tmp_path)
+    _set_rate_limits(client, rate_limit_movement_import_per_min=2)
+    data = CLEAN_GPX.read_bytes()
+    files = {"file": ("clean.gpx", data, "application/gpx+xml")}
+
+    # Identical bytes are a cheap replay, so two honest uploads fit the budget.
+    assert client.post(f"{PREFIX}/import", files=files, headers=auth_headers).status_code == 200
+    assert client.post(f"{PREFIX}/import", files=files, headers=auth_headers).status_code == 200
+
+    exceeded = client.post(f"{PREFIX}/import", files=files, headers=auth_headers)
+    assert exceeded.status_code == 429
+    assert exceeded.headers["retry-after"] == "60"
+    body = exceeded.json()
+    assert body["error"]["code"] == "rate_limited"
+    assert body["error"]["message"]
+    assert _count_sessions(api_db) == 1
 
 
 def test_delete_removes_raw_bytes_only_when_nobody_shares_them(

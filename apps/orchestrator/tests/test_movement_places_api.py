@@ -122,11 +122,14 @@ def test_places_crud_is_user_scoped(client, api_db, auth_headers):
         ).status_code
         == 404
     )
+    # A foreign delete is a replay-safe 204 that deletes nothing: a foreign id
+    # is indistinguishable from a missing one, and the owner's place survives.
     assert (
         client.delete(f"{PREFIX}/places/{place['id']}", headers=other).status_code
-        == 404
+        == 204
     )
     assert len(client.get(f"{PREFIX}/places", headers=auth_headers).json()["places"]) == 1
+    assert client.get(f"{PREFIX}/places", headers=other).json()["places"] == []
 
 
 def test_deleting_a_place_hard_deletes_it_and_clears_linked_sessions(
@@ -224,11 +227,18 @@ def test_a_tie_between_overlapping_places_prefers_the_smaller_radius(
     assert completed.json()["session"]["place_id"] == narrow["id"]
 
 
-def test_patch_and_delete_foreign_or_missing_places_are_404(client, auth_headers):
+def test_patch_missing_place_is_404_and_delete_stays_replay_safe(
+    client, auth_headers
+):
     missing = "plc_doesnotexist"
     assert (
         client.patch(
             f"{PREFIX}/places/{missing}", json={"name": "x"}, headers=auth_headers
         ).status_code
         == 404
+    )
+    # A delete of a missing (or foreign) place is a 204, like a session delete.
+    assert (
+        client.delete(f"{PREFIX}/places/{missing}", headers=auth_headers).status_code
+        == 204
     )

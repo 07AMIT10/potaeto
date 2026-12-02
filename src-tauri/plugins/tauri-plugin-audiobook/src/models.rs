@@ -49,6 +49,10 @@ pub struct PlayRequest {
     /// `true` selects the HLS media source and `application/x-mpegURL`.
     #[serde(default)]
     pub is_hls: bool,
+    /// Chapter the playback was started at. Echoed in background progress
+    /// writes so the server can attribute a position to a chapter.
+    #[serde(default)]
+    pub chapter_id: Option<String>,
     /// Chapter markers, forwarded to the media item extras for lock-screen UIs.
     #[serde(default)]
     pub chapters: Vec<Chapter>,
@@ -66,9 +70,41 @@ impl Default for PlayRequest {
             start_position_ms: 0,
             rate: 1.0,
             is_hls: false,
+            chapter_id: None,
             chapters: Vec::new(),
         }
     }
+}
+
+/// Arguments of `plugin:audiobook|configure` (`{ coreBaseUrl, authToken }`).
+///
+/// The webview hands the native player the core API location and the current
+/// auth token so the foreground service can keep writing listening progress
+/// while the app is backgrounded (the WebView freezes there, so the JS-side
+/// progress writer stops). Both fields are optional: clearing them, or never
+/// calling `configure`, disables native progress reporting.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ConfigureArgs {
+    /// Base URL of the core API, without a trailing slash; `null` clears it.
+    pub core_base_url: Option<String>,
+    /// Bearer token for the progress `Authorization` header; `null` clears it.
+    pub auth_token: Option<String>,
+}
+
+/// Result of `plugin:audiobook|consume_open_player` and the payload of the
+/// `open_player` event.
+///
+/// Tells the webview whether the user tapped the media notification (or cold
+/// started the app from it) to open the player, and which item the
+/// notification was showing so the player screen can navigate there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenPlayerState {
+    /// `true` when an "open the player" request was pending.
+    pub open: bool,
+    /// Media id the notification referred to, when known.
+    pub media_id: Option<String>,
 }
 
 /// Snapshot of the native player.

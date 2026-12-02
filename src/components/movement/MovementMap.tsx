@@ -5,6 +5,7 @@ import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { resolveCoreBaseUrl } from '@/lib/core/config';
 import type { MovementRoute, MovementSample } from '@/lib/movement/types';
 import { loadMapStyle, type MapStyleSpec } from './mapStyle';
+import type { MovementMapLive } from './MovementMapCanvas';
 
 /**
  * The style is self-hosted by the core: a JSON with local glyphs/sprites and a
@@ -53,7 +54,7 @@ export function movementCsp(coreBaseUrl?: string): string {
       process.env.NODE_ENV === 'production' ? '' : " 'unsafe-eval'"
     }`,
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob:",
+    `img-src 'self' data: blob:${origin ? ` ${origin}` : ''}`,
     "font-src 'self'",
     `connect-src 'self'${origin ? ` ${origin}` : ''}`,
     "worker-src 'self' blob:",
@@ -148,6 +149,67 @@ function projectRoute(
   };
 }
 
+/**
+ * Project the live breadcrumb (and its dot) into the same 100x100 fallback
+ * viewBox used for recorded routes. No map library is involved, so this keeps
+ * working when WebGL2 is missing.
+ */
+interface ProjectedLive {
+  points: string;
+  last: [number, number] | null;
+}
+
+function projectLive(live: MovementMapLive | undefined): ProjectedLive {
+  if (!live) return { points: '', last: null };
+  const track = live.track.filter(
+    ([lon, lat]) => Number.isFinite(lon) && Number.isFinite(lat),
+  );
+  const extra: Array<[number, number]> =
+    live.last && Number.isFinite(live.last.lon) && Number.isFinite(live.last.lat)
+      ? [[live.last.lon, live.last.lat]]
+      : [];
+  const all = [...track, ...extra];
+  if (all.length === 0) return { points: '', last: null };
+
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  for (const [lon, lat] of all) {
+    minLon = Math.min(minLon, lon);
+    maxLon = Math.max(maxLon, lon);
+    minLat = Math.min(minLat, lat);
+    maxLat = Math.max(maxLat, lat);
+  }
+
+  const lonSpan = maxLon - minLon;
+  const latSpan = maxLat - minLat;
+  const lonScale = Math.max(Math.cos((((minLat + maxLat) / 2) * Math.PI) / 180), 0.01);
+  const drawWidth = 100 - FALLBACK_PADDING * 2;
+  const drawHeight = 100 - FALLBACK_PADDING * 2;
+  const scaleX = lonSpan > 0 ? drawWidth / (lonSpan * lonScale) : Infinity;
+  const scaleY = latSpan > 0 ? drawHeight / latSpan : Infinity;
+  const scale = Number.isFinite(Math.min(scaleX, scaleY))
+    ? Math.min(scaleX, scaleY)
+    : drawHeight;
+  const offsetX = FALLBACK_PADDING + (drawWidth - lonSpan * lonScale * scale) / 2;
+  const offsetY = FALLBACK_PADDING + (drawHeight - latSpan * scale) / 2;
+  const project = (lon: number, lat: number): [number, number] => [
+    offsetX + (lon - minLon) * lonScale * scale,
+    offsetY + (maxLat - lat) * scale,
+  ];
+
+  return {
+    points: track
+      .map(([lon, lat]) => {
+        const [x, y] = project(lon, lat);
+        return `${x.toFixed(2)},${y.toFixed(2)}`;
+      })
+      .join(' '),
+    last: extra.length > 0 ? project(extra[0][0], extra[0][1]) : null,
+  };
+}
+
 const GRID_STYLE: CSSProperties = {
   backgroundImage:
     'linear-gradient(to right, var(--card-border) 1px, transparent 1px), linear-gradient(to bottom, var(--card-border) 1px, transparent 1px)',
@@ -165,6 +227,18 @@ export interface MovementMapProps {
    * default, so the style is never fetched from the bundle origin by mistake.
    */
   coreBaseUrl?: string;
+  /** Live breadcrumb overlay; additive, recorded-session maps omit it. */
+  live?: MovementMapLive;
+  /** Called when the user drags the map, so the Now view can stop following. */
+  onUserPan?: () => void;
+  /** Draw direction chevrons along the recorded route. Defaults to false. */
+  chevrons?: boolean;
+  /** Thicker overlay for the selected split's distance range. */
+  highlightRange?: { fromM: number; toM: number } | null;
+  /** Called with the nearest sample index when the recorded route is clicked. */
+  onSampleSelect?: (index: number) => void;
+  /** Show a nearest-sample popup on route clicks; defaults to onSampleSelect. */
+  popupSample?: boolean;
 }
 
 /**
@@ -178,6 +252,12 @@ export function MovementMap({
   samples,
   cursorIndex,
   coreBaseUrl,
+  live,
+  onUserPan,
+  chevrons = false,
+  highlightRange = null,
+  onSampleSelect,
+  popupSample,
 }: MovementMapProps) {
   const origin = useMemo(() => coreOrigin(coreBaseUrl), [coreBaseUrl]);
   // Keyed by URL + origin so a new core or style starts fresh without an
@@ -222,11 +302,51 @@ export function MovementMap({
   const routeMissing =
     !route ||
     !route.features.some((feature) => feature.geometry.type === 'LineString');
-  const note = routeMissing
-    ? 'Route unavailable for this session.'
-    : showFallback
-      ? 'Basemap unavailable — showing the route on a plain grid.'
-      : null;
+  const note = live
+    ? showFallback
+      ? 'Basemap unavailable — showing the live position on a plain grid.'
+      : null
+    : routeMissing
+      ? 'Route unavailable for this session.'
+      : showFallback
+        ? 'Basemap unavailable — showing the route on a plain grid.'
+        : null;
+
+  const projectedLive = useMemo(() => projectLive(live), [live]);
+  const liveArtwork =
+    live && (projectedLive.points || projectedLive.last) ? (
+      <svg
+        viewBox="0 0 100 100"
+        preserveAspectRatio="xMidYMid meet"
+        className="absolute inset-0 h-full w-full"
+        role="img"
+        aria-label="Live position overview"
+      >
+        {projectedLive.points && (
+          <polyline
+            data-testid="live-track-line"
+            points={projectedLive.points}
+            fill="none"
+            stroke="#ed751a"
+            strokeWidth={1.8}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            vectorEffect="non-scaling-stroke"
+          />
+        )}
+        {projectedLive.last && (
+          <circle
+            data-testid="live-dot"
+            cx={projectedLive.last[0]}
+            cy={projectedLive.last[1]}
+            r={2.6}
+            fill="#2f8f83"
+            stroke="#ffffff"
+            strokeWidth={1}
+          />
+        )}
+      </svg>
+    ) : null;
 
   // Shown while the style loads and when it fails, so the card is never empty.
   const routeArtwork = projected.points ? (
@@ -286,7 +406,10 @@ export function MovementMap({
   );
 
   return (
-    <section className="card min-w-0 overflow-hidden" aria-label="Route map">
+    <section
+      className="card min-w-0 overflow-hidden"
+      aria-label={live ? 'Live map' : 'Route map'}
+    >
       <div
         className="relative h-52 w-full bg-[var(--card)] sm:h-72"
         style={GRID_STYLE}
@@ -298,7 +421,13 @@ export function MovementMap({
             className="absolute inset-0 bg-[var(--card)]"
             style={GRID_STYLE}
           >
-            {routeArtwork}
+            {live
+              ? (liveArtwork ?? (
+                  <p className="absolute inset-0 flex items-center justify-center px-4 text-center text-xs text-[var(--muted)]">
+                    Waiting for a GPS fix.
+                  </p>
+                ))
+              : routeArtwork}
           </div>
         )}
 
@@ -310,6 +439,12 @@ export function MovementMap({
               samples={samples}
               cursorIndex={cursorIndex}
               onUnavailable={() => setFailedKey(styleKey)}
+              live={live}
+              onUserPan={onUserPan}
+              chevrons={chevrons}
+              highlightRange={highlightRange}
+              onSampleSelect={onSampleSelect}
+              popupSample={popupSample}
             />
             <a
               href="https://www.openstreetmap.org/copyright"

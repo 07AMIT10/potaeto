@@ -4,12 +4,15 @@ This permission set configures the audiobook plugin.
 
 #### Granted Permissions
 
-It allows the webview to control the native Android Media3 player,
-including the state event listener used by the player UI.
+It allows the webview to control the native Android Media3 player, configure
+background listening-progress reporting, and consume the "open the player"
+request raised by the media notification, including the state event listener
+used by the player UI.
 
 #### This default permission set includes the following:
 
 - `allow-initialize`
+- `allow-configure`
 - `allow-play`
 - `allow-pause`
 - `allow-resume`
@@ -19,6 +22,7 @@ including the state event listener used by the player UI.
 - `allow-set-sleep-timer`
 - `allow-get-state`
 - `allow-dispose`
+- `allow-consume-open-player`
 - `allow-register-listener`
 - `allow-remove-listener`
 
@@ -30,6 +34,58 @@ including the state event listener used by the player UI.
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`audiobook:allow-configure`
+
+</td>
+<td>
+
+Enables the configure command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`audiobook:deny-configure`
+
+</td>
+<td>
+
+Denies the configure command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`audiobook:allow-consume-open-player`
+
+</td>
+<td>
+
+Enables the consume_open_player command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`audiobook:deny-consume-open-player`
+
+</td>
+<td>
+
+Denies the consume_open_player command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>

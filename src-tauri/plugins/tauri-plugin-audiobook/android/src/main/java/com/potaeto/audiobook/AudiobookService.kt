@@ -45,6 +45,14 @@ class AudiobookService : MediaSessionService() {
   override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession =
     AudiobookPlayer.getInstance(this).session
 
+  override fun onDestroy() {
+    // The webview freezes in the background and stops writing progress, so
+    // the service teardown is the last chance to flush it. Best-effort and
+    // asynchronous: teardown never waits for the network.
+    AudiobookPlayer.peek()?.reportFinal()
+    super.onDestroy()
+  }
+
   override fun onTaskRemoved(rootIntent: Intent?) {
     if (AudiobookPlayer.peek()?.isPlaying == true) {
       // Swiping the app away must not stop a long book; the foreground

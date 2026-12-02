@@ -13,35 +13,49 @@ only.
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
+import math
 import os
 import sqlite3
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
-from datetime import time as dt_time
 from pathlib import Path
 from typing import Annotated, Any, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import gpxpy
+import httpx
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi import status as http_status
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from app.api.rate_limit import enforce_rate_limit
 from app.audit import audit_safely
 from app.auth.dependencies import AuthContext, get_db, require_device
-from app.db.repositories.base import dump_json, fetch_all, fetch_one
+from app.db.repositories.base import dump_json, fetch_one
 from app.db.repositories.movement import (
     MAX_LIST_LIMIT,
+    MAX_ROUTE_GEOMETRY_POINTS,
+    MAX_ROUTE_NAME_CHARS,
+    MAX_ROUTE_STEPS,
+    MAX_ROUTE_WAYPOINTS,
     PlaceRepo,
+    PlannedRouteRepo,
     SessionRepo,
 )
+from app.movement import analytics
+from app.movement.analytics import MAX_TREND_WEEKS
 from app.movement.importers import detect_format, parse_gpx, parse_tcx, store_raw
 from app.movement.pipeline import compute, smooth_series
 from app.movement.settings import MAX_ACCURACY_M, movement_settings
-from app.movement.types import Event, Place, Point, Session
+from app.movement.types import Event, Place, PlannedRoute, Point, Session
 
 router = APIRouter(prefix="/v1/movement", tags=["movement"])
 
@@ -49,11 +63,15 @@ logger = logging.getLogger(__name__)
 
 #: One upload chunk may not exceed this many raw samples (design limit).
 MAX_CHUNK_POINTS = 1000
+#: One event batch may not exceed this many events; points are capped at the
+#: same order of magnitude so no single body can spike the store.
+MAX_EVENTS_PER_BATCH = 1_000
+#: One event's serialized payload may not exceed this size on the wire.
+MAX_EVENT_PAYLOAD_BYTES = 4_096
 #: A completed session may not span more than one day.
 MAX_SESSION_SECONDS = 24 * 60 * 60
 #: Duplicate detection compares sessions that started this close together.
-DEDUPE_START_WINDOW = timedelta(minutes=10)
-#: A duplicate must overlap by more than this fraction of the shorter session.
+DEDUPE_START_WINDOW = timedelta(minutes=10)#: A duplicate must overlap by more than this fraction of the shorter session.
 DEDUPE_MIN_OVERLAP = 0.5
 #: Capture precedence when two sessions describe the same walk.
 SOURCE_PRECEDENCE = {"tap": 3, "manual": 3, "import": 2, "auto": 1}
@@ -66,12 +84,14 @@ MAX_IMPORT_BYTES = 5 * 1024 * 1024
 #: Chart samples default to this many points and can never exceed the cap.
 DEFAULT_SAMPLE_POINTS = 3_000
 MAX_SAMPLE_POINTS = 10_000
-#: A local day only counts as active at this much moving time.
-ACTIVE_DAY_MOVING_S = 300
-#: `/trend` never builds more than two years of buckets.
-MAX_TREND_WEEKS = 104
+#: Samples may not carry an instant outside the epoch through 2100-01-01
+#: (epoch milliseconds). The GPX exporter clamps legacy rows into the same
+#: range instead of failing the export.
+MAX_POINT_T_MS = 4_102_444_800_000
 #: A pending import older than this is a crash leftover, not a live upload.
 STALE_IMPORT_AFTER = timedelta(minutes=10)
+#: Planning calls a remote router, so each device gets a smaller bucket.
+ROUTE_PLAN_RATE_LIMIT = 30
 
 SummaryPeriod = Literal["week", "month", "year", "all"]
 
@@ -135,71 +155,16 @@ def _place_not_found() -> HTTPException:
     )
 
 
-def _server_zone() -> tzinfo:
-    """The host's local zone, preferring ``TZ`` then ``/etc/localtime``.
-
-    ``datetime.now().astimezone().tzinfo`` collapses to a fixed offset, which
-    would group historical sessions on the wrong local day across a DST change.
-    Reading the real zone keeps date grouping stable for any date.
-    """
-    candidate = os.getenv("TZ", "").strip().lstrip(":")
-    if candidate:
-        try:
-            return ZoneInfo(candidate)
-        except (ZoneInfoNotFoundError, ValueError):
-            pass
-    try:
-        with open("/etc/localtime", "rb") as handle:
-            return ZoneInfo.from_file(handle)
-    except (OSError, ValueError):
-        return datetime.now().astimezone().tzinfo or UTC
-
-
 def _resolve_zone(tz_name: str | None) -> tzinfo:
-    """Resolve the grouping zone: query ``tz`` -> ``POTAETO_MOVEMENT_TZ`` -> host."""
-    candidate = (tz_name or "").strip() or movement_settings().timezone.strip()
-    if not candidate:
-        return _server_zone()
+    """Resolve the grouping zone: query ``tz`` -> ``POTAETO_MOVEMENT_TZ`` -> host.
+
+    The shared analytics module raises ``ValueError``; the HTTP layer answers
+    an unknown zone with a 400.
+    """
     try:
-        return ZoneInfo(candidate)
-    except (ZoneInfoNotFoundError, ValueError) as exc:
-        raise HTTPException(
-            status_code=http_status.HTTP_400_BAD_REQUEST,
-            detail=f"unknown timezone: {candidate}",
-        ) from exc
-
-
-def _local_date(value: datetime, zone: tzinfo) -> date:
-    """The UTC instant's calendar date in the grouping zone."""
-    return _utc(value).astimezone(zone).date()
-
-
-def _local_midnight_utc(day: date, zone: tzinfo) -> datetime:
-    """The UTC instant at which ``day`` starts in the grouping zone."""
-    return datetime.combine(day, dt_time.min, tzinfo=zone).astimezone(UTC)
-
-
-def _recorded_between(
-    db: sqlite3.Connection,
-    user_id: str,
-    status: str,
-    start: date,
-    end: date,
-    zone: tzinfo,
-) -> list[Session]:
-    """Load sessions of one status whose local start date is within ``start..end``."""
-    start_utc = _local_midnight_utc(start, zone)
-    end_utc = _local_midnight_utc(end + timedelta(days=1), zone)
-    rows = fetch_all(
-        db,
-        """
-        SELECT * FROM movement_sessions
-        WHERE user_id = ? AND status = ? AND started_at >= ? AND started_at < ?
-        ORDER BY started_at, id
-        """,
-        (user_id, status, _iso(start_utc), _iso(end_utc)),
-    )
-    return [Session.from_row(row) for row in rows]
+        return analytics.resolve_zone(tz_name)
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
 
 
 def _session_by_raw_sha(
@@ -356,40 +321,28 @@ def _summary_bounds(
     to_date: date | None,
     zone: tzinfo,
 ) -> tuple[date, date]:
-    """Resolve an explicit range, else the period's range in ``zone``."""
-    today = datetime.now(UTC).astimezone(zone).date()
-    if from_date is not None or to_date is not None:
-        start = from_date or to_date or today
-        end = to_date or from_date or today
-        if start > end:
-            raise _bad_request(ValueError("from must not be after to"))
-        return start, end
-    if period == "week":
-        start = today - timedelta(days=today.weekday())
-        return start, start + timedelta(days=6)
-    if period == "month":
-        start = today.replace(day=1)
-        next_month = (start + timedelta(days=32)).replace(day=1)
-        return start, next_month - timedelta(days=1)
-    if period == "year":
-        return today.replace(month=1, day=1), today.replace(month=12, day=31)
-    # "all": from the first recorded or candidate session, through today.
-    row = fetch_one(
-        db,
-        "SELECT MIN(started_at) FROM movement_sessions "
-        "WHERE user_id = ? AND status IN ('recorded', 'candidate')",
-        (user_id,),
-    )
-    earliest = None if row is None else row[0]
-    if earliest is None:
-        return today, today
-    return min(_local_date(_parse(earliest), zone), today), today
+    """Resolve an explicit range, else the period's range in ``zone``.
+
+    A backwards explicit range is the HTTP layer's 400, as before.
+    """
+    try:
+        return analytics.summary_bounds(
+            db,
+            user_id,
+            period,
+            zone,
+            from_date=from_date,
+            to_date=to_date,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
 
 
 class PointIn(BaseModel):
     """One raw fix in an upload chunk."""
 
-    t_ms: int
+    #: Bounded so a client bug can never overflow the pipeline or the export.
+    t_ms: int = Field(ge=0, le=MAX_POINT_T_MS)
     lat: float = Field(ge=-90.0, le=90.0)
     lon: float = Field(ge=-180.0, le=180.0)
     ele_m: float | None = None
@@ -422,11 +375,25 @@ class EventIn(BaseModel):
     kind: EventKind
     payload: dict[str, Any] = Field(default_factory=dict)
 
+    @model_validator(mode="after")
+    def _bound_payload(self) -> EventIn:
+        """Reject a payload larger than storage will ever keep.
+
+        The stored ``payload_json`` column keeps exactly what the client sent,
+        so the cap lives here, serialized the same way the insert will.
+        """
+        size = len(dump_json(self.payload or {}).encode("utf-8"))
+        if size > MAX_EVENT_PAYLOAD_BYTES:
+            raise ValueError("event payload exceeds 4 KB")
+        return self
+
 
 class EventsIn(BaseModel):
     """A batch of timeline events."""
 
-    events: list[EventIn] = Field(default_factory=list)
+    events: list[EventIn] = Field(
+        default_factory=list, max_length=MAX_EVENTS_PER_BATCH
+    )
 
 
 class EventsAck(BaseModel):
@@ -1020,10 +987,16 @@ def upload_events(
 def complete_session(
     session_id: str,
     payload: CompleteIn,
+    request: Request,
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> CompleteResponse:
     """Run the pipeline, dedupe, and promote (or delete) the pending session."""
+    enforce_rate_limit(
+        request,
+        f"movement:complete:{ctx.device_id}",
+        request.app.state.settings.rate_limit_movement_complete_per_min,
+    )
     repo = SessionRepo(db)
     try:
         session = repo.get(ctx.user_id, session_id)
@@ -1135,9 +1108,9 @@ def complete_session(
 def list_sessions(
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
-    from_date: date | None = Query(default=None, alias="from"),
-    to_date: date | None = Query(default=None, alias="to"),
-    kind: SessionKind | None = Query(default=None),
+    from_date: date | None = Query(default=None, alias="from"),  # noqa: B008 - FastAPI query idiom
+    to_date: date | None = Query(default=None, alias="to"),  # noqa: B008 - FastAPI query idiom
+    kind: SessionKind | None = Query(default=None),  # noqa: B008 - FastAPI query idiom
     status_filter: Literal[
         "pending", "recorded", "candidate", "dismissed", "all"
     ] | None = Query(default=None, alias="status"),
@@ -1279,10 +1252,20 @@ def delete_session(
 )
 def recompute_session(
     session_id: str,
+    request: Request,
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> SessionResponse:
-    """Rebuild derived numbers and laps from the immutable raw samples."""
+    """Rebuild derived numbers and laps from the immutable raw samples.
+
+    Like completion, this loads every stored sample and reruns the pipeline,
+    so the per-device budget keeps one client from pinning the core's CPU.
+    """
+    enforce_rate_limit(
+        request,
+        f"movement:recompute:{ctx.device_id}",
+        request.app.state.settings.rate_limit_movement_recompute_per_min,
+    )
     repo = SessionRepo(db)
     try:
         session = repo.get(ctx.user_id, session_id)
@@ -1317,9 +1300,9 @@ def recompute_session(
 def get_summary(
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
-    period: SummaryPeriod = Query(default="week"),
-    from_date: date | None = Query(default=None, alias="from"),
-    to_date: date | None = Query(default=None, alias="to"),
+    period: SummaryPeriod = Query(default="week"),  # noqa: B008 - FastAPI query idiom
+    from_date: date | None = Query(default=None, alias="from"),  # noqa: B008 - FastAPI query idiom
+    to_date: date | None = Query(default=None, alias="to"),  # noqa: B008 - FastAPI query idiom
     tz: str | None = Query(default=None),
 ) -> SummaryResponse:
     """Totals over recorded sessions, grouped by the owner's local dates.
@@ -1331,36 +1314,18 @@ def get_summary(
     """
     zone = _resolve_zone(tz)
     start, end = _summary_bounds(db, ctx.user_id, period, from_date, to_date, zone)
-    sessions = _recorded_between(db, ctx.user_id, "recorded", start, end, zone)
-    candidates = _recorded_between(db, ctx.user_id, "candidate", start, end, zone)
-
-    active_days = {
-        _local_date(_parse(session.started_at), zone)
-        for session in sessions
-        if session.moving_s >= ACTIVE_DAY_MOVING_S
-    }
-    longest = (
-        max(sessions, key=lambda session: (session.moving_s, session.distance_m))
-        if sessions
-        else None
-    )
+    block = analytics.summary_block(db, ctx.user_id, start, end, zone)
+    longest = block["longest"]
 
     return SummaryResponse(
-        from_date=start.isoformat(),
-        to_date=end.isoformat(),
-        sessions=len(sessions),
-        active_days=len(active_days),
-        moving_s=sum(session.moving_s for session in sessions),
-        distance_m=sum(session.distance_m for session in sessions),
-        longest=None
-        if longest is None
-        else LongestSummary(
-            activity_id=longest.id,
-            started_at=longest.started_at,
-            moving_s=longest.moving_s,
-            distance_m=longest.distance_m,
-        ),
-        candidate_count=len(candidates),
+        from_date=block["from_date"],
+        to_date=block["to_date"],
+        sessions=block["sessions"],
+        active_days=block["active_days"],
+        moving_s=block["moving_s"],
+        distance_m=block["distance_m"],
+        longest=None if longest is None else LongestSummary(**longest),
+        candidate_count=block["candidate_count"],
     )
 
 
@@ -1373,36 +1338,8 @@ def get_trend(
 ) -> TrendResponse:
     """Monday-anchored weekly buckets, oldest first, with empty weeks included."""
     zone = _resolve_zone(tz)
-    today = datetime.now(UTC).astimezone(zone).date()
-    current_monday = today - timedelta(days=today.weekday())
-    starts = [
-        current_monday - timedelta(days=7 * (weeks - 1 - index))
-        for index in range(weeks)
-    ]
-    sessions = _recorded_between(
-        db, ctx.user_id, "recorded", starts[0], starts[-1] + timedelta(days=6), zone
-    )
-
-    buckets = {
-        start: {
-            "sessions": 0,
-            "moving_s": 0,
-            "distance_m": 0.0,
-            "active_days": set(),
-        }
-        for start in starts
-    }
-    for session in sessions:
-        local = _local_date(_parse(session.started_at), zone)
-        start = local - timedelta(days=local.weekday())
-        bucket = buckets.get(start)
-        if bucket is None:
-            continue
-        bucket["sessions"] += 1
-        bucket["moving_s"] += session.moving_s
-        bucket["distance_m"] += session.distance_m
-        if session.moving_s >= ACTIVE_DAY_MOVING_S:
-            bucket["active_days"].add(local)
+    starts = analytics.week_starts(zone, weeks)
+    buckets = analytics.weekly_buckets(db, ctx.user_id, starts, zone)
 
     return TrendResponse(
         weeks=[
@@ -1428,55 +1365,12 @@ def get_records(
     # ``tz`` is accepted for parity with the other analytics routes and to
     # reject an unknown zone; record values are timezone-independent.
     _resolve_zone(tz)
-    rows = fetch_all(
-        db,
-        "SELECT * FROM movement_sessions WHERE user_id = ? AND status = 'recorded' "
-        "ORDER BY started_at, id",
-        (ctx.user_id,),
-    )
-    sessions = [Session.from_row(row) for row in rows]
-    records: list[RecordEntry] = []
-
-    if sessions:
-        longest_time = max(sessions, key=lambda session: session.duration_s)
-        records.append(
-            RecordEntry(
-                name="longest_duration",
-                value=float(longest_time.duration_s),
-                unit="s",
-                activity_id=longest_time.id,
-                started_at=longest_time.started_at,
-            )
-        )
-        longest_distance = max(sessions, key=lambda session: session.distance_m)
-        records.append(
-            RecordEntry(
-                name="longest_distance",
-                value=float(longest_distance.distance_m),
-                unit="m",
-                activity_id=longest_distance.id,
-                started_at=longest_distance.started_at,
-            )
-        )
-        runs = [
-            session
-            for session in sessions
-            if session.kind == "run"
-            and session.distance_m >= 1_000.0
-            and session.avg_pace_s_km is not None
+    return RecordsResponse(
+        records=[
+            RecordEntry(**entry)
+            for entry in analytics.personal_records(db, ctx.user_id)
         ]
-        if runs:
-            fastest = min(runs, key=lambda session: session.avg_pace_s_km or 0.0)
-            records.append(
-                RecordEntry(
-                    name="fastest_run_pace",
-                    value=float(fastest.avg_pace_s_km or 0.0),
-                    unit="s/km",
-                    activity_id=fastest.id,
-                    started_at=fastest.started_at,
-                )
-            )
-    return RecordsResponse(records=records)
+    )
 
 
 @router.get("/sessions/{session_id}/route.geojson")
@@ -1586,12 +1480,16 @@ def export_gpx(
     segment = gpxpy.gpx.GPXTrackSegment()
     track.segments.append(segment)
     for point in points:
+        # A row stored before the ingest bound (or written directly) must not
+        # turn the export into a 500; clamp into the same range the wire
+        # enforces now.
+        t_ms = min(max(point.t_ms, 0), MAX_POINT_T_MS)
         segment.points.append(
             gpxpy.gpx.GPXTrackPoint(
                 latitude=point.lat,
                 longitude=point.lon,
                 elevation=point.ele_m,
-                time=datetime.fromtimestamp(point.t_ms / 1000, tz=UTC),
+                time=datetime.fromtimestamp(t_ms / 1000, tz=UTC),
             )
         )
 
@@ -1675,14 +1573,10 @@ def delete_place(
 ) -> Response:
     """Hard-delete a place; linked sessions keep history with a NULL place.
 
-    A repeat delete stays a 204, while an id that belongs to another user is a
-    404 so one owner can never confirm or clear another owner's place.
+    Repeats stay a 204, and a foreign id is indistinguishable from a missing
+    one: :meth:`PlaceRepo.delete` only ever touches the caller's own rows, so
+    one owner can neither confirm nor clear another owner's place.
     """
-    row = fetch_one(
-        db, "SELECT user_id FROM movement_places WHERE id = ?", (place_id,)
-    )
-    if row is not None and row["user_id"] != ctx.user_id:
-        raise _place_not_found()
     PlaceRepo(db).delete(ctx.user_id, place_id)
     return Response(status_code=http_status.HTTP_204_NO_CONTENT)
 
@@ -1690,6 +1584,7 @@ def delete_place(
 @router.post("/import", response_model=SessionResponse)
 async def import_track(
     file: Annotated[UploadFile, File(...)],
+    request: Request,
     ctx: Annotated[AuthContext, Depends(require_device)],
     db: Annotated[sqlite3.Connection, Depends(get_db)],
 ) -> SessionResponse | JSONResponse:
@@ -1699,7 +1594,15 @@ async def import_track(
     different file that describes an already-recorded walk is resolved by the
     same overlap rule as completion; the surviving session is returned either
     way.
+
+    Rate limited per device: one import can be 5 MB of untrusted XML plus a
+    full pipeline run, so a repeat caller waits for the next window.
     """
+    enforce_rate_limit(
+        request,
+        f"movement:import:{ctx.device_id}",
+        request.app.state.settings.rate_limit_movement_import_per_min,
+    )
     filename = file.filename or ""
     try:
         raw_format = detect_format(filename, file.content_type)
@@ -1827,6 +1730,401 @@ async def import_track(
         _remove_raw(db, orphan_path, orphan_sha)
 
     return SessionResponse.from_session(session)
+
+
+RouteProfile = Literal["foot"]
+Longitude = Annotated[
+    float, Field(ge=-180.0, le=180.0, allow_inf_nan=False, strict=True)
+]
+Latitude = Annotated[
+    float, Field(ge=-90.0, le=90.0, allow_inf_nan=False, strict=True)
+]
+RoutePosition = tuple[Longitude, Latitude]
+
+
+class _RouteModel(BaseModel):
+    """New route models accept Python field names and emit camelCase aliases."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+
+class RouteWaypoint(_RouteModel):
+    """One requested planning waypoint in decimal degrees."""
+
+    lat: Latitude
+    lon: Longitude
+
+
+class RouteGeometry(_RouteModel):
+    """A bounded GeoJSON LineString; positions are always ``[lon, lat]``."""
+
+    type: Literal["LineString"]
+    coordinates: list[RoutePosition] = Field(
+        min_length=2, max_length=MAX_ROUTE_GEOMETRY_POINTS
+    )
+
+
+class RouteStep(_RouteModel):
+    """One OSRM maneuver normalized for the movement client."""
+
+    index: int = Field(ge=0)
+    distance_m: float = Field(alias="distanceM", ge=0, allow_inf_nan=False, strict=True)
+    duration_s: float = Field(alias="durationS", ge=0, allow_inf_nan=False, strict=True)
+    name: str = Field(max_length=300)
+    type: str = Field(max_length=80)
+    modifier: str | None = Field(default=None, max_length=80)
+    location: RoutePosition
+
+
+class _SnappedWaypoint(_RouteModel):
+    location: RoutePosition
+
+
+class _NonFiniteJSON(ValueError):
+    """A JSON number that cannot be represented as a finite float."""
+
+
+def _finite_json_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        raise _NonFiniteJSON
+    return number
+
+
+def _reject_json_constant(value: str) -> float:
+    raise _NonFiniteJSON
+
+
+async def _reject_non_finite_json(request: Request) -> None:
+    """Reject NaN/Infinity before Pydantic puts them in a 422 response body."""
+    raw = await request.body()
+    if not raw:
+        return
+    try:
+        json.loads(
+            raw,
+            parse_float=_finite_json_float,
+            parse_constant=_reject_json_constant,
+        )
+    except _NonFiniteJSON as exc:
+        raise HTTPException(
+            status_code=http_status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="non-finite numbers are not supported",
+        ) from exc
+    except (TypeError, ValueError):
+        # Ordinary malformed JSON is handled by FastAPI's request parser.
+        return
+
+
+def _validate_waypoint_limit(value: list[RouteWaypoint]) -> list[RouteWaypoint]:
+    """Apply the configured cap without allowing it above the storage contract."""
+    cap = min(MAX_ROUTE_WAYPOINTS, movement_settings().router_max_waypoints)
+    if len(value) > cap:
+        raise ValueError(f"waypoints must contain at most {cap} points")
+    return value
+
+
+class _RouteWaypointsIn(_RouteModel):
+    waypoints: list[RouteWaypoint] = Field(
+        min_length=2, max_length=MAX_ROUTE_WAYPOINTS
+    )
+
+    @field_validator("waypoints")
+    @classmethod
+    def cap_waypoints(cls, value: list[RouteWaypoint]) -> list[RouteWaypoint]:
+        return _validate_waypoint_limit(value)
+
+
+class RoutePlanIn(_RouteWaypointsIn):
+    profile: RouteProfile = "foot"
+
+
+class PlannedRouteCreate(_RouteWaypointsIn):
+    name: str = Field(min_length=1, max_length=MAX_ROUTE_NAME_CHARS)
+    profile: RouteProfile = "foot"
+    geometry: RouteGeometry
+    steps: list[RouteStep] = Field(default_factory=list, max_length=MAX_ROUTE_STEPS)
+    distance_m: float = Field(alias="distanceM", ge=0, allow_inf_nan=False, strict=True)
+    duration_s: int = Field(alias="durationS", ge=0, strict=True)
+
+
+class PlannedRoutePatch(_RouteModel):
+    name: str = Field(min_length=1, max_length=MAX_ROUTE_NAME_CHARS)
+
+
+class RoutePlanResponse(_RouteModel):
+    geometry: RouteGeometry
+    distance_m: float = Field(alias="distanceM", ge=0)
+    duration_s: int = Field(alias="durationS", ge=0)
+    steps: list[RouteStep] = Field(max_length=MAX_ROUTE_STEPS)
+    waypoints: list[RoutePosition] = Field(
+        min_length=2, max_length=MAX_ROUTE_WAYPOINTS
+    )
+    provider: Literal["osrm"]
+
+
+class PlannedRouteResponse(_RouteModel):
+    id: str
+    user_id: str = Field(alias="userId")
+    name: str
+    profile: RouteProfile
+    waypoints: list[RouteWaypoint]
+    geometry: RouteGeometry
+    steps: list[RouteStep]
+    distance_m: float = Field(alias="distanceM")
+    duration_s: int = Field(alias="durationS")
+    created_at: str = Field(alias="createdAt")
+    updated_at: str = Field(alias="updatedAt")
+
+    @classmethod
+    def from_route(cls, route: PlannedRoute) -> PlannedRouteResponse:
+        return cls(
+            id=route.id,
+            user_id=route.user_id,
+            name=route.name,
+            profile=route.profile,
+            waypoints=[RouteWaypoint.model_validate(item) for item in route.waypoints],
+            geometry=RouteGeometry.model_validate(route.geometry),
+            steps=[RouteStep.model_validate(item) for item in route.steps],
+            distance_m=route.distance_m,
+            duration_s=route.duration_s,
+            created_at=route.created_at,
+            updated_at=route.updated_at,
+        )
+
+
+class PlannedRouteListResponse(_RouteModel):
+    routes: list[PlannedRouteResponse]
+    count: int
+
+
+def _planned_route_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=http_status.HTTP_404_NOT_FOUND,
+        detail="planned route not found",
+    )
+
+
+def _router_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=http_status.HTTP_502_BAD_GATEWAY,
+        detail={"code": "router_unavailable", "message": "routing service unavailable"},
+    )
+
+
+def _map_osrm_response(body: Any) -> RoutePlanResponse:
+    """Validate and normalize an OSRM route response without exposing details."""
+    if not isinstance(body, dict) or body.get("code") != "Ok":
+        raise ValueError("invalid router response")
+    routes = body.get("routes")
+    if not isinstance(routes, list) or not routes or not isinstance(routes[0], dict):
+        raise ValueError("missing router route")
+    route = routes[0]
+
+    raw_distance = route["distance"]
+    raw_duration = route["duration"]
+    if (
+        isinstance(raw_distance, bool)
+        or not isinstance(raw_distance, (int, float))
+        or isinstance(raw_duration, bool)
+        or not isinstance(raw_duration, (int, float))
+    ):
+        raise TypeError("invalid router metrics")
+    distance = float(raw_distance)
+    duration = float(raw_duration)
+    if (
+        not math.isfinite(distance)
+        or distance < 0
+        or not math.isfinite(duration)
+        or duration < 0
+    ):
+        raise ValueError("invalid router metrics")
+
+    geometry = RouteGeometry.model_validate(route["geometry"])
+    raw_waypoints = body["waypoints"]
+    if not isinstance(raw_waypoints, list):
+        raise TypeError("invalid snapped waypoints")
+    snapped = [
+        _SnappedWaypoint.model_validate(item).location for item in raw_waypoints
+    ]
+
+    legs = route["legs"]
+    if not isinstance(legs, list):
+        raise TypeError("invalid router legs")
+    steps: list[RouteStep] = []
+    for leg in legs:
+        if not isinstance(leg, dict) or not isinstance(leg.get("steps"), list):
+            raise TypeError("invalid router steps")
+        for step in leg["steps"]:
+            if not isinstance(step, dict) or not isinstance(step.get("maneuver"), dict):
+                raise TypeError("invalid router step")
+            maneuver = step["maneuver"]
+            steps.append(
+                RouteStep(
+                    index=len(steps),
+                    distance_m=step["distance"],
+                    duration_s=step["duration"],
+                    name=step["name"],
+                    type=maneuver["type"],
+                    modifier=maneuver.get("modifier"),
+                    location=maneuver["location"],
+                )
+            )
+
+    return RoutePlanResponse(
+        geometry=geometry,
+        distance_m=distance,
+        duration_s=round(duration),
+        steps=steps,
+        waypoints=snapped,
+        provider="osrm",
+    )
+
+
+@router.post(
+    "/routes/plan",
+    response_model=RoutePlanResponse,
+    dependencies=[Depends(_reject_non_finite_json)],
+)
+async def plan_route(
+    payload: RoutePlanIn,
+    request: Request,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> RoutePlanResponse:
+    """Proxy a foot route through OSRM without auditing or logging coordinates."""
+    enforce_rate_limit(
+        request, f"movement:route-plan:{ctx.device_id}", ROUTE_PLAN_RATE_LIMIT
+    )
+    settings = movement_settings()
+    coordinates = ";".join(
+        f"{waypoint.lon},{waypoint.lat}" for waypoint in payload.waypoints
+    )
+    url = f"{settings.router_url.rstrip('/')}/route/v1/foot/{coordinates}"
+    try:
+        # Use the transport directly: AsyncClient's INFO request log includes the
+        # coordinate-bearing path. The timeout extension keeps the same bound.
+        router_request = httpx.Request(
+            "GET",
+            url,
+            params={
+                "overview": "full",
+                "geometries": "geojson",
+                "steps": "true",
+            },
+            # The public foot router rejects clients without an identifying
+            # User-Agent (403), even though a bare curl succeeds.
+            headers={
+                "User-Agent": "PotaetoMovement/1.0",
+                "Accept": "application/json",
+            },
+            extensions={"timeout": httpx.Timeout(settings.router_timeout_s).as_dict()},
+        )
+        async with httpx.AsyncHTTPTransport() as transport:
+            response = await transport.handle_async_request(router_request)
+            try:
+                await response.aread()
+                if not 200 <= response.status_code < 300:
+                    raise ValueError("router returned a non-success status")
+                return _map_osrm_response(response.json())
+            finally:
+                await response.aclose()
+    except (
+        httpx.HTTPError,
+        httpx.InvalidURL,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+        OverflowError,
+    ) as exc:
+        raise _router_unavailable() from exc
+
+
+@router.post(
+    "/routes",
+    response_model=PlannedRouteResponse,
+    status_code=http_status.HTTP_201_CREATED,
+    dependencies=[Depends(_reject_non_finite_json)],
+)
+def create_planned_route(
+    payload: PlannedRouteCreate,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> PlannedRouteResponse:
+    """Save a planned or client-side fallback route for the current user."""
+    try:
+        route = PlannedRouteRepo(db).create(
+            ctx.user_id,
+            name=payload.name,
+            profile=payload.profile,
+            waypoints=[item.model_dump(mode="json") for item in payload.waypoints],
+            geometry=payload.geometry.model_dump(mode="json"),
+            steps=[item.model_dump(by_alias=True, mode="json") for item in payload.steps],
+            distance_m=payload.distance_m,
+            duration_s=payload.duration_s,
+        )
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    return PlannedRouteResponse.from_route(route)
+
+
+@router.get("/routes", response_model=PlannedRouteListResponse)
+def list_planned_routes(
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+    limit: int = Query(default=50, ge=1, le=MAX_LIST_LIMIT),
+) -> PlannedRouteListResponse:
+    routes = PlannedRouteRepo(db).list(ctx.user_id, limit=limit)
+    return PlannedRouteListResponse(
+        routes=[PlannedRouteResponse.from_route(route) for route in routes],
+        count=len(routes),
+    )
+
+
+@router.get("/routes/{route_id}", response_model=PlannedRouteResponse)
+def get_planned_route(
+    route_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> PlannedRouteResponse:
+    try:
+        route = PlannedRouteRepo(db).get(ctx.user_id, route_id)
+    except LookupError as exc:
+        raise _planned_route_not_found() from exc
+    return PlannedRouteResponse.from_route(route)
+
+
+@router.patch("/routes/{route_id}", response_model=PlannedRouteResponse)
+def rename_planned_route(
+    route_id: str,
+    payload: PlannedRoutePatch,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> PlannedRouteResponse:
+    try:
+        route = PlannedRouteRepo(db).rename(ctx.user_id, route_id, payload.name)
+    except LookupError as exc:
+        raise _planned_route_not_found() from exc
+    except ValueError as exc:
+        raise _bad_request(exc) from exc
+    return PlannedRouteResponse.from_route(route)
+
+
+@router.delete("/routes/{route_id}", status_code=http_status.HTTP_204_NO_CONTENT)
+def delete_planned_route(
+    route_id: str,
+    ctx: Annotated[AuthContext, Depends(require_device)],
+    db: Annotated[sqlite3.Connection, Depends(get_db)],
+) -> Response:
+    """Delete idempotently, but never confirm or remove another user's route."""
+    row = fetch_one(
+        db, "SELECT user_id FROM movement_planned_routes WHERE id = ?", (route_id,)
+    )
+    if row is not None and row["user_id"] != ctx.user_id:
+        raise _planned_route_not_found()
+    PlannedRouteRepo(db).delete(ctx.user_id, route_id)
+    return Response(status_code=http_status.HTTP_204_NO_CONTENT)
 
 
 __all__ = ["router"]

@@ -441,6 +441,191 @@ def test_progress_roundtrip(db, library_env):
     assert work_progress.json()["position_seconds"] == 12.5
 
 
+def test_progress_without_chapter_preserves_stored_chapter(db, library_env):
+    """The native background reporter may not know the chapter.
+
+    A write that omits ``chapter_id`` (the Kotlin reporter for books whose
+    chapters live inside one asset) must never clear the chapter a foreground
+    write already stored; it stays a position-only update.
+    """
+    work_id, _, chapter_id, asset_id = _seed(db, library_env)
+    client = _client(db)
+    headers = _auth(db)
+    seeded = client.put(
+        f"/v1/library/progress/{asset_id}",
+        json={
+            "position_seconds": 5,
+            "chapter_id": chapter_id,
+            "client_updated_at": "2026-01-01T00:00:00Z",
+        },
+        headers=headers,
+    )
+    assert seeded.status_code == 200
+    assert seeded.json()["chapter_id"] == chapter_id
+
+    updated = client.put(
+        f"/v1/library/progress/{asset_id}",
+        json={
+            "position_seconds": 6,
+            "client_updated_at": "2026-01-01T00:01:00Z",
+        },
+        headers=headers,
+    )
+    assert updated.status_code == 200
+    assert updated.json()["chapter_id"] == chapter_id
+    assert updated.json()["position_seconds"] == 6
+
+    # The write is attributed to the authenticated device (the native
+    # background reporter has no body field of its own).
+    row = db.execute(
+        "SELECT device_id FROM listening_progress WHERE user_id='u1' AND asset_id=?",
+        (asset_id,),
+    ).fetchone()
+    assert row is not None and row["device_id"]
+
+
+def test_progress_trace_records_before_and_after(db, library_env):
+    """Two progress writes leave an old -> new audit row for each one."""
+    _, _, _, asset_id = _seed(db, library_env)
+    client = _client(db)
+    headers = _auth(db)
+
+    for position, stamp in (
+        (100, "2026-01-01T00:00:00Z"),
+        (200, "2026-01-01T00:01:00Z"),
+    ):
+        response = client.put(
+            f"/v1/library/progress/{asset_id}",
+            json={"position_seconds": position, "client_updated_at": stamp},
+            headers=headers,
+        )
+        assert response.status_code == 200, response.text
+
+    trace = client.get(f"/v1/library/progress/{asset_id}/trace", headers=headers)
+    assert trace.status_code == 200, trace.text
+    events = trace.json()["events"]
+    assert len(events) == 2
+    newest, oldest = events
+    assert (newest["old_position_seconds"], newest["new_position_seconds"]) == (
+        100,
+        200,
+    )
+    assert (oldest["old_position_seconds"], oldest["new_position_seconds"]) == (
+        None,
+        100,
+    )
+    assert newest["old_client_updated_at"] == "2026-01-01T00:00:00Z"
+    assert newest["new_client_updated_at"] == "2026-01-01T00:01:00Z"
+    for event in events:
+        assert event["source"] == "progress_api"
+        assert event["device_id"] == events[0]["device_id"]
+        assert event["device_id"]
+        assert event["endpoint"] == "/v1/library/progress/{asset_id}"
+        assert event["applied"] == 1
+        assert event["reason"] == "ok"
+        assert event["asset_id"] == asset_id
+        assert event["raw_json"]["source"] == "progress_api"
+
+
+def test_progress_trace_records_stale_client_time(db, library_env):
+    """An ignored stale write is traced and leaves the newer position intact."""
+    _, _, _, asset_id = _seed(db, library_env)
+    client = _client(db)
+    headers = _auth(db)
+
+    newer = client.put(
+        f"/v1/library/progress/{asset_id}",
+        json={
+            "position_seconds": 200,
+            "client_updated_at": "2026-02-01T00:00:00Z",
+        },
+        headers=headers,
+    )
+    assert newer.status_code == 200
+    stale = client.put(
+        f"/v1/library/progress/{asset_id}",
+        json={
+            "position_seconds": 500,
+            "client_updated_at": "2026-01-01T00:00:00Z",
+        },
+        headers=headers,
+    )
+    assert stale.status_code == 200
+    assert stale.json()["position_seconds"] == 200
+
+    events = client.get(
+        f"/v1/library/progress/{asset_id}/trace", headers=headers
+    ).json()["events"]
+    assert len(events) == 2
+    ignored = events[0]
+    assert ignored["applied"] == 0
+    assert ignored["reason"] == "stale_client_time"
+    assert ignored["old_position_seconds"] == 200
+    assert ignored["new_position_seconds"] == 500
+    assert ignored["new_client_updated_at"] == "2026-01-01T00:00:00Z"
+    assert events[1]["applied"] == 1
+
+
+def test_progress_trace_is_user_scoped(db, library_env):
+    """A foreign device cannot read another user's audit trail."""
+    _, _, _, asset_id = _seed(db, library_env)
+    client = _client(db)
+    owner = _auth(db, "u1")
+    response = client.put(
+        f"/v1/library/progress/{asset_id}",
+        json={"position_seconds": 30},
+        headers=owner,
+    )
+    assert response.status_code == 200
+
+    own = client.get(f"/v1/library/progress/{asset_id}/trace", headers=owner)
+    assert own.status_code == 200
+    assert len(own.json()["events"]) == 1
+
+    foreign = client.get(
+        f"/v1/library/progress/{asset_id}/trace", headers=_auth(db, "u2")
+    )
+    assert foreign.status_code == 404
+    assert foreign.json()["detail"] == "asset_not_found"
+
+
+def test_progress_trace_list_caps_at_500(db, library_env):
+    _, _, _, asset_id = _seed(db, library_env)
+    from app.db.repositories.progress_trace import ProgressTraceRepo
+
+    repo = ProgressTraceRepo(db)
+    for index in range(501):
+        repo.record("u1", asset_id, source="other", new_position_seconds=index)
+
+    response = _client(db).get(
+        f"/v1/library/progress/{asset_id}/trace?limit=1000",
+        headers=_auth(db),
+    )
+    assert response.status_code == 200
+    assert len(response.json()["events"]) == 500
+
+
+def test_progress_write_survives_trace_failure(db, library_env):
+    """A broken audit table must never fail or alter the progress write."""
+    work_id, _, _, asset_id = _seed(db, library_env)
+    db.execute("DROP TABLE listening_progress_events")
+    db.commit()
+    client = _client(db)
+    headers = _auth(db)
+
+    response = client.put(
+        f"/v1/library/progress/{asset_id}",
+        json={"position_seconds": 42},
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert response.json()["position_seconds"] == 42
+    work_progress = client.get(
+        f"/v1/library/works/{work_id}/progress", headers=headers
+    )
+    assert work_progress.json()["position_seconds"] == 42
+
+
 def test_bookmarks_crud(db, library_env):
     work_id, _, _, asset_id = _seed(db, library_env)
     client = _client(db)
