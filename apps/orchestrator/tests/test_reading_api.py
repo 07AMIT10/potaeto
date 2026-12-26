@@ -9,16 +9,16 @@ from urllib.parse import urlsplit
 import pytest
 
 from app.auth.pairing import PairingService
-from app.db.repositories.library import AssetRepo, RecordingRepo, WorkRepo
-from app.db.repositories.listening import ProgressRepo as ListeningProgressRepo
-from app.db.repositories.reading import TextSourceRepo
+from app.modules.library.repo import AssetRepo, RecordingRepo, WorkRepo
+from app.modules.library.repo_listening import ProgressRepo as ListeningProgressRepo
+from app.modules.library.repo_reading import TextSourceRepo
 from app.db.repositories.users import UserRepo
-from app.library.playback import PlaybackService
-from app.reading.kindle import make_sample_sidecar, read_azw3f_bytes
-from app.reading.service import ReadingService
-from app.reading.settings import reading_settings
-from app.reading.text import Paragraph, TextChapter, TextMap, write_text_map
-from app.reading.tokens import mint_file_token
+from app.modules.library.playback import PlaybackService
+from app.modules.library.reading.kindle import make_sample_sidecar, read_azw3f_bytes
+from app.modules.library.reading.service import ReadingService
+from app.modules.library.reading.settings import reading_settings
+from app.modules.library.reading.text import Paragraph, TextChapter, TextMap, write_text_map
+from app.modules.library.reading.tokens import mint_file_token
 
 FIXTURES = Path(__file__).parent / "fixtures" / "reading"
 MINI_EPUB = FIXTURES / "mini.epub"

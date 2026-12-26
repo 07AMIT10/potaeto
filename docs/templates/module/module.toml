@@ -1,0 +1,27 @@
+schema = 1
+id = "example"
+title = "Example"
+summary = "One sentence describing the capability this module owns."
+status = "experimental"
+order = 100
+depends_on = []
+frontend_depends_on = []
+
+# Include [ui] only when the module has a user-facing page/tile/nav entry.
+# [ui]
+# icon = "🧪"
+# href = "/example"
+# home_tile = false
+# tile_order = 100
+# home_nav = false
+# nav_order = 100
+# overlays = []
+
+[paths]
+backend = ["apps/orchestrator/app/modules/example"]
+backend_tests = ["apps/orchestrator/tests/test_example_*.py"]
+# frontend = ["src/modules/example", "src/app/example"]
+# frontend_public = ["src/modules/example/index.ts"]
+# native = []
+# deploy = []
+docs = ["modules/example"]

@@ -9,7 +9,7 @@ import pytest
 from app.auth.device_lookup import ReadOnlyDeviceLookup, VoiceAuthUnavailable
 from app.config import Settings
 from app.db.connection import connect_db, run_migrations
-from app.voice.server import create_voice_app
+from app.modules.voice.server import create_voice_app
 
 
 def _pair(conn, name: str) -> str:

@@ -1,6 +1,6 @@
 import type { Metadata, Viewport } from 'next';
 import { ServiceWorkerRegister } from '@/components/ServiceWorkerRegister';
-import { OpenPlayerNav } from '@/components/library/OpenPlayerNav';
+import { ModuleOverlays } from '@/components/modules/ModuleOverlays.generated';
 import './globals.css';
 
 export const metadata: Metadata = {
@@ -25,7 +25,7 @@ export default function RootLayout({
       <body className="antialiased min-h-screen">
         {children}
         <ServiceWorkerRegister />
-        <OpenPlayerNav />
+        <ModuleOverlays />
       </body>
     </html>
   );

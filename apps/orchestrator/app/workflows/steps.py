@@ -12,6 +12,7 @@ Provides building blocks for composable, sequential workflows:
 from __future__ import annotations
 
 import ast
+import asyncio
 import inspect
 import logging
 import operator
@@ -685,7 +686,7 @@ class MemoryAddStep(WorkflowStep):
             str(interpolate_variables(self.title, data)) if self.title else None
         )
 
-        from app.memory.service import MemoryService
+        from app.modules.memory import MemoryService
 
         service = MemoryService(db_conn)
         effective_user_id = context.get("user_id") or self.user_id or "u1"
@@ -717,6 +718,317 @@ class MemoryAddStep(WorkflowStep):
         }
 
 
+class JournalPipelineStep(WorkflowStep):
+    """Step that drains pending journal transcriptions via the journal pipeline.
+
+    The scheduler seam reused by later journal tasks: ``stt``/``repo`` are
+    injected (constructor, workflow context keys ``journal_stt``/``stt`` and
+    ``journal_repo``/``repo``, or engine attributes). When no repo is
+    injected but a DB connection is available, the real Task-1
+    ``JournalRepo`` is constructed lazily; when no STT is injected a default
+    ``WhisperStt`` is used.
+
+    Summary stage (Task 4): the step's injected ``provider`` (execute
+    argument / constructor / context / engine, mirroring ``LlmStep``)
+    plus ``MemoryTools`` built from ``db_conn`` exactly as the agent
+    factory builds them (``MemoryTools(db, default_scope=memory_scope)``
+    in ``app/agent/factory.py``; scope from context/engine, else the
+    configured ``get_settings().memory_scope``) are passed into the
+    pipeline drain, so transcribed entries are summarised and written
+    to memory in the same pass. Without a provider the drain is
+    transcription-only and summaries stay pending.
+
+    Provider/model resolution (deploy Finding 1): an explicitly injected
+    provider+model (constructor/context/direct ``execute`` argument)
+    wins unchanged. Otherwise the engine's provider/model are only a
+    fallback pair — the step resolves the dedicated journal
+    model/provider from settings through the provider registry carried
+    on the engine/context (``app.modules.journal.llm.resolve_journal_provider``),
+    because the stored chat selection may name a model the journal
+    provider does not list. This step never constructs a registry.
+    """
+
+    type: str = "journal_pipeline"
+
+    def __init__(
+        self,
+        limit: int = 5,
+        output_key: str | None = None,
+        *,
+        id: str | None = None,
+        stt: Any = None,
+        repo: Any = None,
+        journal_repo: Any = None,
+        provider: Any = None,
+        memory_tools: Any = None,
+        model: Any = None,
+        paths: Any = None,
+        journal_paths: Any = None,
+        provider_registry: Any = None,
+        providers: Any = None,
+        journal_provider_registry: Any = None,
+        **extra: Any,
+    ) -> None:
+        super().__init__(output_key=output_key, id=id, **extra)
+        # Allow ``limit`` to arrive via extra (e.g. free-form step dicts).
+        if "limit" in extra and extra["limit"] is not None:
+            limit = int(extra["limit"])
+        self.limit = int(limit) if limit is not None else 5
+        self._stt = stt
+        self._repo = repo if repo is not None else journal_repo
+        self._provider = provider
+        self._memory_tools = memory_tools
+        self._model = model
+        self._paths = paths if paths is not None else journal_paths
+        self._provider_registry = (
+            provider_registry
+            if provider_registry is not None
+            else providers
+            if providers is not None
+            else journal_provider_registry
+        )
+        # Alias matching the app-state attribute name.
+        self._providers = self._provider_registry
+
+    async def execute(
+        self,
+        *,
+        context: dict[str, Any],
+        outputs: dict[str, Any],
+        registry: Any = None,
+        db_conn: sqlite3.Connection | None = None,
+        provider: Any = None,
+        telegram_bot: Any = None,
+        notifications: list[dict[str, Any]] | None = None,
+        tool_executions: list[dict[str, Any]] | None = None,
+        audit_events: list[dict[str, Any]] | None = None,
+        engine: Any = None,
+        provider_registry: Any = None,
+        providers: Any = None,
+        journal_provider_registry: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        from app.modules.journal import run_pending
+
+        stt = (
+            self._stt
+            or kwargs.get("stt")
+            or context.get("journal_stt")
+            or context.get("stt")
+            or getattr(engine, "journal_stt", None)
+            or getattr(engine, "stt", None)
+        )
+        repo = (
+            self._repo
+            or kwargs.get("repo")
+            or kwargs.get("journal_repo")
+            or context.get("journal_repo")
+            or context.get("repo")
+            or getattr(engine, "journal_repo", None)
+        )
+        if repo is None and db_conn is not None:
+            try:
+                from app.modules.journal import JournalRepo
+            except ImportError as exc:
+                raise RuntimeError(
+                    "journal_pipeline requires an injected journal repo "
+                    "(no app.modules.journal.repo available)"
+                ) from exc
+            repo = JournalRepo(db_conn)
+        if repo is None:
+            raise RuntimeError(
+                "journal_pipeline requires a journal repo "
+                "(inject repo=, or provide context['journal_repo']/db_conn)"
+            )
+        if stt is None:
+            from app.modules.voice import WhisperStt
+
+            stt = WhisperStt()
+
+        # Summary stage: injected provider plus MemoryTools from the DB
+        # connection, following the agent factory's construction
+        # (MemoryTools(db, default_scope=...)). The engine's provider/model
+        # are only a fallback pair (see the journal-model resolution below).
+        resolved_provider = (
+            self._provider
+            or provider
+            or kwargs.get("provider")
+            or context.get("provider")
+            or getattr(engine, "provider", None)
+        )
+        memory_tools = (
+            self._memory_tools
+            or kwargs.get("memory_tools")
+            or context.get("memory_tools")
+            or context.get("journal_memory_tools")
+            or getattr(engine, "memory_tools", None)
+        )
+        if resolved_provider is not None and memory_tools is None and db_conn is not None:
+            from app.modules.memory import MemoryTools
+
+            memory_scope = (
+                context.get("memory_scope") or getattr(engine, "memory_scope", None)
+            )
+            if not memory_scope:
+                try:
+                    from app.config import get_settings
+
+                    memory_scope = get_settings().memory_scope
+                except Exception:  # noqa: BLE001 - fall back to the tools default
+                    memory_scope = "global"
+            memory_tools = MemoryTools(db_conn, default_scope=memory_scope)
+
+        # Settings object (shared with JournalPaths resolution below):
+        # context/engine injection wins; ``None`` lets the resolver load
+        # ambient settings for the journal model/provider pair.
+        settings_obj = (
+            context.get("journal_settings")
+            or kwargs.get("journal_settings")
+            or kwargs.get("settings")
+            or context.get("settings")
+            or getattr(engine, "journal_settings", None)
+            or getattr(engine, "settings", None)
+        )
+        # Provider registry for journal-model resolution, following the
+        # same injection chain as provider/model (constructor > kwargs >
+        # context > engine). Engine context injection
+        # (``WorkflowEngine.provider_registry``) lands in ``context``.
+        resolved_registry = (
+            self._provider_registry
+            or provider_registry
+            or providers
+            or journal_provider_registry
+            or kwargs.get("provider_registry")
+            or kwargs.get("providers")
+            or kwargs.get("journal_provider_registry")
+            or context.get("provider_registry")
+            or context.get("providers")
+            or context.get("journal_provider_registry")
+            or getattr(engine, "provider_registry", None)
+            or getattr(engine, "providers", None)
+            or getattr(engine, "journal_provider_registry", None)
+        )
+        # Explicit injection wins over settings resolution: a provider (and
+        # model) injected by the caller — constructor, kwargs, context, or
+        # a direct ``execute(provider=...)`` that is not the engine's own
+        # provider — is used unchanged. The engine-passed provider/model
+        # (``provider=engine.provider`` from ``_run_steps``) is NOT explicit:
+        # it is the stored chat selection and must be re-resolved.
+        explicit_provider = (
+            self._provider or kwargs.get("provider") or context.get("provider")
+        )
+        if explicit_provider is None and provider is not None:
+            engine_provider = (
+                getattr(engine, "provider", None) if engine is not None else None
+            )
+            if engine is None or provider is not engine_provider:
+                explicit_provider = provider
+        explicit_model = (
+            self._model or kwargs.get("model") or context.get("model")
+        )
+        engine_model = getattr(engine, "model", None)
+        if explicit_provider is not None:
+            resolved_provider = explicit_provider
+            model = explicit_model
+        elif resolved_provider is not None:
+            from app.modules.journal import resolve_journal_provider
+
+            resolved_provider, model = await resolve_journal_provider(
+                resolved_registry, settings_obj, resolved_provider, engine_model
+            )
+        else:
+            model = explicit_model
+
+        # JournalPaths via the one shared resolver: explicit injection
+        # (constructor/context/engine) wins, then settings injected via
+        # context/engine, then a repo-carried ``paths`` seam (tests), then
+        # ``get_settings()`` (production). A real JournalRepo has no
+        # ``paths``, so production must construct from settings here and
+        # pass paths= explicitly — _resolve_paths would otherwise raise.
+        from app.modules.journal import resolve_journal_paths
+
+        explicit_paths = (
+            self._paths
+            or kwargs.get("journal_paths")
+            or kwargs.get("paths")
+            or context.get("journal_paths")
+            or context.get("paths")
+            or getattr(engine, "journal_paths", None)
+        )
+        # ``settings_obj`` was resolved above (shared with the journal
+        # model/provider resolution).
+        if explicit_paths is not None:
+            journal_paths = explicit_paths
+        elif settings_obj is not None:
+            journal_paths = resolve_journal_paths(settings_obj)
+        elif getattr(repo, "paths", None) is not None:
+            journal_paths = repo.paths
+        else:
+            journal_paths = None
+            if db_conn is not None:
+                # Prod-shaped drain (repo built from db_conn above): the
+                # journal tree lives next to the actual database file,
+                # even when ambient settings point elsewhere.
+                try:
+                    from types import SimpleNamespace
+
+                    from app.config import get_settings as _get_settings
+
+                    ambient = _get_settings()
+                    db_file = ""
+                    for row in db_conn.execute("PRAGMA database_list").fetchall():
+                        row_values = tuple(row)
+                        if len(row_values) >= 3 and row_values[1] == "main":
+                            db_file = str(row_values[2] or "")
+                            break
+                    if db_file:
+                        journal_paths = resolve_journal_paths(
+                            SimpleNamespace(
+                                journal_dir=getattr(ambient, "journal_dir", ""),
+                                journal_dir_name=getattr(
+                                    ambient, "journal_dir_name", "journal"
+                                ),
+                                db_path=db_file,
+                            )
+                        )
+                except Exception:  # noqa: BLE001 - fall through to settings
+                    journal_paths = None
+            if journal_paths is None:
+                from app.config import get_settings
+
+                journal_paths = resolve_journal_paths(
+                    get_settings(),
+                    state_injected=getattr(engine, "journal_paths", None),
+                )
+
+        if resolved_provider is not None and memory_tools is not None:
+            from app.modules.journal import run_pending_async
+
+            processed = await run_pending_async(
+                repo, stt, limit=self.limit, paths=journal_paths,
+                provider=resolved_provider, memory_tools=memory_tools, model=model,
+            )
+        else:
+            # Sync fallback (no provider/memory tools): transcription still
+            # runs ffmpeg + whisper-cli, so keep it off the event loop.
+            processed = await asyncio.to_thread(
+                run_pending, repo, stt, limit=self.limit, paths=journal_paths
+            )
+            if inspect.isawaitable(processed):
+                processed = await processed
+
+        if audit_events is not None:
+            audit_events.append(
+                {
+                    "event": "journal_pipeline_drained",
+                    "processed": processed,
+                    "limit": self.limit,
+                }
+            )
+
+        return {"type": "journal_pipeline", "processed": int(processed), "limit": self.limit}
+
+
 class NoopStep(WorkflowStep):
     """No-op step that completes successfully without side effects."""
 
@@ -739,6 +1051,7 @@ STEP_REGISTRY: dict[str, type[WorkflowStep]] = {
     "notify": NotifyStep,
     "memory_add": MemoryAddStep,
     "memory": MemoryAddStep,
+    "journal_pipeline": JournalPipelineStep,
     "noop": NoopStep,
 }
 

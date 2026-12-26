@@ -12,17 +12,17 @@ import json
 from pathlib import Path
 
 import pytest
-from app.voice.duplex import (
+from app.modules.voice.duplex import (
     DuplexSession,
     TruncatedContextLedger,
     TurnState,
     TurnTakingController,
     compute_pcm_rms,
 )
-from app.voice.kokoro_tts import KokoroTts
-from app.voice.parallel_tts import ParallelStreamingTtsManager
-from app.voice.streaming_tts import StreamingTtsManager
-from app.voice.tts import PiperTts
+from app.modules.voice.kokoro_tts import KokoroTts
+from app.modules.voice.parallel_tts import ParallelStreamingTtsManager
+from app.modules.voice.streaming_tts import StreamingTtsManager
+from app.modules.voice.tts import PiperTts
 from fastapi.testclient import TestClient
 
 # ---------------------------------------------------------------------------
@@ -206,7 +206,7 @@ def test_duplex_lifecycle(client: TestClient, tmp_path: Path) -> None:
     tts = PiperTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
     tts_mgr = StreamingTtsManager(tts=tts)
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._tts_manager = tts_mgr
 
@@ -243,7 +243,7 @@ def test_barge_in_interruption_cuts_off_synthesis_and_streaming(client: TestClie
     tts = PiperTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
     tts_mgr = StreamingTtsManager(tts=tts)
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._tts_manager = tts_mgr
 
@@ -292,7 +292,7 @@ def test_backchannel_tolerance_po_continues_talking(client: TestClient, tmp_path
     tts = PiperTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
     tts_mgr = StreamingTtsManager(tts=tts)
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     # Custom session factory to simulate backchannel classification during overlap
     class TestDuplexSession(DuplexSession):
@@ -351,7 +351,7 @@ def test_duplex_lifecycle_kokoro_24khz(client: TestClient, tmp_path: Path) -> No
     kokoro = KokoroTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
     parallel_mgr = ParallelStreamingTtsManager(engine=kokoro)
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._tts_manager = parallel_mgr
 

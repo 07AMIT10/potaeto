@@ -1,7 +1,9 @@
+import sqlite3
+
 import pytest
 
-from app.telemetry.connection import connect_telemetry_db
-from app.telemetry.rollups import (
+from app.modules.telemetry.connection import connect_telemetry_db
+from app.modules.telemetry.rollups import (
     ROLLUP_WATERMARK_KEY,
     catch_up_rollups,
     maintain_rollups,
@@ -9,8 +11,9 @@ from app.telemetry.rollups import (
     prune_table,
     prune_telemetry,
     rebuild_rollup,
+    reclaim_free_pages,
 )
-from app.telemetry.schema import ensure_telemetry_schema
+from app.modules.telemetry.schema import ensure_telemetry_schema
 
 
 def _insert(conn, ts_ms, temp, hum):
@@ -291,4 +294,79 @@ def test_prune_table_rejects_targets_outside_the_allowlist(tmp_path, table, ts_c
     ensure_telemetry_schema(conn)
     with pytest.raises(ValueError):
         prune_table(conn, table, ts_column, 0)
+    conn.close()
+
+
+def _insert_padded(conn, ts_ms: int, count: int) -> None:
+    conn.executemany(
+        "INSERT INTO sensor_samples (ts_ms, source, temp_c, hum_pct, quality, extra_json) "
+        "VALUES (?, 'usb', 20.0, 50.0, 0, ?)",
+        [(ts_ms, "x" * 300) for _ in range(count)],
+    )
+
+
+def test_prune_telemetry_reclaims_free_pages(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    day = 86_400_000
+    now = 2_000 * day
+    _insert_padded(conn, now - 8 * day, 800)
+    _insert(conn, now - day, 20.0, 50.0)
+    conn.commit()
+    pages_before = conn.execute("PRAGMA page_count").fetchone()[0]
+    assert pages_before > 20
+
+    deleted = prune_telemetry(conn, now_ms=now)
+
+    assert deleted == {
+        "sensor_samples": 800,
+        "telemetry_1m": 0,
+        "telemetry_1h": 0,
+    }
+    assert conn.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 1
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
+    assert conn.execute("PRAGMA page_count").fetchone()[0] < pages_before
+    # Running retention again is a no-op and stays compact.
+    assert prune_telemetry(conn, now_ms=now) == {
+        "sensor_samples": 0,
+        "telemetry_1m": 0,
+        "telemetry_1h": 0,
+    }
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
+    conn.close()
+
+
+def test_reclaim_free_pages_respects_budget(tmp_path):
+    conn = connect_telemetry_db(tmp_path / "telemetry.db")
+    ensure_telemetry_schema(conn)
+    _insert_padded(conn, 1_000, 1_000)
+    _insert_padded(conn, 2_000, 1)
+    conn.execute("DELETE FROM sensor_samples WHERE ts_ms < ?", (2_000,))
+    conn.commit()
+    free_before = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    assert free_before > 5
+
+    reclaimed = reclaim_free_pages(conn, max_pages=2)
+
+    assert 0 < reclaimed <= 2
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] == free_before - reclaimed
+    with pytest.raises(ValueError):
+        reclaim_free_pages(conn, max_pages=0)
+    with pytest.raises(ValueError):
+        prune_telemetry(conn, now_ms=2_000, vacuum_pages=0)
+    assert conn.execute("SELECT COUNT(*) FROM sensor_samples").fetchone()[0] == 1
+    conn.close()
+
+
+def test_reclaim_free_pages_is_noop_without_incremental_auto_vacuum(tmp_path):
+    conn = sqlite3.connect(tmp_path / "legacy.db")
+    conn.execute("PRAGMA auto_vacuum=NONE")
+    conn.execute("CREATE TABLE t (value TEXT)")
+    conn.executemany("INSERT INTO t VALUES (?)", [("x" * 300,) for _ in range(500)])
+    conn.execute("DELETE FROM t WHERE rowid > 1")
+    conn.commit()
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
+
+    assert reclaim_free_pages(conn, max_pages=100) == 0
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
     conn.close()

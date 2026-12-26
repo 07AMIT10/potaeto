@@ -33,7 +33,7 @@ Usage: bash scripts/movement-spike.sh idle|walk|reboot
           then keep walking until the duration ends.
 
 DURATION_MIN defaults to 60. Run each scenario three times (median) and copy the
-numbers into docs/MOVEMENT_CAPTURE.md only with the matching logcat evidence.
+numbers into modules/movement/docs/capture.md only with the matching logcat evidence.
 EOF
 }
 
@@ -202,7 +202,7 @@ end_markers() {
 
   section "result"
   emit "scenario=$SCENARIO log=$LOG_FILE"
-  emit "Compare against docs/MOVEMENT_CAPTURE.md thresholds; never edit the measured table without this log."
+  emit "Compare against modules/movement/docs/capture.md thresholds; never edit the measured table without this log."
 }
 
 wait_scenario() {
@@ -312,7 +312,7 @@ main() {
 
   end_markers
   emit ""
-  emit "Done. Median of three runs goes into docs/MOVEMENT_CAPTURE.md."
+  emit "Done. Median of three runs goes into modules/movement/docs/capture.md."
 }
 
 main "$@"

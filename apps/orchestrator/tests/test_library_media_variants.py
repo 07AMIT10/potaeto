@@ -7,8 +7,8 @@ import sqlite3
 import pytest
 
 from app.db.connection import run_migrations
-from app.db.repositories.library import AssetRepo, RecordingRepo, WorkRepo
-from app.db.repositories.media_variants import MediaVariantRepo
+from app.modules.library.repo import AssetRepo, RecordingRepo, WorkRepo
+from app.modules.library.repo_media_variants import MediaVariantRepo
 
 
 def _seed_asset(db, ref: str = "works/w_seed/001-book.m4b") -> str:

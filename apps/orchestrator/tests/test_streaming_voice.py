@@ -17,13 +17,13 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
-from app.voice.streaming_stt import (
+from app.modules.voice.streaming_stt import (
     FallbackStreamingSession,
     StreamingSttManager,
     resolve_zipformer_model_paths,
 )
-from app.voice.streaming_tts import SentenceSplitter, StreamingTtsManager
-from app.voice.tts import PiperTts
+from app.modules.voice.streaming_tts import SentenceSplitter, StreamingTtsManager
+from app.modules.voice.tts import PiperTts
 
 # ---------------------------------------------------------------------------
 # 1. SentenceSplitter Tests
@@ -178,7 +178,7 @@ def test_websocket_stt_stream_fallback(client: TestClient) -> None:
     manager._recognizer = None
     manager._initialized = True
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._stt_manager = manager
 
@@ -207,7 +207,7 @@ def test_websocket_tts_stream_sentences(client: TestClient, tmp_path: Path) -> N
     tts = PiperTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
     tts_mgr = StreamingTtsManager(tts=tts)
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._tts_manager = tts_mgr
 
@@ -265,7 +265,7 @@ def test_websocket_tts_stream_barge_in(client: TestClient, tmp_path: Path) -> No
     tts = PiperTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
     tts_mgr = StreamingTtsManager(tts=tts)
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._tts_manager = tts_mgr
 
@@ -299,7 +299,7 @@ def test_http_stream_tts_post(client: TestClient, tmp_path: Path) -> None:
     tts = PiperTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
     tts_mgr = StreamingTtsManager(tts=tts)
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._tts_manager = tts_mgr
 
@@ -322,7 +322,7 @@ def test_http_stream_tts_accepts_request_id(client: TestClient, tmp_path: Path) 
     tts = PiperTts(cache_dir=str(tmp_path), model_path="dummy.onnx")
     tts_mgr = StreamingTtsManager(tts=tts)
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._tts_manager = tts_mgr
 
@@ -344,9 +344,9 @@ def test_stream_tts_routes_piper_to_a_piper_manager(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A Piper request must not reuse a Kokoro manager while claiming Piper."""
-    import app.api.voice as voice_module
-    from app.voice.kokoro_tts import KokoroTts
-    from app.voice.parallel_tts import ParallelStreamingTtsManager
+    import app.modules.voice.api as voice_module
+    from app.modules.voice.kokoro_tts import KokoroTts
+    from app.modules.voice.parallel_tts import ParallelStreamingTtsManager
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("POTAETO_PIPER_MODEL", "dummy.onnx")
@@ -381,8 +381,8 @@ def test_stream_tts_forwards_speed_to_the_parallel_manager(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """``request.speed`` reaches ``stream_text_chunks`` on the streaming route."""
-    import app.api.voice as voice_module
-    from app.voice.parallel_tts import ParallelStreamingTtsManager
+    import app.modules.voice.api as voice_module
+    from app.modules.voice.parallel_tts import ParallelStreamingTtsManager
 
     captured: dict[str, object] = {}
 
@@ -412,8 +412,8 @@ def test_stream_tts_engine_header_reflects_the_real_engine(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The header reports the engine that actually synthesizes, including fallback."""
-    import app.api.voice as voice_module
-    from app.voice.parallel_tts import ParallelStreamingTtsManager
+    import app.modules.voice.api as voice_module
+    from app.modules.voice.parallel_tts import ParallelStreamingTtsManager
 
     class _Engine:
         engine_name = "fallback"
@@ -439,7 +439,7 @@ def test_stream_tts_reports_kokoro_rate(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Kokoro streaming advertises 24kHz, matching the PCM it yields."""
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     voice_module._kokoro_tts = None
@@ -465,7 +465,7 @@ def test_stream_tts_reports_supertonic_rate(
     client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """SuperTonic streaming advertises 24kHz."""
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     voice_module._supertonic_tts = None

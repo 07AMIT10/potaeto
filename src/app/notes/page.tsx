@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
-import { NotesShell } from '@/components/notes/NotesShell';
+import { NotesShell } from '@/modules/notes/components/NotesShell';
 
 function NotesPageContent() {
   const { booted, online, agent } = useCore();

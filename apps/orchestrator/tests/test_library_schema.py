@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from app.db.connection import connect_db, run_migrations
+from app.db.migrations import discover_migrations
 
 EXPECTED_TABLES = {
     "works",
@@ -39,7 +42,7 @@ def test_migration_is_idempotent(db):
 
 
 def test_migration_0020_creates_progress_trace_from_empty_db(tmp_path):
-    """All migrations 0001..0024 apply in order to a brand-new database."""
+    """Every shipped migration applies in order to a brand-new database."""
     conn = connect_db(tmp_path / "fresh.db")
     try:
         run_migrations(conn)
@@ -49,7 +52,9 @@ def test_migration_0020_creates_progress_trace_from_empty_db(tmp_path):
                 "SELECT version FROM schema_version ORDER BY version"
             )
         ]
-        assert versions == list(range(1, 25))
+        # Derive the expected set from the files on disk so adding a migration
+        # never makes this test stale again.
+        assert versions == [m.version for m in discover_migrations()]
         columns = {
             row[1]
             for row in conn.execute("PRAGMA table_info(listening_progress_events)")
@@ -119,7 +124,7 @@ def test_asset_source_is_unique(db):
             "VALUES ('a_2', 'r_1', 'local', 'works/w_1/01.mp3')"
         )
         db.commit()
-    except Exception as exc:  # sqlite3.IntegrityError
+    except sqlite3.IntegrityError as exc:
         assert "UNIQUE" in str(exc).upper()
     else:
         raise AssertionError("duplicate source_ref was accepted")

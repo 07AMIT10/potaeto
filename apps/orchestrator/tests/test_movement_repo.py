@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import pytest
 
-from app.db.repositories.movement import PlaceRepo, SessionRepo
+from app.modules.movement.repo import PlaceRepo, SessionRepo
 from app.db.repositories.users import UserRepo
-from app.movement.types import Derived, Event, Point, Split
+from app.modules.movement.types import Derived, Event, Point, Split
 
 STARTED = "2026-11-20T06:00:00+00:00"
 ENDED = "2026-11-20T06:30:00+00:00"

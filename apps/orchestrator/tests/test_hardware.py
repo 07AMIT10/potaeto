@@ -7,8 +7,8 @@ import json
 
 import pytest
 
-from app.hardware.arduino import ArduinoBridge
-from app.tools.arduino import set_default_bridge
+from app.modules.hardware.arduino import ArduinoBridge
+from app.modules.hardware.tools_arduino import set_default_bridge
 
 
 @pytest.fixture(autouse=True)

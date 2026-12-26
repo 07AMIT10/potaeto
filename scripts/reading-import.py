@@ -54,8 +54,8 @@ def main() -> int:
         os.environ["POTAETO_KINDLEUNPACK"] = args.kindleunpack
 
     from app.db.connection import connect_db, run_migrations
-    from app.db.repositories.library import WorkRepo
-    from app.reading.service import ReadingService
+    from app.modules.library.repo import WorkRepo
+    from app.modules.library.reading.service import ReadingService
 
     conn = connect_db(args.db)
     conn.row_factory = sqlite3.Row

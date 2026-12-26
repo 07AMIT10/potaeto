@@ -10,12 +10,12 @@ import logging
 import httpx
 import pytest
 
-from app.api import movement as movement_api
+from app.modules.movement import api as movement_api
 from app.auth.pairing import PairingService
 from app.db.connection import run_migrations
-from app.db.repositories import movement
+from app.modules.movement import repo as movement
 from app.db.repositories.users import UserRepo
-from app.movement.settings import movement_settings
+from app.modules.movement.settings import movement_settings
 from app.security.ratelimit import RateLimiter
 
 PREFIX = "/v1/movement"

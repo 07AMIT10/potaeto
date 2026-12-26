@@ -9,15 +9,15 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app.api import library_hls
+from app.modules.library import api_hls as library_hls
 from app.api.errors import install_error_handlers
-from app.api.library import router as library_router
-from app.api.library_hls import router as hls_router
+from app.modules.library.api import router as library_router
+from app.modules.library.api_hls import router as hls_router
 from app.auth.pairing import PairingService
 from app.db.repositories.users import UserRepo
-from app.library import media_token
-from app.library.media_token import MediaTicketSigner
-from app.library.settings import library_settings
+from app.modules.library import media_token
+from app.modules.library.media_token import MediaTicketSigner
+from app.modules.library.settings import library_settings
 
 PLAYLIST = (
     "#EXTM3U\n"
@@ -56,7 +56,7 @@ def library_env(tmp_path, monkeypatch):
 
 
 def _seed(db, root):
-    from app.db.repositories.library import (
+    from app.modules.library.repo import (
         AssetRepo,
         ChapterRepo,
         RecordingRepo,
@@ -283,7 +283,7 @@ def test_hls_missing_variant_is_json_404(hls_setup, monkeypatch):
 
 
 def test_hls_ticket_reads_real_media_variants_repo(db, library_env):
-    from app.db.repositories.media_variants import MediaVariantRepo
+    from app.modules.library.repo_media_variants import MediaVariantRepo
 
     asset_id = _seed(db, library_env)
     hls_dir = _hls_tree(library_env)

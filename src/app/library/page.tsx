@@ -3,10 +3,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useCore } from '@/components/providers/CoreProvider';
-import { LibraryGrid } from '@/components/library/LibraryGrid';
-import { WorkCard } from '@/components/library/WorkCard';
-import { LibraryApi } from '@/lib/library/api';
-import type { WorkProgress, WorkSummary } from '@/lib/library/types';
+import { LibraryGrid } from '@/modules/library/components/LibraryGrid';
+import { WorkCard } from '@/modules/library/components/WorkCard';
+import { LibraryApi } from '@/modules/library/lib/api';
+import type { WorkProgress, WorkSummary } from '@/modules/library/lib/types';
 
 function LibraryPageContent() {
   const { client, booted, online, agent } = useCore();

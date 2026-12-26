@@ -14,26 +14,26 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.db.repositories.library import (
+from app.modules.library.repo import (
     AssetRepo,
     ChapterRepo,
     RecordingRepo,
     WorkRepo,
 )
-from app.db.repositories.library_ingest import ImportEventRepo, ImportRepo
-from app.db.repositories.media_variants import MediaVariantRepo
-from app.library.capabilities import MediaCapabilities
-from app.library.ingest.worker import LibraryIngestWorker
-from app.library.probe import ProbeResult
-from app.library.settings import LibrarySettings
-from app.library.storage import LibraryPaths
-from app.library.transcode import (
+from app.modules.library.repo_ingest import ImportEventRepo, ImportRepo
+from app.modules.library.repo_media_variants import MediaVariantRepo
+from app.modules.library.capabilities import MediaCapabilities
+from app.modules.library.ingest.worker import LibraryIngestWorker
+from app.modules.library.probe import ProbeResult
+from app.modules.library.settings import LibrarySettings
+from app.modules.library.storage import LibraryPaths
+from app.modules.library.transcode import (
     TranscodePlan,
     TranscodeService,
     TranscodeVerificationError,
     TranscodeWorker,
 )
-from app.library.upload import stage_upload
+from app.modules.library.upload import stage_upload
 
 MEASURED = {
     "input_i": "-21.4",

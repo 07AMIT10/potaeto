@@ -254,7 +254,7 @@ def test_monitor_status_endpoint(test_client):
 
 def test_workflow_briefing_excludes_retracted(test_client):
     client, conn, _ = test_client
-    from app.memory.service import MemoryService
+    from app.modules.memory.service import MemoryService
 
     svc = MemoryService(conn)
     active = svc.add("u1", content="Active briefing fact", source="user")

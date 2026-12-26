@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any
 
-from app.hardware.alerts import (
+from app.modules.hardware.alerts import (
     CPU_TEMP_RECOVER,
     CPU_TEMP_TRIGGER,
     EnvironmentalAlertManager,
@@ -16,7 +16,7 @@ from app.hardware.alerts import (
     TEMP_LOW_RECOVER,
     TEMP_LOW_TRIGGER,
 )
-from app.services.executive import ExecutiveService
+from app.modules.memory.executive import ExecutiveService
 
 
 def test_alert_manager_ema_smoothing():

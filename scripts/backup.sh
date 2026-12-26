@@ -53,6 +53,7 @@ DEST="${POTAETO_BACKUP_DIR:-$HOME/potaeto-backups}"
 TELEMETRY_DB="${POTAETO_TELEMETRY_DB_PATH:-}"
 HOST_DB="${POTAETO_HOST_DB_PATH:-}"
 RAW_DIR="${POTAETO_MOVEMENT_RAW_DIR:-}"
+WEARABLES_DIR="${POTAETO_WEARABLES_DIR:-}"
 MEMORY_DIR="${POTAETO_MEMORY_DIR:-$HOME/agent-memory}"
 MEMORY_GIT=1
 DAILY_KEEP=7
@@ -125,6 +126,9 @@ fi
 if [[ -z "$RAW_DIR" ]]; then
 	RAW_DIR="$(cd "$(dirname "$DB")" && pwd -P)/movement/raw"
 fi
+if [[ -z "$WEARABLES_DIR" ]]; then
+	WEARABLES_DIR="$(cd "$(dirname "$DB")" && pwd -P)/wearables"
+fi
 DB_DIR="$(cd "$(dirname "$DB")" && pwd -P)"
 if [[ -z "$TELEMETRY_DB" ]]; then
 	TELEMETRY_DB="$DB_DIR/telemetry.db"
@@ -173,6 +177,9 @@ VERIFY_DB="$(mktemp "$DEST/.verify.XXXXXX.db")"
 RAW_TARGET=""
 RAW_TMP=""
 RAW_WEEKLY=""
+WEARABLES_TARGET=""
+WEARABLES_TMP=""
+WEARABLES_WEEKLY=""
 #: Artifacts created by *this* run. A failed sidecar removes only its own
 #: incomplete files; a later failure must never delete another database's
 #: completed, verified archive.
@@ -180,11 +187,11 @@ RUN_ARTIFACTS=()
 SIDECAR_TMP=()
 SUCCESS=0
 cleanup() {
-	rm -f "$STAGE" "$TMP_GZ" "$VERIFY_DB" "$RAW_TMP"
+	rm -f "$STAGE" "$TMP_GZ" "$VERIFY_DB" "$RAW_TMP" "$WEARABLES_TMP"
 	rm -f ${SIDECAR_TMP[@]+"${SIDECAR_TMP[@]}"}
 	# Do not leave a partial/corrupt archive behind after a failed run.
 	if [[ "$SUCCESS" != 1 ]]; then
-		rm -f "$TARGET" "$TARGET.tmp" "$RAW_TARGET" "$RAW_WEEKLY"
+		rm -f "$TARGET" "$TARGET.tmp" "$RAW_TARGET" "$RAW_WEEKLY" "$WEARABLES_TARGET" "$WEARABLES_WEEKLY"
 		rm -f ${RUN_ARTIFACTS[@]+"${RUN_ARTIFACTS[@]}"}
 	fi
 }
@@ -282,6 +289,19 @@ if [[ -d "$RAW_DIR" ]] && [[ -n "$(find "$RAW_DIR" -mindepth 1 -maxdepth 1 -type
 	mv -f "$RAW_TMP" "$RAW_TARGET"
 	RAW_WEEKLY="$WEEKLY/potaeto-$WEEK.raw.tar.gz"
 	cp -f "$RAW_TARGET" "$RAW_WEEKLY"
+fi
+
+# 5b. Archive immutable compressed wearable chunks when any exist.
+if [[ -d "$WEARABLES_DIR" ]] && [[ -n "$(find "$WEARABLES_DIR" -mindepth 1 -type f -print -quit)" ]]; then
+	WEARABLES_TARGET="$DAILY/potaeto-$STAMP.wearables.tar.gz"
+	WEARABLES_TMP="$WEARABLES_TARGET.tmp"
+	tar -czf "$WEARABLES_TMP" -C "$WEARABLES_DIR" .
+	gzip -t "$WEARABLES_TMP"
+	tar -tzf "$WEARABLES_TMP" >/dev/null
+	chmod 600 "$WEARABLES_TMP"
+	mv -f "$WEARABLES_TMP" "$WEARABLES_TARGET"
+	WEARABLES_WEEKLY="$WEEKLY/potaeto-$WEEK.wearables.tar.gz"
+	cp -f "$WEARABLES_TARGET" "$WEARABLES_WEEKLY"
 fi
 
 # 6. Secondary databases: telemetry.db (sensor samples + rollups) and host.db
@@ -391,6 +411,8 @@ prune "$DAILY" "$DAILY_KEEP" 'potaeto-*.db.gz'
 prune "$WEEKLY" "$WEEKLY_KEEP" 'potaeto-*.db.gz'
 prune "$DAILY" "$DAILY_KEEP" 'potaeto-*.raw.tar.gz'
 prune "$WEEKLY" "$WEEKLY_KEEP" 'potaeto-*.raw.tar.gz'
+prune "$DAILY" "$DAILY_KEEP" 'potaeto-*.wearables.tar.gz'
+prune "$WEEKLY" "$WEEKLY_KEEP" 'potaeto-*.wearables.tar.gz'
 prune "$DAILY" "$DAILY_KEEP" 'telemetry-*.db.gz'
 prune "$WEEKLY" "$WEEKLY_KEEP" 'telemetry-*.db.gz'
 prune "$DAILY" "$DAILY_KEEP" 'host-*.db.gz'

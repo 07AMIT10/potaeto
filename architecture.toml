@@ -1,0 +1,43 @@
+# Architecture layer configuration for the Potaeto public repository.
+#
+# Module surfaces are declared in modules/<id>/module.toml. Everything else is
+# classified by these layer rules and enforced by scripts/check_boundaries.py.
+schema = 1
+
+[backend]
+# Composition roots may import module packages directly. Other kernel files may
+# only import a module's public API root (app.modules.<id>), never internals.
+composition = [
+  "apps/orchestrator/app/main.py",
+  "apps/orchestrator/app/module_system.py",
+  "apps/orchestrator/app/cli.py",
+]
+
+[frontend]
+# Platform code is shared infrastructure. It may import only platform code and
+# external packages: never shell/composition UI and never feature modules.
+# Any src/ file not claimed by a module or listed here is shell (allowed to
+# compose modules).
+platform = [
+  "src/lib/core/**",
+  "src/lib/auth/**",
+  "src/lib/storage/**",
+  "src/lib/platform/**",
+  "src/lib/perf/**",
+  "src/lib/supabase/**",
+  "src/lib/tauri/**",
+  "src/lib/entities/**",
+  "src/lib/avatar/**",
+  "src/lib/expressions/**",
+  "src/lib/workflow/**",
+  "src/lib/modules/**",
+  "src/lib/native/platform.ts",
+  "src/lib/native/platform.test.ts",
+  "src/lib/native/notifications.ts",
+  "src/lib/native/notifications.test.ts",
+  "src/lib/native/android-renderer-recovery.test.ts",
+  "src/components/providers/**",
+  "src/components/storage/**",
+  "src/components/sync/**",
+  "src/components/ServiceWorkerRegister.tsx",
+]

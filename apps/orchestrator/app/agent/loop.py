@@ -35,7 +35,7 @@ from app.db.repositories.messages import Message, MessageRepo
 from app.db.repositories.sync import SyncRepo
 from app.db.repositories.tool_calls import ToolCallRepo
 from app.db.repositories.usage import UsageRepo, normalize_usage
-from app.memory.service import MemoryService
+from app.modules.memory import MemoryService
 from app.providers.base import ChatMessage, ChatRequest, StreamEvent
 from app.tools.registry import ApprovalRequiredError, ToolRegistry, classify_tool_result
 
@@ -49,10 +49,24 @@ EMPTY_RESPONSE_TEXT = "I couldn't generate a response. Please retry or switch mo
 #: memory search cannot blow the budget on a single turn.
 TOOL_RESULT_CHAR_CAP = 8_000
 TRUNCATED_MARKER = "… truncated"
-#: Display-only chat cards a successful tool result may carry (movement routes).
-#: Only these five fields are copied: a card is a reference, never map data.
+#: Display-only chat cards a successful tool result may carry (movement routes
+#: and paper explainer references). Only the allowlisted fields are copied: a
+#: card is a reference, never map/paper data.
 CARD_TYPE_MOVEMENT_ROUTE = "movement_route"
+CARD_TYPE_PAPER_EXPLAINER = "paper_explainer"
 CARD_FIELDS = ("type", "activityId", "title", "subtitle", "href")
+PAPER_CARD_FIELDS = (
+    "type",
+    "paperId",
+    "explainerId",
+    "title",
+    "subtitle",
+    "href",
+)
+CARD_FIELDS_BY_TYPE = {
+    CARD_TYPE_MOVEMENT_ROUTE: CARD_FIELDS,
+    CARD_TYPE_PAPER_EXPLAINER: PAPER_CARD_FIELDS,
+}
 MAX_CARDS_PER_TURN = 3
 
 
@@ -255,12 +269,12 @@ def _normalize_result(result: Any) -> Any:
 
 
 def _route_cards(result: Any) -> list[dict[str, str]]:
-    """Return the display-only movement cards inside a tool result.
+    """Return the display-only cards inside a tool result.
 
-    Failed results never contribute a card, and only the five display fields
-    survive: coordinates, samples, and any other key stay out of the persisted
-    message. Unknown card types are ignored so only the movement contract is
-    stored.
+    Failed results never contribute a card, and only the allowlisted display
+    fields for each known card type survive: coordinates, samples, raw paths,
+    and any other key stay out of the persisted message. Unknown card types
+    are ignored so only the movement/paper contracts are stored.
     """
     if not isinstance(result, dict) or result.get("ok") is not True:
         return []
@@ -269,10 +283,37 @@ def _route_cards(result: Any) -> list[dict[str, str]]:
         return []
     cards: list[dict[str, str]] = []
     for item in raw:
-        if not isinstance(item, dict) or item.get("type") != CARD_TYPE_MOVEMENT_ROUTE:
+        if not isinstance(item, dict):
             continue
-        cards.append({field: str(item.get(field) or "") for field in CARD_FIELDS})
+        card_type = item.get("type")
+        fields = CARD_FIELDS_BY_TYPE.get(card_type) if isinstance(card_type, str) else None
+        if fields is None:
+            continue
+        card = {field: str(item.get(field) or "") for field in fields}
+        if card_type == CARD_TYPE_PAPER_EXPLAINER:
+            href = card.get("href") or ""
+            if (
+                not card.get("paperId")
+                or not card.get("explainerId")
+                or not href.startswith("/")
+                or href.startswith("//")
+            ):
+                continue
+        cards.append(card)
     return cards
+
+
+def _card_key(card: dict[str, str]) -> str:
+    """Stable dedupe key for a card (activity id or paper/explainer pair)."""
+    card_type = card.get("type") or ""
+    if card_type == CARD_TYPE_MOVEMENT_ROUTE:
+        return card.get("activityId") or ""
+    if card_type == CARD_TYPE_PAPER_EXPLAINER:
+        paper_id = card.get("paperId") or ""
+        explainer_id = card.get("explainerId") or ""
+        if paper_id or explainer_id:
+            return f"paper:{paper_id}:{explainer_id}"
+    return ""
 
 
 def _collect_cards(
@@ -281,13 +322,14 @@ def _collect_cards(
     """Merge one tool result's cards into the turn's list, capped and deduped.
 
     A turn can call ``movement_get`` and ``movement_route`` for the same
-    activity, so the activity id dedupes before the three-card cap applies.
+    activity, or search twice for the same paper; the type-specific id dedupes
+    before the three-card cap applies.
     """
-    seen = {card["activityId"] for card in cards if card.get("activityId")}
+    seen = {_card_key(card) for card in cards if _card_key(card)}
     for card in _route_cards(result):
         if len(cards) >= MAX_CARDS_PER_TURN:
             break
-        key = card.get("activityId") or ""
+        key = _card_key(card)
         if key and key in seen:
             continue
         cards.append(card)
@@ -395,9 +437,11 @@ class AgentLoop:
         approval_repo: ApprovalRepo | None = None,
         task_engine: Any = None,
         include_movement: bool = False,
+        include_wearables: bool = False,
         settings: Settings | None = None,
         telemetry_db_path: str | Path | None = None,
         host_db_path: str | Path | None = None,
+        paper_service: Any = None,
     ) -> None:
         self.db = db
         self.provider = provider
@@ -410,11 +454,13 @@ class AgentLoop:
         self.memory_scope = memory_scope
         self.task_engine = task_engine
         self.include_movement = include_movement
+        self.include_wearables = include_wearables
         # Awareness config is shared by the lazy tool registry and the context
         # builder, so the prompt and tools never resolve different stores.
         self.settings = settings
         self.telemetry_db_path = telemetry_db_path
         self.host_db_path = host_db_path
+        self.paper_service = paper_service
         if isinstance(tools, ToolRegistry):
             self.registry = tools
             if self.registry.approval_repo is None:
@@ -434,6 +480,7 @@ class AgentLoop:
                     memory_scope=self.memory_scope,
                     task_engine=self.task_engine,
                     include_movement=self.include_movement,
+                    include_wearables=self.include_wearables,
                     telemetry_db_path=(
                         self.telemetry_db_path if awareness_on else None
                     ),
@@ -443,6 +490,7 @@ class AgentLoop:
                         if self.settings is not None
                         else "UTC"
                     ),
+                    paper_service=self.paper_service,
                 )
                 # Keep an injected approval repo authoritative (tests and hosts
                 # may supply their own); otherwise the factory's repo stands.
@@ -698,8 +746,9 @@ class AgentLoop:
         # 3. Bounded tool-call loop.
         tool_schemas = self._tool_schemas() if self.tools_enabled else None
         final_text = ""
-        # Display-only cards (movement routes) surfaced by tools this turn; they
-        # persist on the assistant row so a reload shows the same card.
+        # Display-only cards (movement routes, paper explainers) surfaced by
+        # tools this turn; they persist on the assistant row so a reload shows
+        # the same card.
         turn_cards: list[dict[str, str]] = []
         # A tool-using turn makes several provider calls; sum their usage.
         usage_totals: dict[str, Any] = {

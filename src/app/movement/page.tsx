@@ -3,8 +3,8 @@
 import { useMemo } from 'react';
 import Link from 'next/link';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
-import { movementCsp } from '@/components/movement/MovementMap';
-import { MovementShell } from '@/components/movement/MovementShell';
+import { movementCsp } from '@/modules/movement/components/MovementMap';
+import { MovementShell } from '@/modules/movement/components/MovementShell';
 
 function MovementPageContent() {
   const { booted, online, agent, serverUrl } = useCore();

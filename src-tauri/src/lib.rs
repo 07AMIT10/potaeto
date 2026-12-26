@@ -78,6 +78,8 @@ pub fn run() {
         .plugin(tauri_plugin_audiobook::init())
         // Native movement capture (Android); idle stub elsewhere.
         .plugin(tauri_plugin_movement::init())
+        // Native journal segment vault (Android); idle stub elsewhere.
+        .plugin(tauri_plugin_journal::init())
         .invoke_handler(tauri::generate_handler![commands::capture_screen])
         .setup(|app| {
             #[cfg(target_os = "android")]

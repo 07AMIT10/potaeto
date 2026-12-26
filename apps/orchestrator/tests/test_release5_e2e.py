@@ -39,11 +39,11 @@ from starlette.testclient import TestClient
 
 from app.agent.swarm import ContextCompactor, DelegationArtifact, SwarmCoordinator
 from app.agent.tasks import TaskEngine, TaskEvent
-from app.api.vision import build_samp_context, process_and_downsample_image
+from app.modules.hardware.api_vision import build_samp_context, process_and_downsample_image
 from app.db.connection import connect_db, run_migrations
 from app.db.repositories.approvals import ApprovalRepo
 from app.db.repositories.tasks import TaskRepo, TaskStepRepo, WorkflowDefinitionRepo
-from app.hardware.alerts import (
+from app.modules.hardware.alerts import (
     CPU_TEMP_RECOVER,
     CPU_TEMP_TRIGGER,
     EnvironmentalAlertManager,
@@ -52,17 +52,17 @@ from app.hardware.alerts import (
     TEMP_HIGH_RECOVER,
     TEMP_HIGH_TRIGGER,
 )
-from app.hardware.unified_bridge import (
+from app.modules.hardware.unified_bridge import (
     UnifiedRobotBridge,
     get_unified_bridge,
     set_unified_bridge,
 )
-from app.memory.graph import build_memory_graph
-from app.memory.service import MemoryService
-from app.services.executive import ExecutiveService
-from app.tools.arduino import set_default_bridge
+from app.modules.memory.graph import build_memory_graph
+from app.modules.memory.service import MemoryService
+from app.modules.memory.executive import ExecutiveService
+from app.modules.hardware.tools_arduino import set_default_bridge
 from app.tools.registry import ApprovalRequiredError, ToolRegistry
-from app.tools.robot import (
+from app.modules.hardware.tools_robot import (
     RobotTools,
     robot_chime,
     robot_express,
@@ -70,7 +70,7 @@ from app.tools.robot import (
     robot_nod,
     robot_wave,
 )
-from app.tools.vision import (
+from app.modules.hardware.tools_vision import (
     VisionTools,
     camera_snapshot,
     screen_capture,

@@ -29,7 +29,7 @@ def _utc_now_string(offset: timedelta = timedelta()) -> str:
 
 def test_lease_prevents_duplicate_run(db):
     s = Scheduler(db)
-    job = s.create_job("briefing", "0 8 * * *", "Asia/Kolkata", {"steps": []})
+    job = s.create_job("briefing", "0 8 * * *", "America/New_York", {"steps": []})
     first = s.lease_due(now=job.next_run)
     second = s.lease_due(now=job.next_run)
     assert [j.id for j in first] == [job.id]
@@ -38,7 +38,7 @@ def test_lease_prevents_duplicate_run(db):
 
 def test_expired_lease_is_reclaimable(db):
     s = Scheduler(db)
-    job = s.create_job("briefing", "0 8 * * *", "Asia/Kolkata", {"steps": []})
+    job = s.create_job("briefing", "0 8 * * *", "America/New_York", {"steps": []})
     [leased] = s.lease_due(now=job.next_run)
     lease_until = datetime.fromisoformat(leased.lease_until).replace(tzinfo=UTC)
     assert s.lease_due(now=lease_until - timedelta(seconds=1)) == []
@@ -49,7 +49,7 @@ def test_expired_lease_is_reclaimable(db):
 
 def test_completion_advances_next_run(db):
     s = Scheduler(db)
-    job = s.create_job("briefing", "0 8 * * *", "Asia/Kolkata", {"steps": []})
+    job = s.create_job("briefing", "0 8 * * *", "America/New_York", {"steps": []})
     previous = job.next_run
     s.lease_due(now=job.next_run)
     s.complete(job.id, "success", {"text": "done"})
@@ -67,16 +67,16 @@ def test_completion_advances_next_run(db):
 
 def test_create_job_schedules_in_requested_timezone(db):
     s = Scheduler(db)
-    job = s.create_job("briefing", "0 8 * * *", "Asia/Kolkata", {"steps": []})
+    job = s.create_job("briefing", "0 8 * * *", "America/New_York", {"steps": []})
     next_run = datetime.fromisoformat(job.next_run).replace(tzinfo=UTC)
-    local = next_run.astimezone(ZoneInfo("Asia/Kolkata"))
+    local = next_run.astimezone(ZoneInfo("America/New_York"))
     assert (local.hour, local.minute) == (8, 0)
     assert next_run > datetime.now(UTC)
 
 
 def test_missed_run_fires_once_then_advances(db):
     s = Scheduler(db)
-    job = s.create_job("briefing", "0 8 * * *", "Asia/Kolkata", {"steps": []})
+    job = s.create_job("briefing", "0 8 * * *", "America/New_York", {"steps": []})
     three_days_ago = _utc_now_string(timedelta(days=-3))
     JobRepo(db).update(job.id, next_run=three_days_ago)
 
@@ -107,7 +107,7 @@ def test_create_and_list_jobs(client, paired_device):
         json={
             "name": "briefing",
             "schedule": "0 8 * * *",
-            "timezone": "Asia/Kolkata",
+            "timezone": "America/New_York",
             "workflow": {"steps": []},
         },
     )
@@ -125,8 +125,8 @@ def test_create_and_list_jobs(client, paired_device):
 def test_create_job_rejects_invalid_schedule_and_timezone(client, paired_device):
     headers = {"Authorization": f"Bearer {paired_device.token}"}
     for payload in (
-        {"name": "bad-cron", "schedule": "not a cron", "timezone": "Asia/Kolkata"},
-        {"name": "six-fields", "schedule": "0 0 8 * * *", "timezone": "Asia/Kolkata"},
+        {"name": "bad-cron", "schedule": "not a cron", "timezone": "America/New_York"},
+        {"name": "six-fields", "schedule": "0 0 8 * * *", "timezone": "America/New_York"},
         {"name": "bad-zone", "schedule": "0 8 * * *", "timezone": "Mars/Olympus"},
     ):
         response = client.post("/v1/jobs", headers=headers, json=payload)
@@ -337,7 +337,7 @@ async def test_due_job_runs_once_and_notifies(db):
     job = s.create_job(
         "briefing",
         "0 8 * * *",
-        "Asia/Kolkata",
+        "America/New_York",
         {"steps": [{"type": "notify", "text": "Good morning"}]},
     )
     runner = JobRunner(s, notify)
@@ -365,7 +365,7 @@ async def test_leased_job_is_not_run_twice(db):
     job = s.create_job(
         "briefing",
         "0 8 * * *",
-        "Asia/Kolkata",
+        "America/New_York",
         {"steps": [{"type": "notify", "text": "once"}]},
     )
     [held] = s.lease_due(now=job.next_run)
@@ -428,7 +428,7 @@ async def test_rename_during_a_run_does_not_allow_a_second_run(db):
 async def test_runner_advances_next_run(db):
     s = Scheduler(db)
     job = s.create_job(
-        "briefing", "0 8 * * *", "Asia/Kolkata", {"steps": [{"type": "noop"}]}
+        "briefing", "0 8 * * *", "America/New_York", {"steps": [{"type": "noop"}]}
     )
     previous = job.next_run
     [completed] = await JobRunner(s).run_once(now=job.next_run)
@@ -444,7 +444,7 @@ async def test_notify_step_without_callback_is_a_noop(db):
     job = s.create_job(
         "briefing",
         "0 8 * * *",
-        "Asia/Kolkata",
+        "America/New_York",
         {"steps": [{"type": "notify", "text": "nobody is listening"}]},
     )
     [completed] = await JobRunner(s).run_once(now=job.next_run)
@@ -463,7 +463,7 @@ async def test_unknown_step_records_error(db):
     job = s.create_job(
         "briefing",
         "0 8 * * *",
-        "Asia/Kolkata",
+        "America/New_York",
         {"steps": [{"type": "notify", "text": "before"}, {"type": "launch_missiles"}]},
     )
     previous = job.next_run
@@ -485,7 +485,7 @@ async def test_notify_failure_records_error_and_releases_the_lease(db):
     job = s.create_job(
         "briefing",
         "0 8 * * *",
-        "Asia/Kolkata",
+        "America/New_York",
         {"steps": [{"type": "notify", "text": "hello"}]},
     )
     [completed] = await JobRunner(s, notify).run_once(now=job.next_run)
@@ -516,7 +516,7 @@ async def test_api_created_job_fires_once_through_the_app_runner(
         json={
             "name": "briefing",
             "schedule": "0 8 * * *",
-            "timezone": "Asia/Kolkata",
+            "timezone": "America/New_York",
             "workflow": {"steps": [{"type": "notify", "text": "from the app"}]},
         },
     )
@@ -545,7 +545,7 @@ async def test_api_created_job_fires_once_through_the_app_runner(
 
 
 def test_runner_has_tools_and_provider(db):
-    registry = build_tool_registry(db, memory_scope="project:Anveshak")
+    registry = build_tool_registry(db, memory_scope="project:potaeto")
     assert "memory_search" in registry.as_tool_map()
     runner = JobRunner(Scheduler(db), registry=registry, provider=object())
     assert runner.registry is registry
@@ -679,6 +679,51 @@ async def test_successful_run_has_no_error(db):
     assert run is not None
     assert run.status == "success"
     assert run.error is None
+
+
+async def test_cancelled_run_releases_lease_without_recording_run(db):
+    import asyncio as _asyncio
+
+    s = Scheduler(db)
+    job = s.create_job(
+        "j", "0 8 * * *", "UTC", {"steps": [{"type": "notify", "text": "wait"}]}
+    )
+    started = _asyncio.Event()
+    never = _asyncio.Event()
+
+    async def notify(text: str) -> None:
+        started.set()
+        await never.wait()
+
+    task = _asyncio.create_task(JobRunner(s, notify).run_once(now=job.next_run))
+    await _asyncio.wait_for(started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(_asyncio.CancelledError):
+        await task
+
+    stored = JobRepo(db).get(job.id)
+    assert stored.lease_owner is None
+    assert stored.lease_until is None
+    assert stored.next_run == job.next_run
+    assert JobRunRepo(db).list_for_job(job.id) == []
+
+
+def test_dead_local_owner_lease_is_reclaimed_immediately(db):
+    import socket
+
+    s = Scheduler(db)
+    job = s.create_job("j", "0 8 * * *", "UTC", {"steps": []})
+    future = _utc_now_string(timedelta(minutes=5))
+    JobRepo(db).update(
+        job.id,
+        next_run="2000-01-01 00:00:00",
+        lease_owner=f"{socket.gethostname()}:999999999:dead",
+        lease_until=future,
+    )
+    other = Scheduler(db, owner="worker-b")
+    leased = other.lease_due()
+    assert [item.id for item in leased] == [job.id]
+    assert JobRepo(db).get(job.id).lease_owner == "worker-b"
 
 
 def test_production_runner_is_wired_to_tools_and_the_active_provider(monkeypatch):

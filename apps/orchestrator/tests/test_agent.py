@@ -9,7 +9,7 @@ from app.agent.loop import AgentLoop, TurnQueue
 from app.db.repositories.conversations import ConversationRepo
 from app.db.repositories.messages import MessageRepo
 from app.db.repositories.tool_calls import ToolCallRepo
-from app.memory.service import MemoryService
+from app.modules.memory.service import MemoryService
 from app.providers.base import ChatMessage, ModelInfo, StreamEvent
 
 
@@ -341,7 +341,7 @@ def test_context_and_memory_scope_settings_defaults():
     from app.config import Settings
 
     settings = Settings()
-    assert settings.memory_scope == "project:Anveshak"
+    assert settings.memory_scope == "project:potaeto"
     assert settings.context_ceiling_tokens == 32000
     assert settings.context_floor_tokens == 4000
 
@@ -367,7 +367,7 @@ def test_context_and_memory_scope_settings_read_from_env(monkeypatch):
             settings = get_settings()
             assert settings.context_ceiling_tokens == 32000
             assert settings.context_floor_tokens == 4000
-        assert Settings().memory_scope == "project:Anveshak"
+        assert Settings().memory_scope == "project:potaeto"
     finally:
         get_settings.cache_clear()
 
@@ -452,10 +452,10 @@ async def test_memory_search_without_scope_uses_the_loop_project_scope(
     """A bare ``memory_search`` sees the same project nodes as context."""
     project = MemoryService(db).add(
         "u1", "e1", "fact", "Alex likes project coffee", "user", None, 0.9,
-        "project:Anveshak", "normal", True,
+        "project:potaeto", "normal", True,
     )
 
-    loop = AgentLoop(db, fake_provider, memory_scope="project:Anveshak")
+    loop = AgentLoop(db, fake_provider, memory_scope="project:potaeto")
     hits = loop.tools["memory_search"]("u1", "coffee")
     assert [hit["id"] for hit in hits] == [project.id]
 
@@ -620,14 +620,14 @@ def test_context_memory_scope_selects_project_nodes(db):
     )
     project_memory = service.add(
         "u1", "e1", "fact", "Project note about tea", "user", None, 0.9,
-        "project:Anveshak", "normal", True,
+        "project:potaeto", "normal", True,
     )
 
     global_ctx = ContextBuilder(db).build("u1", "e1", "conv-absent", "tea")
     assert global_memory.id in global_ctx[0].content
     assert project_memory.id not in global_ctx[0].content
 
-    project_ctx = ContextBuilder(db, memory_scope="project:Anveshak").build(
+    project_ctx = ContextBuilder(db, memory_scope="project:potaeto").build(
         "u1", "e1", "conv-absent", "tea"
     )
     assert global_memory.id in project_ctx[0].content
@@ -658,11 +658,11 @@ def test_context_truncates_oversized_prefix(db):
     for index in range(8):
         service.add(
             "u1", "e1", "fact", f"project note {index} " + "x" * 2_000,
-            "user", None, 0.9, "project:Anveshak", "normal", True,
+            "user", None, 0.9, "project:potaeto", "normal", True,
         )
 
     ctx = ContextBuilder(
-        db, token_budget=1000, memory_scope="project:Anveshak"
+        db, token_budget=1000, memory_scope="project:potaeto"
     ).build("u1", "e1", "conv-absent", "project")
     assert sum(len(m.content) for m in ctx) <= 1000 * 4
     assert any("truncated" in m.content for m in ctx)
@@ -682,7 +682,7 @@ def test_factory_uses_catalog_context_length_and_settings(db):
     ]
     loop = build_agent_loop(db, choices, "m", settings=Settings())
     assert loop.context_budget == 32000
-    assert loop.memory_scope == "project:Anveshak"
+    assert loop.memory_scope == "project:potaeto"
 
     # No catalog metadata keeps the historical 8k fallback.
     fallback = build_agent_loop(db, [ProviderChoice(provider)], "m")
@@ -698,7 +698,7 @@ def test_factory_threads_awareness_settings_and_paths(db, tmp_path):
         telemetry_db_path=tmp_path / "telemetry.db",
         host_db_path=tmp_path / "host.db",
         awareness_enabled=True,
-        user_tz="Asia/Kolkata",
+        user_tz="America/New_York",
     )
 
     loop = build_agent_loop(

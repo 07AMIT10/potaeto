@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import pytest
 
-from app.db.repositories.notes import NoteRepo
+from app.modules.notes.repo import NoteRepo
 from app.db.repositories.users import UserRepo
-from app.tools.notes import NoteTools
+from app.modules.notes.tools import NoteTools
 
 
 @pytest.fixture()

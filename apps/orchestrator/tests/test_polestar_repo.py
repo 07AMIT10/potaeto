@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.db.repositories.goals import (
+from app.modules.polestar.repo import (
     GoalRepo,
     MilestoneRepo,
     ProgressRepo,

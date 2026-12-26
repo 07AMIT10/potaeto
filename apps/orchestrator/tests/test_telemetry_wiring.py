@@ -20,11 +20,12 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import main as main_module
-from app.api.hardware import _history_source
+from app.modules.patterns import runtime as patterns_runtime
+from app.modules.telemetry import runtime as telemetry_runtime
+from app.modules.hardware.api import _history_source
 from app.config import Settings, get_settings
 from app.main import create_app
-from app.telemetry.config import resolve_telemetry_paths
+from app.modules.telemetry.config import resolve_telemetry_paths
 
 
 def _writer_thread_alive(writer) -> bool:
@@ -132,8 +133,8 @@ async def test_lifespan_catches_up_and_starts_maintenance_without_cron(
         events.append("loop")
         await asyncio.Event().wait()
 
-    monkeypatch.setattr(main_module, "catch_up_rollups", fake_catch_up)
-    monkeypatch.setattr(main_module, "_telemetry_maintenance_loop", fake_loop)
+    monkeypatch.setattr(telemetry_runtime, "catch_up_rollups", fake_catch_up)
+    monkeypatch.setattr(telemetry_runtime, "_telemetry_maintenance_loop", fake_loop)
 
     app = create_app(_settings(tmp_path))
     async with app.router.lifespan_context(app):
@@ -244,8 +245,8 @@ def test_deep_health_survives_a_missing_telemetry_store(tmp_path):
 
 
 async def test_maintenance_loop_rolls_up_and_prunes(monkeypatch, tmp_path):
-    from app.telemetry.connection import connect_telemetry_db
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_telemetry_db
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     conn = connect_telemetry_db(tmp_path / "telemetry.db")
     ensure_telemetry_schema(conn)
@@ -259,11 +260,11 @@ async def test_maintenance_loop_rolls_up_and_prunes(monkeypatch, tmp_path):
         calls.append("prune")
         return {}
 
-    monkeypatch.setattr(main_module, "maintain_rollups", rollup)
-    monkeypatch.setattr(main_module, "prune_telemetry", prune)
+    monkeypatch.setattr(telemetry_runtime, "maintain_rollups", rollup)
+    monkeypatch.setattr(telemetry_runtime, "prune_telemetry", prune)
 
     task = asyncio.create_task(
-        main_module._telemetry_maintenance_loop(
+        telemetry_runtime._telemetry_maintenance_loop(
             conn, rollup_interval_s=0.01, prune_interval_s=0.02
         )
     )
@@ -281,7 +282,7 @@ async def test_maintenance_loop_rolls_up_and_prunes(monkeypatch, tmp_path):
 
 def test_daily_episode_prune_removes_old_rows_once_per_day(tmp_path):
     from app.db.connection import connect_db, run_migrations
-    from app.db.repositories.patterns import EpisodeRepo
+    from app.modules.patterns.repo import EpisodeRepo
 
     conn = connect_db(tmp_path / "potaeto.db")
     run_migrations(conn)
@@ -308,7 +309,7 @@ def test_daily_episode_prune_removes_old_rows_once_per_day(tmp_path):
             dedupe_key="ep:fresh",
         )
 
-        assert main_module.prune_old_episodes(conn, now_ms=now_ms) == 1
+        assert patterns_runtime.prune_old_episodes(conn, now_ms=now_ms) == 1
         assert episodes.get(old.id) is None
         assert episodes.get(fresh.id) is not None
 
@@ -323,13 +324,13 @@ def test_daily_episode_prune_removes_old_rows_once_per_day(tmp_path):
             dedupe_key="ep:old-again",
         )
         assert (
-            main_module.prune_old_episodes(conn, now_ms=now_ms + 3_600_000) == 0
+            patterns_runtime.prune_old_episodes(conn, now_ms=now_ms + 3_600_000) == 0
         )
         assert episodes.get(another_old.id) is not None
 
         # It runs again once the persisted watermark is a day old.
         assert (
-            main_module.prune_old_episodes(conn, now_ms=now_ms + day_ms + 1) == 1
+            patterns_runtime.prune_old_episodes(conn, now_ms=now_ms + day_ms + 1) == 1
         )
         assert episodes.get(another_old.id) is None
     finally:
@@ -339,8 +340,8 @@ def test_daily_episode_prune_removes_old_rows_once_per_day(tmp_path):
 async def test_maintenance_loop_catches_up_when_the_watermark_stalls(
     monkeypatch, tmp_path
 ):
-    from app.telemetry.connection import connect_telemetry_db
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_telemetry_db
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     conn = connect_telemetry_db(tmp_path / "telemetry.db")
     ensure_telemetry_schema(conn)
@@ -358,12 +359,12 @@ async def test_maintenance_loop_catches_up_when_the_watermark_stalls(
         calls.append("catch_up")
         return 0
 
-    monkeypatch.setattr(main_module, "maintain_rollups", rollup)
-    monkeypatch.setattr(main_module, "needs_catch_up", needs)
-    monkeypatch.setattr(main_module, "catch_up_rollups", catch_up)
+    monkeypatch.setattr(telemetry_runtime, "maintain_rollups", rollup)
+    monkeypatch.setattr(telemetry_runtime, "needs_catch_up", needs)
+    monkeypatch.setattr(telemetry_runtime, "catch_up_rollups", catch_up)
 
     task = asyncio.create_task(
-        main_module._telemetry_maintenance_loop(
+        telemetry_runtime._telemetry_maintenance_loop(
             conn, rollup_interval_s=0.01, prune_interval_s=60.0
         )
     )
@@ -380,8 +381,8 @@ async def test_maintenance_loop_catches_up_when_the_watermark_stalls(
 
 
 async def test_maintenance_loop_skips_catch_up_when_current(monkeypatch, tmp_path):
-    from app.telemetry.connection import connect_telemetry_db
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_telemetry_db
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     conn = connect_telemetry_db(tmp_path / "telemetry.db")
     ensure_telemetry_schema(conn)
@@ -399,12 +400,12 @@ async def test_maintenance_loop_skips_catch_up_when_current(monkeypatch, tmp_pat
         calls.append("catch_up")
         return 0
 
-    monkeypatch.setattr(main_module, "maintain_rollups", rollup)
-    monkeypatch.setattr(main_module, "needs_catch_up", needs)
-    monkeypatch.setattr(main_module, "catch_up_rollups", catch_up)
+    monkeypatch.setattr(telemetry_runtime, "maintain_rollups", rollup)
+    monkeypatch.setattr(telemetry_runtime, "needs_catch_up", needs)
+    monkeypatch.setattr(telemetry_runtime, "catch_up_rollups", catch_up)
 
     task = asyncio.create_task(
-        main_module._telemetry_maintenance_loop(
+        telemetry_runtime._telemetry_maintenance_loop(
             conn, rollup_interval_s=0.01, prune_interval_s=60.0
         )
     )
@@ -427,8 +428,8 @@ async def test_maintenance_loop_waits_for_a_running_worker_on_cancel(
     """Cancellation must not close the shared connection under a live query."""
     import threading
 
-    from app.telemetry.connection import connect_telemetry_db
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_telemetry_db
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     conn = connect_telemetry_db(tmp_path / "telemetry.db")
     ensure_telemetry_schema(conn)
@@ -442,10 +443,10 @@ async def test_maintenance_loop_waits_for_a_running_worker_on_cancel(
         finished.set()
         return {}
 
-    monkeypatch.setattr(main_module, "maintain_rollups", slow_rollup)
+    monkeypatch.setattr(telemetry_runtime, "maintain_rollups", slow_rollup)
 
     task = asyncio.create_task(
-        main_module._telemetry_maintenance_loop(
+        telemetry_runtime._telemetry_maintenance_loop(
             conn, rollup_interval_s=0.01, prune_interval_s=60.0
         )
     )
@@ -471,8 +472,8 @@ async def test_maintenance_loop_waits_for_a_running_worker_on_cancel(
 async def test_maintenance_loop_logs_failures_and_keeps_running(
     monkeypatch, caplog, tmp_path
 ):
-    from app.telemetry.connection import connect_telemetry_db
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_telemetry_db
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     conn = connect_telemetry_db(tmp_path / "telemetry.db")
     ensure_telemetry_schema(conn)
@@ -480,11 +481,11 @@ async def test_maintenance_loop_logs_failures_and_keeps_running(
     def boom(_conn):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(main_module, "maintain_rollups", boom)
-    monkeypatch.setattr(main_module, "prune_telemetry", boom)
+    monkeypatch.setattr(telemetry_runtime, "maintain_rollups", boom)
+    monkeypatch.setattr(telemetry_runtime, "prune_telemetry", boom)
 
     task = asyncio.create_task(
-        main_module._telemetry_maintenance_loop(
+        telemetry_runtime._telemetry_maintenance_loop(
             conn, rollup_interval_s=0.01, prune_interval_s=0.02
         )
     )
@@ -533,7 +534,7 @@ def _history_client(tmp_path: Path, *, source: str) -> tuple[FastAPI, dict]:
 
 def _seed_rollup(app, now_s: float, *, temp_c: float) -> None:
     """Write one minute of samples and roll them into ``telemetry_1m``."""
-    from app.telemetry.rollups import rebuild_rollup
+    from app.modules.telemetry.rollups import rebuild_rollup
 
     base_ms = int((now_s - 3600) * 1000) // 60_000 * 60_000
     conn = app.state.telemetry_conn

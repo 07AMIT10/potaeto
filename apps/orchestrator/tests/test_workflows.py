@@ -6,7 +6,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 import pytest
 
-from app.memory.service import MemoryService
+from app.modules.memory.service import MemoryService
 from app.scheduler.runner import JobRunner, Scheduler
 from app.tools.registry import ToolRegistry
 from app.workflows.engine import WorkflowEngine
@@ -377,7 +377,7 @@ async def test_scheduler_runner_executes_workflow_job_under_lease(db):
     job = s.create_job(
         "proactive_check",
         "0 8 * * *",
-        "Asia/Kolkata",
+        "America/New_York",
         {
             "steps": [
                 {

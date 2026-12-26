@@ -3,8 +3,8 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
-import { PlayerProvider } from '@/components/library/PlayerProvider';
-import { LibraryApi } from '@/lib/library/api';
+import { PlayerProvider } from '@/modules/library/components/PlayerProvider';
+import { LibraryApi } from '@/modules/library/lib/api';
 import { ChatUI } from '@/app/(app)/chat/[entityId]/ChatUI';
 import { ServerConnectionModal } from '@/components/chat/ServerConnectionModal';
 

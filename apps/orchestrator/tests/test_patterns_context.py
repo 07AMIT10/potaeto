@@ -22,18 +22,18 @@ from app.agent.context import ContextBuilder
 from app.agent.prompts import build_system_prompt
 from app.config import Settings
 from app.db.repositories.jobs import JobRepo
-from app.db.repositories.patterns import EpisodeRepo, PatternRepo
-from app.patterns.context import build_awareness_context, build_prompt_summary
-from app.patterns.jobs import ensure_pattern_jobs
-from app.patterns.service import PatternService
-from app.tools.patterns import PatternTools
+from app.modules.patterns.repo import EpisodeRepo, PatternRepo
+from app.modules.patterns.context import build_awareness_context, build_prompt_summary
+from app.modules.patterns.jobs import ensure_pattern_jobs
+from app.modules.patterns.service import PatternService
+from app.modules.patterns.tools import PatternTools
 
 HOUR_MS = 3_600_000
 
 
 def _seed_telemetry(path, *, now_ms: int) -> None:
-    from app.telemetry.connection import connect_telemetry_db
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_telemetry_db
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     conn = connect_telemetry_db(path)
     ensure_telemetry_schema(conn)
@@ -64,8 +64,8 @@ def _seed_telemetry(path, *, now_ms: int) -> None:
 
 
 def _seed_host(path, *, now_ms: int) -> None:
-    from app.telemetry.connection import connect_host_db
-    from app.telemetry.host_schema import ensure_host_schema
+    from app.modules.telemetry.connection import connect_host_db
+    from app.modules.telemetry.host_schema import ensure_host_schema
 
     conn = connect_host_db(path)
     ensure_host_schema(conn)
@@ -96,6 +96,11 @@ def test_context_shape(db, tmp_path):
 
 
 def test_missing_stores_degrade_to_empty_without_raising(db, tmp_path):
+    from app.modules.hardware import get_alert_manager
+
+    # Alert manager is process-global and other tests may have observed a hot
+    # host CPU; isolate this test from that real-host signal.
+    get_alert_manager().reset()
     context = build_awareness_context(
         db,
         telemetry_db_path=tmp_path / "nope" / "telemetry.db",
@@ -467,7 +472,7 @@ def test_prompt_omits_awareness_block_and_instruction_when_absent():
 
 
 def test_awareness_summary_uses_app_settings_paths(db, tmp_path, monkeypatch):
-    from app.patterns import context as patterns_context
+    from app.modules import patterns as patterns_public
 
     telemetry_path = tmp_path / "telemetry.db"
     host_path = tmp_path / "host.db"
@@ -484,14 +489,14 @@ def test_awareness_summary_uses_app_settings_paths(db, tmp_path, monkeypatch):
         }
 
     monkeypatch.setattr(
-        patterns_context, "build_awareness_context", fake_builder
+        patterns_public, "build_awareness_context", fake_builder
     )
     settings = Settings(
         db_path=tmp_path / "potaeto.db",
         telemetry_db_path=telemetry_path,
         host_db_path=host_path,
         awareness_enabled=True,
-        user_tz="Asia/Kolkata",
+        user_tz="America/New_York",
     )
     builder = ContextBuilder(db, settings=settings)
 
@@ -499,7 +504,7 @@ def test_awareness_summary_uses_app_settings_paths(db, tmp_path, monkeypatch):
 
     assert captured["telemetry_db_path"] == telemetry_path
     assert captured["host_db_path"] == host_path
-    assert captured["timezone"] == "Asia/Kolkata"
+    assert captured["timezone"] == "America/New_York"
     assert captured["window_hours"] == 24
     assert "Room:" in summary
 
@@ -507,12 +512,12 @@ def test_awareness_summary_uses_app_settings_paths(db, tmp_path, monkeypatch):
 def test_awareness_summary_fails_open_when_the_builder_raises(
     db, tmp_path, monkeypatch
 ):
-    from app.patterns import context as patterns_context
+    from app.modules import patterns as patterns_public
 
     def boom(*_args, **_kwargs):
         raise RuntimeError("telemetry store is corrupt")
 
-    monkeypatch.setattr(patterns_context, "build_awareness_context", boom)
+    monkeypatch.setattr(patterns_public, "build_awareness_context", boom)
     settings = Settings(
         db_path=tmp_path / "potaeto.db",
         telemetry_db_path=tmp_path / "telemetry.db",

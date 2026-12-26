@@ -24,19 +24,19 @@ import pytest
 from app.agent.loop import AgentLoop
 from app.db.connection import connect_db, run_migrations
 from app.db.repositories.tool_calls import ToolCallRepo
-from app.hardware.arduino import ArduinoBridge
-from app.memory.service import MemoryService
+from app.modules.hardware.arduino import ArduinoBridge
+from app.modules.memory.service import MemoryService
 from app.providers.base import ChatMessage, ChatRequest, StreamEvent
 from app.scheduler.runner import JobRunner, Scheduler
-from app.hardware.unified_bridge import set_unified_bridge
-from app.tools.arduino import ArduinoTools
+from app.modules.hardware.unified_bridge import set_unified_bridge
+from app.modules.hardware.tools_arduino import ArduinoTools
 from app.tools.lens_mcp import (
     LensMcpClient,
     LensResearchTools,
     set_default_lens_client,
 )
 from app.tools.registry import ToolRegistry
-from app.voice.tts import PiperTts
+from app.modules.voice.tts import PiperTts
 import tests.test_memory_evals as mem_evals
 
 
@@ -323,7 +323,7 @@ async def test_acceptance_scenario_4_workflow_leased_execution(db):
     job = scheduler.create_job(
         "proactive_sensor_check",
         "0 8 * * *",
-        "Asia/Kolkata",
+        "America/New_York",
         {
             "steps": [
                 {

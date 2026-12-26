@@ -20,7 +20,7 @@
 #   MOVEMENT_MAP_DOWNLOAD_THREADS  default 8
 #
 # The output filename carries the build date so Caddy can serve it immutable.
-# See docs/MOVEMENT_MAP.md for the Caddy rule, the self-hosted glyphs/sprites,
+# See modules/movement/docs/map.md for the Caddy rule, the self-hosted glyphs/sprites,
 # and how to add a second world z0-6 source for tracks outside this extract.
 set -euo pipefail
 umask 077

@@ -4,8 +4,8 @@ import { Suspense, useMemo } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
-import { movementCsp } from '@/components/movement/MovementMap';
-import { SessionDetail } from '@/components/movement/SessionDetail';
+import { movementCsp } from '@/modules/movement/components/MovementMap';
+import { SessionDetail } from '@/modules/movement/components/SessionDetail';
 
 function SessionFallback() {
   return (

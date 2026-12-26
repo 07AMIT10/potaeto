@@ -11,14 +11,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.voice.kokoro_tts import KokoroTts
-from app.voice.parallel_tts import (
+from app.modules.voice.kokoro_tts import KokoroTts
+from app.modules.voice.parallel_tts import (
     ClausePrioritySentenceSplitter,
     ParallelStreamingTtsManager,
     compute_engine_cache_key,
     merge_short_units,
 )
-from app.voice.tts import sanitize_speech_text
+from app.modules.voice.tts import sanitize_speech_text
 
 
 def test_clause_0_first_sentence_priority() -> None:
@@ -339,8 +339,8 @@ def test_api_synthesize_with_parallel_flag(tmp_path: Path, monkeypatch: pytest.M
     """POST /v1/voice/synthesize with parallel=True synthesizes multi-sentence audio successfully."""
     from fastapi.testclient import TestClient
 
-    import app.api.voice as voice_module
-    from app.voice.server import app as voice_app
+    import app.modules.voice.api as voice_module
+    from app.modules.voice.server import app as voice_app
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     voice_module._parallel_managers.clear()
@@ -487,8 +487,8 @@ def test_api_synthesize_piper_parallel_advertises_the_real_wav_rate(
     """Parallel Piper audio is 22.05kHz and its WAV header must say so."""
     from fastapi.testclient import TestClient
 
-    import app.api.voice as voice_module
-    from app.voice.server import app as voice_app
+    import app.modules.voice.api as voice_module
+    from app.modules.voice.server import app as voice_app
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("POTAETO_PIPER_MODEL", "dummy.onnx")
@@ -519,8 +519,8 @@ def test_api_synthesize_piper_non_parallel_advertises_the_real_wav_rate(
     """The direct Piper path reports the rate of the WAV it actually returns."""
     from fastapi.testclient import TestClient
 
-    import app.api.voice as voice_module
-    from app.voice.server import app as voice_app
+    import app.modules.voice.api as voice_module
+    from app.modules.voice.server import app as voice_app
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     monkeypatch.setenv("POTAETO_PIPER_MODEL", "dummy.onnx")
@@ -545,8 +545,8 @@ def test_api_synthesize_supertonic_parallel_uses_24khz(
     """SuperTonic keeps its 24kHz rate on the parallel path."""
     from fastapi.testclient import TestClient
 
-    import app.api.voice as voice_module
-    from app.voice.server import app as voice_app
+    import app.modules.voice.api as voice_module
+    from app.modules.voice.server import app as voice_app
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     _reset_voice_singletons(voice_module)

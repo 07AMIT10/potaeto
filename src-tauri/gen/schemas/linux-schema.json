@@ -345,10 +345,22 @@
       "description": "Permission identifier",
       "oneOf": [
         {
-          "description": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player,\nincluding the state event listener used by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-register-listener`\n- `allow-remove-listener`",
+          "description": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player, configure\nbackground listening-progress reporting, and consume the \"open the player\"\nrequest raised by the media notification, including the state event listener\nused by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-configure`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-consume-open-player`\n- `allow-register-listener`\n- `allow-remove-listener`",
           "type": "string",
           "const": "audiobook:default",
-          "markdownDescription": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player,\nincluding the state event listener used by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-register-listener`\n- `allow-remove-listener`"
+          "markdownDescription": "This permission set configures the audiobook plugin.\n\n#### Granted Permissions\n\nIt allows the webview to control the native Android Media3 player, configure\nbackground listening-progress reporting, and consume the \"open the player\"\nrequest raised by the media notification, including the state event listener\nused by the player UI.\n\n#### This default permission set includes:\n\n- `allow-initialize`\n- `allow-configure`\n- `allow-play`\n- `allow-pause`\n- `allow-resume`\n- `allow-stop`\n- `allow-seek-to`\n- `allow-set-rate`\n- `allow-set-sleep-timer`\n- `allow-get-state`\n- `allow-dispose`\n- `allow-consume-open-player`\n- `allow-register-listener`\n- `allow-remove-listener`"
+        },
+        {
+          "description": "Enables the configure command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-configure",
+          "markdownDescription": "Enables the configure command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the consume_open_player command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:allow-consume-open-player",
+          "markdownDescription": "Enables the consume_open_player command without any pre-configured scope."
         },
         {
           "description": "Enables the dispose command without any pre-configured scope.",
@@ -421,6 +433,18 @@
           "type": "string",
           "const": "audiobook:allow-stop",
           "markdownDescription": "Enables the stop command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the configure command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-configure",
+          "markdownDescription": "Denies the configure command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the consume_open_player command without any pre-configured scope.",
+          "type": "string",
+          "const": "audiobook:deny-consume-open-player",
+          "markdownDescription": "Denies the consume_open_player command without any pre-configured scope."
         },
         {
           "description": "Denies the dispose command without any pre-configured scope.",
@@ -2533,6 +2557,216 @@
           "type": "string",
           "const": "core:window:deny-unminimize",
           "markdownDescription": "Denies the unminimize command without any pre-configured scope."
+        },
+        {
+          "description": "This permission set configures the journal plugin.\n\n#### Granted Permissions\n\nIt allows the webview to seal journal segments into the native Android\nvault, list/get/delete sessions, advance the ack and backup-cleared\nwatermarks, run recovery, export a session, schedule or cancel the daily\nreminder, and subscribe to the `recover` event emitted when the plugin\nloads.\n\n#### This default permission set includes:\n\n- `allow-configure`\n- `allow-create-session`\n- `allow-update-session`\n- `allow-seal-segment`\n- `allow-list-sessions`\n- `allow-get-session`\n- `allow-get-segment`\n- `allow-list-tombstones`\n- `allow-mark-acked`\n- `allow-clear-backed-up`\n- `allow-delete-session`\n- `allow-recover`\n- `allow-export-session`\n- `allow-schedule-reminder`\n- `allow-cancel-reminder`\n- `allow-register-listener`\n- `allow-remove-listener`",
+          "type": "string",
+          "const": "journal:default",
+          "markdownDescription": "This permission set configures the journal plugin.\n\n#### Granted Permissions\n\nIt allows the webview to seal journal segments into the native Android\nvault, list/get/delete sessions, advance the ack and backup-cleared\nwatermarks, run recovery, export a session, schedule or cancel the daily\nreminder, and subscribe to the `recover` event emitted when the plugin\nloads.\n\n#### This default permission set includes:\n\n- `allow-configure`\n- `allow-create-session`\n- `allow-update-session`\n- `allow-seal-segment`\n- `allow-list-sessions`\n- `allow-get-session`\n- `allow-get-segment`\n- `allow-list-tombstones`\n- `allow-mark-acked`\n- `allow-clear-backed-up`\n- `allow-delete-session`\n- `allow-recover`\n- `allow-export-session`\n- `allow-schedule-reminder`\n- `allow-cancel-reminder`\n- `allow-register-listener`\n- `allow-remove-listener`"
+        },
+        {
+          "description": "Enables the cancel_reminder command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-cancel-reminder",
+          "markdownDescription": "Enables the cancel_reminder command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the clear_backed_up command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-clear-backed-up",
+          "markdownDescription": "Enables the clear_backed_up command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the configure command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-configure",
+          "markdownDescription": "Enables the configure command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the create_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-create-session",
+          "markdownDescription": "Enables the create_session command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the delete_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-delete-session",
+          "markdownDescription": "Enables the delete_session command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the export_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-export-session",
+          "markdownDescription": "Enables the export_session command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_segment command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-get-segment",
+          "markdownDescription": "Enables the get_segment command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-get-session",
+          "markdownDescription": "Enables the get_session command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_sessions command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-list-sessions",
+          "markdownDescription": "Enables the list_sessions command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the list_tombstones command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-list-tombstones",
+          "markdownDescription": "Enables the list_tombstones command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the mark_acked command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-mark-acked",
+          "markdownDescription": "Enables the mark_acked command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the recover command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-recover",
+          "markdownDescription": "Enables the recover command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the register_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-register-listener",
+          "markdownDescription": "Enables the register_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-remove-listener",
+          "markdownDescription": "Enables the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the schedule_reminder command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-schedule-reminder",
+          "markdownDescription": "Enables the schedule_reminder command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the seal_segment command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-seal-segment",
+          "markdownDescription": "Enables the seal_segment command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the update_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:allow-update-session",
+          "markdownDescription": "Enables the update_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the cancel_reminder command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-cancel-reminder",
+          "markdownDescription": "Denies the cancel_reminder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the clear_backed_up command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-clear-backed-up",
+          "markdownDescription": "Denies the clear_backed_up command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the configure command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-configure",
+          "markdownDescription": "Denies the configure command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the create_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-create-session",
+          "markdownDescription": "Denies the create_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the delete_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-delete-session",
+          "markdownDescription": "Denies the delete_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the export_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-export-session",
+          "markdownDescription": "Denies the export_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_segment command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-get-segment",
+          "markdownDescription": "Denies the get_segment command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-get-session",
+          "markdownDescription": "Denies the get_session command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_sessions command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-list-sessions",
+          "markdownDescription": "Denies the list_sessions command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the list_tombstones command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-list-tombstones",
+          "markdownDescription": "Denies the list_tombstones command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the mark_acked command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-mark-acked",
+          "markdownDescription": "Denies the mark_acked command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the recover command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-recover",
+          "markdownDescription": "Denies the recover command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the register_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-register-listener",
+          "markdownDescription": "Denies the register_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-remove-listener",
+          "markdownDescription": "Denies the remove_listener command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the schedule_reminder command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-schedule-reminder",
+          "markdownDescription": "Denies the schedule_reminder command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the seal_segment command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-seal-segment",
+          "markdownDescription": "Denies the seal_segment command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the update_session command without any pre-configured scope.",
+          "type": "string",
+          "const": "journal:deny-update-session",
+          "markdownDescription": "Denies the update_session command without any pre-configured scope."
         },
         {
           "description": "This permission set configures the movement plugin.\n\n#### Granted Permissions\n\nIt allows the webview to configure, arm, and drive native movement capture on\nAndroid, read the recorder/permission snapshots, subscribe to the `state` event\nused by the Movement UI, and open the foreground permission dialog and system\nsettings pages the recorder needs.\n\n#### This default permission set includes:\n\n- `allow-configure`\n- `allow-arm`\n- `allow-disarm`\n- `allow-start`\n- `allow-stop`\n- `allow-pause`\n- `allow-resume`\n- `allow-get-state`\n- `allow-request-permissions`\n- `allow-request-foreground-permissions`\n- `allow-open-system-settings`\n- `allow-register-listener`\n- `allow-remove-listener`",

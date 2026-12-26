@@ -11,7 +11,7 @@ needs no auth token and no running orchestrator. It reports:
 
 Usage:
     python3 scripts/benchmark_tts.py --words 3,8,15,30,60 --repeats 5
-    python3 scripts/benchmark_tts.py --concurrency 1,2,3,5 --out docs/benchmarks/tts.json
+    python3 scripts/benchmark_tts.py --concurrency 1,2,3,5 --out modules/voice/docs/benchmarks/tts.json
 
 Output is JSON on stdout. Absolute cache paths are deliberately omitted so the
 result can be saved in the repository without leaking a home directory.
@@ -93,7 +93,7 @@ def main() -> int:
     parser.add_argument("--out", default=None, help="Also write the JSON report to this path")
     args = parser.parse_args()
 
-    from app.voice.kokoro_tts import KokoroTts
+    from app.modules.voice.kokoro_tts import KokoroTts
 
     cache_dir = Path(args.cache_dir) if args.cache_dir else Path(tempfile.mkdtemp(prefix="tts-bench-"))
     cache_dir.mkdir(parents=True, exist_ok=True)

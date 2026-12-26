@@ -11,8 +11,8 @@ import json
 
 import pytest
 
-from app.hardware.arduino import ArduinoBridge
-from app.hardware.ble_bridge import BleBridge
+from app.modules.hardware.arduino import ArduinoBridge
+from app.modules.hardware.ble_bridge import BleBridge
 
 
 class _FakeWriter:
@@ -144,7 +144,7 @@ def test_alert_manager_still_sees_telemetry_when_writer_is_set(
 ):
     """Wiring the writer must not bypass the in-process alert manager."""
     spy = _AlertSpy()
-    monkeypatch.setattr("app.hardware.alerts.get_alert_manager", lambda: spy)
+    monkeypatch.setattr("app.modules.hardware.alerts.get_alert_manager", lambda: spy)
     writer = _FakeWriter()
     bridge = bridge_cls(db=db, telemetry_writer=writer)
 

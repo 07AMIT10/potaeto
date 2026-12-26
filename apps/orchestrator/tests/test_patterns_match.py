@@ -14,8 +14,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.patterns.detect import EpisodeDraft
-from app.patterns.match import (
+from app.modules.patterns.detect import EpisodeDraft
+from app.modules.patterns.match import (
     apply_feedback,
     best_variant_score,
     pattern_status_after,

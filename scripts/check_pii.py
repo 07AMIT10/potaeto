@@ -13,7 +13,8 @@ Never commit the denylist. The scanner prints only the file, line, and category
 so findings do not copy the sensitive value into logs.
 
 Allow directives:
-    # pii-scan: allow-private-ip        on a line: skip all checks for that line
+    # pii-scan: allow-private-ip        on a line: skip private-IP checks for it
+    # pii-scan: allow-mac-address       on a line: skip MAC checks for it
     # pii-scan: allow-private-ip-file   in the first 20 lines: skip private-IP
                                         checks for that file (SSRF fixtures)
 """
@@ -36,7 +37,9 @@ EMAIL_RE = re.compile(
 IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.]|/\d)")
 IPV6_RE = re.compile(r"(?<![\w:])((?:[0-9A-Fa-f]{0,4}:){2,}[0-9A-Fa-f]{0,4})(?![\w:]|/\d)")
 HOME_RE = re.compile(r"(?<![\w.-])/home/([A-Za-z0-9._-]+)")
+USERS_HOME_RE = re.compile(r"(?<![\w.-])/Users/([A-Za-z0-9._-]+)")
 WINDOWS_HOME_RE = re.compile(r"[A-Za-z]:\\Users\\([A-Za-z0-9._ -]+)")
+MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\b")
 
 ALLOWED_EMAIL_DOMAINS = {
     "example.com",
@@ -171,23 +174,28 @@ def scan_line(
     denylist: list[str],
 ) -> set[str]:
     categories: set[str] = set()
-    if "pii-scan: allow" in line:
-        return categories
+    allow_private_ip = file_allows_private_ip or "pii-scan: allow-private-ip" in line
+    allow_mac = "pii-scan: allow-mac-address" in line
 
     for match in EMAIL_RE.finditer(line):
         domain = match.group(1).rsplit("@", 1)[1].lower()
         if domain not in ALLOWED_EMAIL_DOMAINS:
             categories.add("email")
 
-    if not file_allows_private_ip:
+    if not allow_private_ip:
         for match in IPV4_RE.finditer(line):
             if is_sensitive_ip(match.group(0)):
                 categories.add("private-ip")
         for match in IPV6_RE.finditer(line):
             if is_sensitive_ip(match.group(1)):
                 categories.add("private-ip")
+    if not allow_mac and MAC_RE.search(line):
+        categories.add("mac-address")
 
     for match in HOME_RE.finditer(line):
+        if match.group(1).lower() not in ALLOWED_HOME_NAMES:
+            categories.add("home-path")
+    for match in USERS_HOME_RE.finditer(line):
         if match.group(1).lower() not in ALLOWED_HOME_NAMES:
             categories.add("home-path")
     for match in WINDOWS_HOME_RE.finditer(line):

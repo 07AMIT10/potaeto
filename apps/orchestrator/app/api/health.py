@@ -13,7 +13,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from app.db.repositories.base import fetch_one
-from app.hardware.unified_bridge import get_unified_bridge
+from app.modules.hardware import get_unified_bridge
 
 logger = logging.getLogger(__name__)
 

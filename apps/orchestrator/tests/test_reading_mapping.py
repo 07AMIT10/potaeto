@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from app.reading.mapping import CONFIDENCE_CHAPTERS, TextAudioMap
-from app.reading.text import Paragraph, TextChapter, TextMap
+from app.modules.library.reading.mapping import CONFIDENCE_CHAPTERS, TextAudioMap
+from app.modules.library.reading.text import Paragraph, TextChapter, TextMap
 
 
 def _chapter(

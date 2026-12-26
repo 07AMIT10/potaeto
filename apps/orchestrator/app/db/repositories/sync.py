@@ -15,7 +15,7 @@ from typing import Any
 from app.db.repositories.base import BaseRepo, dump_json, from_row
 from app.db.repositories.conversations import ConversationRepo
 from app.db.repositories.entities import EntityRepo
-from app.db.repositories.memories import MemoryRepo
+from app.modules.memory import MemoryRepo
 from app.db.repositories.messages import MessageRepo
 
 # Release 1 has exactly one local user and one primary agent thread.

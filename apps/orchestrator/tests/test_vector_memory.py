@@ -6,16 +6,16 @@ import math
 
 from app.db.repositories.approvals import ApprovalRepo
 from app.db.repositories.jobs import JobRepo
-from app.db.repositories.memories import MemoryRepo
+from app.modules.memory.repo import MemoryRepo
 from app.db.repositories.sync import PushOperation, SyncRepo
-from app.memory.embeddings import (
+from app.modules.memory.embeddings import (
     EMBEDDING_DIM,
     cosine_similarity,
     deserialize_float32,
     generate_embedding,
     serialize_float32,
 )
-from app.services.executive import ExecutiveService
+from app.modules.memory.executive import ExecutiveService
 
 
 def test_embedding_dimensions_and_normalization() -> None:

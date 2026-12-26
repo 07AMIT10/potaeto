@@ -681,7 +681,7 @@ describe('CoreClient', () => {
               source_ref: null,
               confidence: 0.9,
               sensitivity: 'normal',
-              scope: 'project:Anveshak',
+              scope: 'project:potaeto',
               status: 'active',
               valid_from: null,
               valid_to: null,

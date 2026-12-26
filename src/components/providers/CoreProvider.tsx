@@ -6,6 +6,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from 'react';
@@ -174,6 +175,9 @@ export function CoreProvider({ children }: { children: ReactNode }) {
   );
   const [booted, setBooted] = useState(false);
   const [syncVersion, setSyncVersion] = useState(0);
+  // Set once mounted and cleared on unmount so an in-flight boot cannot update
+  // state (or trigger React scheduling) after the provider is torn down.
+  const aliveRef = useRef(false);
 
   const boot = useCallback(async () => {
     try {
@@ -181,20 +185,24 @@ export function CoreProvider({ children }: { children: ReactNode }) {
         client.getPrimaryAgent(),
         client.getConversation(),
       ]);
+      if (!aliveRef.current) return;
       setAgent(agent);
       setConversationId(conversation.id);
       // Persist before reconciling so an offline reload can still render the
       // cached conversation even if flush/pull below fails.
       await db.saveAgent(agent);
       await db.saveConversationId(conversation.id);
+      if (!aliveRef.current) return;
       // The shell only needs the agent + conversation. Render it now; the
       // flush/pull reconciliation can take two more WAN round trips and must
       // not hold the chat behind a spinner.
       setBooted(true);
       await sync.flush();
       await sync.pull();
+      if (!aliveRef.current) return;
       setSyncVersion((v) => v + 1);
     } catch (error) {
+      if (!aliveRef.current) return;
       // A 401/403 means this device is not paired: do not resurrect a stale
       // cache. Any other failure (offline, core unreachable) hydrates the
       // cached agent + conversation so offline reloads keep their history and
@@ -204,13 +212,21 @@ export function CoreProvider({ children }: { children: ReactNode }) {
           db.getAgent(),
           db.getConversationId(),
         ]);
+        if (!aliveRef.current) return;
         if (cachedAgent) setAgent(cachedAgent);
         if (cachedConversationId) setConversationId(cachedConversationId);
       }
     } finally {
-      setBooted(true);
+      if (aliveRef.current) setBooted(true);
     }
   }, [client, db, sync]);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
 
   const setServerUrl = useCallback(async (newUrl: string) => {
     applyServerSelection(newUrl, serverUrl);

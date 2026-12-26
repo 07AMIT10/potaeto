@@ -1,9 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { VoiceInputButton } from './VoiceInputButton';
-import { postVoiceTranscribe } from '@/lib/voice/transcribe';
+import { postVoiceTranscribe } from '@/modules/voice/lib/transcribe';
 
-vi.mock('@/lib/voice/transcribe', () => ({
+vi.mock('@/modules/voice/lib/transcribe', () => ({
   postVoiceTranscribe: vi.fn(),
 }));
 

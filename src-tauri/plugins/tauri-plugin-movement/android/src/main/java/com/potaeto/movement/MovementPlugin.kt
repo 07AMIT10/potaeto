@@ -229,8 +229,8 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
       }
       MovementPrefs.setAutoDetectEnabled(activity, true)
       setArmed(true)
-      // Started from a visible activity, which is the reliable FGS path on
-      // One UI. The service writes the armed notification and the watchdog.
+      // Started from a visible activity, which is the reliable foreground-service
+      // path on aggressive OEM builds. The service writes the armed notification and watchdog.
       WalkRecorderService.arm(activity)
       lastError = null
       emit()
@@ -344,7 +344,7 @@ class MovementPlugin(private val activity: Activity) : Plugin(activity) {
    *
    * `background_location` opens the app's settings page ("Location > Allow all
    * the time"); `battery` opens the battery-optimisation list used for the
-   * Samsung "Unrestricted" step.
+   * OEM "Unrestricted" step.
    */
   @Command
   fun openSystemSettings(invoke: Invoke) {

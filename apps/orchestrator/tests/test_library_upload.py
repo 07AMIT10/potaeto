@@ -7,9 +7,9 @@ import io
 
 import pytest
 
-from app.library.settings import LibrarySettings
-from app.library.storage import LibraryPaths
-from app.library.upload import UploadError, safe_filename, stage_upload
+from app.modules.library.settings import LibrarySettings
+from app.modules.library.storage import LibraryPaths
+from app.modules.library.upload import UploadError, safe_filename, stage_upload
 
 
 def test_stage_upload_hashes_and_moves_file(tmp_path):

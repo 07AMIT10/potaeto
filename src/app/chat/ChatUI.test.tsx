@@ -201,6 +201,7 @@ describe('ChatUI offline retry deduplication', () => {
     expect(screen.getByTestId('open-server-settings-btn')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /memory/i })).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /hardware/i })).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: /papers/i })).toHaveAttribute('href', '/papers');
 
     // Press Escape to dismiss overflow popover
     fireEvent.keyDown(window, { key: 'Escape' });

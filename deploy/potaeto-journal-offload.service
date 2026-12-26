@@ -1,0 +1,23 @@
+[Unit]
+Description=Potaeto journal nightly YouTube offload and tombstone drain
+Documentation=file:/opt/potaeto/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/potaeto/apps/orchestrator
+EnvironmentFile=-/opt/potaeto/.env
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PATH=/opt/potaeto/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/potaeto/apps/orchestrator/.venv/bin/python -m app.modules.journal.offload
+
+# Nightly order (spec §8.3): offload drain, then YouTube tombstones.
+# Backup drain and local pruning run in potaeto-journal-backup.service.
+Nice=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/potaeto/data
+UMask=0077

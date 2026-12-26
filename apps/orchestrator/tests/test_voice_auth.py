@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from app.config import Settings
 from app.db.connection import connect_db, run_migrations
-from app.voice.server import create_voice_app
+from app.modules.voice.server import create_voice_app
 
 TOKEN = "A" * 43
 
@@ -83,7 +83,7 @@ def test_health_stays_public(voice_db_path):
 def test_synthesize_anonymous_returns_401_before_engine_load(
     voice_db_path, tmp_path, monkeypatch
 ):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(
@@ -100,7 +100,7 @@ def test_synthesize_anonymous_returns_401_before_engine_load(
 
 
 def test_transcribe_anonymous_returns_401_not_400(voice_db_path, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     stt = MagicMock()
     monkeypatch.setattr(voice_module, "get_stt", stt)
@@ -158,7 +158,7 @@ def test_unknown_missing_and_revoked_tokens_share_one_body(voice_db_path, voice_
 def test_revoked_device_is_rejected_but_other_device_still_works(
     voice_db_path, voice_db, monkeypatch
 ):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
     from app.auth.tokens import hash_token
 
     monkeypatch.setattr(
@@ -191,7 +191,7 @@ def test_revoked_device_is_rejected_but_other_device_still_works(
 
 
 def test_synthesize_with_bearer_returns_private_audio(voice_db_path, voice_token, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setattr(
         voice_module, "get_parallel_tts_manager", lambda engine="kokoro": _stub_manager()
@@ -207,7 +207,7 @@ def test_synthesize_with_bearer_returns_private_audio(voice_db_path, voice_token
 
 
 def test_synthesize_with_cookie_returns_200(voice_db_path, voice_token, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setattr(
         voice_module, "get_parallel_tts_manager", lambda engine="kokoro": _stub_manager()
@@ -218,7 +218,7 @@ def test_synthesize_with_cookie_returns_200(voice_db_path, voice_token, monkeypa
 
 
 def test_transcribe_with_bearer_returns_text(voice_db_path, voice_token, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     stt = MagicMock()
     stt.transcribe.return_value = "hello from audio"
@@ -236,7 +236,7 @@ def test_transcribe_with_bearer_returns_text(voice_db_path, voice_token, monkeyp
 def test_oversized_transcribe_upload_is_413_before_stt(
     voice_db_path, voice_token, monkeypatch
 ):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     stt = MagicMock()
     monkeypatch.setattr(voice_module, "get_stt", lambda: stt)
@@ -251,7 +251,7 @@ def test_oversized_transcribe_upload_is_413_before_stt(
 
 
 def test_oversized_synth_text_is_422_before_engine(voice_db_path, voice_token, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setattr(
         voice_module,
@@ -276,7 +276,7 @@ def test_stream_tts_post_requires_device(voice_db_path):
 
 
 def test_stream_tts_auth_is_checked_once(voice_db_path, voice_token, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setattr(
         voice_module,
@@ -388,7 +388,7 @@ def test_warn_mode_allows_anonymous_and_logs_missing(voice_db_path, caplog):
 def test_warn_mode_logs_ok_without_the_token(voice_db_path, voice_token, caplog, monkeypatch):
     import logging
 
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     caplog.set_level(logging.INFO, logger="app.auth.voice")
     monkeypatch.setattr(

@@ -8,6 +8,28 @@
 
 import type { WorkflowEdge, WorkflowNode } from '@/lib/workflow/types';
 
+/** Display-only route card attached to an assistant chat row. */
+export interface MovementCard {
+  type: 'movement_route';
+  activityId: string;
+  title: string;
+  subtitle: string;
+  href: string;
+}
+
+/** Display-only paper explainer card attached to an assistant chat row. */
+export interface PaperExplainerCard {
+  type: 'paper_explainer';
+  paperId: string;
+  explainerId: string;
+  title: string;
+  subtitle: string;
+  href: string;
+}
+
+/** Display-only cards attached to an assistant chat row. */
+export type ChatCard = MovementCard | PaperExplainerCard;
+
 export type AgentEventType = 'token' | 'tool_call' | 'tool_result' | 'done' | 'error' | 'approval_required' | 'tool_approval_required';
 
 export interface AgentEvent {

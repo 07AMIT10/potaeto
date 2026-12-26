@@ -37,15 +37,15 @@ from app.db.connection import connect_db, run_migrations
 from app.db.constants import LOCAL_USER_ID, PRIMARY_ENTITY_ID
 from app.db.repositories.conversations import ConversationRepo
 from app.db.repositories.jobs import JobRepo
-from app.db.repositories.patterns import EpisodeRepo, PatternRepo
+from app.modules.patterns.repo import EpisodeRepo, PatternRepo
 from app.main import create_app
-from app.patterns.context import build_awareness_context, build_prompt_summary
-from app.patterns.jobs import ensure_pattern_jobs
-from app.patterns.notify import ProactiveNotifier
-from app.patterns.service import PatternService
-from app.telemetry.connection import connect_host_db, connect_telemetry_db
-from app.telemetry.host_schema import ensure_host_schema
-from app.telemetry.schema import ensure_telemetry_schema
+from app.modules.patterns.context import build_awareness_context, build_prompt_summary
+from app.modules.patterns.jobs import ensure_pattern_jobs
+from app.modules.patterns.notify import ProactiveNotifier
+from app.modules.patterns.service import PatternService
+from app.modules.telemetry.connection import connect_host_db, connect_telemetry_db
+from app.modules.telemetry.host_schema import ensure_host_schema
+from app.modules.telemetry.schema import ensure_telemetry_schema
 
 MINUTE_MS = 60_000
 DAY_MS = 86_400_000

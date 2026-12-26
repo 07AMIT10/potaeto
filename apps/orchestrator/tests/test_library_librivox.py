@@ -7,14 +7,14 @@ from pathlib import Path
 
 import pytest
 
-from app.db.repositories.library import (
+from app.modules.library.repo import (
     AssetRepo,
     BookSourceRepo,
     ChapterRepo,
     RecordingRepo,
     WorkRepo,
 )
-from app.library.ingest.librivox import (
+from app.modules.library.ingest.librivox import (
     LibriVoxClient,
     LibriVoxImportAdapter,
     parse_book,

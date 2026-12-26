@@ -1,0 +1,38 @@
+name: MCP tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  mcp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install orchestrator and dev dependencies
+        working-directory: apps/orchestrator
+        run: uv sync --locked --extra dev --python 3.12
+      - name: Run MCP test suite
+        working-directory: apps/orchestrator
+        run: .venv/bin/pytest tests/test_mcp_*.py -q
+      - name: Benchmark smoke (service, stdio, http)
+        run: |
+          apps/orchestrator/.venv/bin/python scripts/mcp_bench.py --mode service --iterations 2 --warmup 0 --scale 0.05 > /tmp/bench-service.json
+          apps/orchestrator/.venv/bin/python scripts/mcp_bench.py --mode stdio --iterations 1 --warmup 0 --scale 0.05 > /tmp/bench-stdio.json
+          apps/orchestrator/.venv/bin/python scripts/mcp_bench.py --mode http --iterations 1 --warmup 0 --scale 0.05 > /tmp/bench-http.json
+          python3 - <<'PY'
+          import json
+          for name in ("service", "stdio", "http"):
+              data = json.load(open(f"/tmp/bench-{name}.json"))
+              assert data["mode"] == name
+              assert len(data["operations"]) == 10, (name, len(data["operations"]))
+              print(name, "ok", len(data["operations"]), "operations")
+          PY

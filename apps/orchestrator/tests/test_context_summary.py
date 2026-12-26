@@ -3,8 +3,8 @@
 import pytest
 from app.agent.context import ContextBuilder
 from app.db.repositories.messages import MessageRepo
-from app.memory.indexer import MemoryIndexer
-from app.memory.service import MemoryService
+from app.modules.memory.indexer import MemoryIndexer
+from app.modules.memory.service import MemoryService
 
 
 def test_context_rollup_when_exceeding_threshold():

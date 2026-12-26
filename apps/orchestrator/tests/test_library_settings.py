@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 
-from app.library.settings import library_settings
+from app.modules.library.settings import library_settings
 
 
 def _clear():

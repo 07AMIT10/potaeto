@@ -11,7 +11,7 @@ from starlette.testclient import WebSocketDenialResponse
 
 from app.config import Settings
 from app.db.connection import connect_db, run_migrations
-from app.voice.server import create_voice_app
+from app.modules.voice.server import create_voice_app
 
 
 def _pair(conn, name="phone"):
@@ -46,7 +46,7 @@ def ws_client(ws_db_path):
 
 
 def _stt_manager():
-    from app.voice.streaming_stt import StreamingSttManager
+    from app.modules.voice.streaming_stt import StreamingSttManager
 
     mock_stt = MagicMock()
     mock_stt.transcribe.return_value = "simulated live speech"
@@ -57,7 +57,7 @@ def _stt_manager():
 
 
 def test_ws_stt_anonymous_is_denied_without_creating_session(ws_client, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     manager = MagicMock()
     monkeypatch.setattr(voice_module, "get_streaming_stt_manager", lambda: manager)
@@ -70,7 +70,7 @@ def test_ws_stt_anonymous_is_denied_without_creating_session(ws_client, monkeypa
 
 
 def test_ws_stt_accepts_subprotocol_token_and_streams(ws_client, ws_token, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setattr(voice_module, "get_streaming_stt_manager", _stt_manager)
     with ws_client.websocket_connect(
@@ -84,7 +84,7 @@ def test_ws_stt_accepts_subprotocol_token_and_streams(ws_client, ws_token, monke
 
 
 def test_ws_accepts_bearer_header(ws_client, ws_token, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setattr(voice_module, "get_streaming_stt_manager", _stt_manager)
     with ws_client.websocket_connect(
@@ -96,7 +96,7 @@ def test_ws_accepts_bearer_header(ws_client, ws_token, monkeypatch):
 
 
 def test_ws_accepts_device_cookie(ws_client, ws_token, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setattr(voice_module, "get_streaming_stt_manager", _stt_manager)
     ws_client.cookies.set("potaeto_device", ws_token)
@@ -123,7 +123,7 @@ def test_malformed_subprotocol_is_denied(ws_client, subprotocols):
 
 
 def test_ws_tts_anonymous_is_denied_without_manager(ws_client, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     factory = MagicMock()
     monkeypatch.setattr(voice_module, "get_streaming_tts_manager", factory)
@@ -135,7 +135,7 @@ def test_ws_tts_anonymous_is_denied_without_manager(ws_client, monkeypatch):
 
 
 def test_ws_duplex_anonymous_never_constructs_session(ws_client, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     factory = MagicMock()
     monkeypatch.setattr(voice_module, "_duplex_session_factory", factory)
@@ -157,7 +157,7 @@ def test_ws_token_in_query_string_is_ignored(ws_client, ws_token):
 
 
 def test_warn_mode_accepts_anonymous_websocket(ws_db_path, monkeypatch):
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     monkeypatch.setattr(voice_module, "get_streaming_stt_manager", _stt_manager)
     client = TestClient(
@@ -171,7 +171,7 @@ def test_open_websocket_stays_authenticated_after_revocation(
     ws_client, ws_token, ws_db_path, monkeypatch
 ):
     """Revocation applies to new handshakes; an accepted socket runs to close."""
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     manager = _stt_manager()
     monkeypatch.setattr(voice_module, "get_streaming_stt_manager", lambda: manager)

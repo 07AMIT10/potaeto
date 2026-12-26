@@ -124,7 +124,7 @@ def test_memory_api_requires_auth(client):
 
 
 def test_memory_api_lifecycle(client, paired_device, api_db):
-    from app.memory.service import MemoryService
+    from app.modules.memory.service import MemoryService
 
     headers = {"Authorization": f"Bearer {paired_device.token}"}
     service = MemoryService(api_db)
@@ -183,7 +183,7 @@ def _memory_auth_headers(paired_device):
 
 
 def _add_memory(api_db, user_id: str, content: str = "Alex likes tea"):
-    from app.memory.service import MemoryService
+    from app.modules.memory.service import MemoryService
 
     return MemoryService(api_db).add(
         user_id=user_id,
@@ -200,7 +200,7 @@ def _add_memory(api_db, user_id: str, content: str = "Alex likes tea"):
 
 
 def test_restore_endpoint(client, paired_device, api_db):
-    from app.memory.service import MemoryService
+    from app.modules.memory.service import MemoryService
 
     headers = _memory_auth_headers(paired_device)
     m = _add_memory(api_db, paired_device.user_id)
@@ -213,7 +213,7 @@ def test_restore_endpoint(client, paired_device, api_db):
 
 
 def test_restore_endpoint_preserves_expired_state(client, paired_device, api_db):
-    from app.memory.service import MemoryService
+    from app.modules.memory.service import MemoryService
 
     headers = _memory_auth_headers(paired_device)
     m = MemoryService(api_db).add(
@@ -235,7 +235,7 @@ def test_restore_endpoint_preserves_expired_state(client, paired_device, api_db)
 def test_restore_endpoint_rejects_another_users_memory(client, paired_device, api_db):
     """Restore is scoped to the authenticated user and does not leak existence."""
     from app.db.repositories.users import UserRepo
-    from app.memory.service import MemoryService
+    from app.modules.memory.service import MemoryService
 
     UserRepo(api_db).create("u2", user_id="u2")
     other = _add_memory(api_db, "u2", content="Another user's private fact")
@@ -251,7 +251,7 @@ def test_restore_endpoint_rejects_another_users_memory(client, paired_device, ap
 
 def test_memory_search_excludes_an_expired_restored_memory(client, paired_device, api_db):
     """`/v1/memory/search` must not return an active-but-expired restored memory."""
-    from app.memory.service import MemoryService
+    from app.modules.memory.service import MemoryService
 
     service = MemoryService(api_db)
     expired = service.add(

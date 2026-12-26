@@ -287,7 +287,7 @@ def test_run_now_unknown_and_disabled_jobs(client, auth_headers):
 def test_preview_returns_the_next_three_occurrences(client, auth_headers):
     response = client.post(
         "/v1/jobs/preview",
-        json={"schedule": "0 8 * * *", "timezone": "Asia/Kolkata"},
+        json={"schedule": "0 8 * * *", "timezone": "America/New_York"},
         headers=auth_headers,
     )
     assert response.status_code == 200, response.text
@@ -296,7 +296,7 @@ def test_preview_returns_the_next_three_occurrences(client, auth_headers):
     parsed = [datetime.fromisoformat(value) for value in next_runs]
     assert parsed == sorted(parsed)
     assert all(moment.hour == 8 and moment.minute == 0 for moment in parsed)
-    assert all(moment.utcoffset().total_seconds() == 19800 for moment in parsed)
+    assert all(moment.utcoffset().total_seconds() in (-18000, -14400) for moment in parsed)
 
 
 def test_preview_rejects_invalid_schedule_and_timezone(client, auth_headers):

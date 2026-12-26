@@ -5,7 +5,7 @@ import Link from 'next/link';
 import { useCore } from '@/components/providers/CoreProvider';
 import { resolveCoreBaseUrl } from '@/lib/core/config';
 import { ulid } from '@/lib/core/ulid';
-import { ChatBase, type ChatMessage } from '@/components/chat/ChatBase';
+import { ChatBase, PaperChatCard, type ChatMessage } from '@/components/chat/ChatBase';
 import { QuickReplies } from '@/components/QuickReplies';
 import { MoodTimeline } from '@/components/MoodTimeline';
 import { ChatSearch } from '@/components/ChatSearch';
@@ -19,18 +19,18 @@ import {
   readChatDraft,
   writeChatDraft,
 } from '@/lib/chat/draft';
-import { speechPlayer } from '@/lib/voice/speech';
-import { StreamingSpeechPlayer, describeTtsEngine } from '@/lib/voice/streaming-speech';
+import { speechPlayer } from '@/modules/voice/lib/speech';
+import { StreamingSpeechPlayer, describeTtsEngine } from '@/modules/voice/lib/streaming-speech';
 import {
   VOICE_AUTH_REQUIRED_EVENT,
   VOICE_AUTH_REQUIRED_MESSAGE,
-} from '@/lib/voice/auth';
+} from '@/modules/voice/lib/auth';
 import { sendNotification } from '@/lib/native/notifications';
 import type { AvatarTemplateId } from '@/lib/avatar/template';
 import { Potato3DCanvas, type Potato3DCanvasHandle } from '@/components/avatar/Potato3DCanvas';
 import { LiveCaptions } from '@/components/chat/LiveCaptions';
-import { MovementRouteCard } from '@/components/movement/MovementRouteCard';
-import type { MovementCard } from '@/lib/movement/types';
+import { MovementRouteCard } from '@/modules/movement/components/MovementRouteCard';
+import type { ChatCard } from '@/lib/core/types';
 import { VoiceAmbientOrb } from '@/components/chat/VoiceAmbientOrb';
 import { useExpression } from '@/lib/expressions/useExpression';
 import { useTalkingMouth } from '@/lib/expressions/useTalkingMouth';
@@ -44,7 +44,7 @@ import {
 import {
   HandsFreeVoiceController,
   type HandsFreeState,
-} from '@/lib/voice/hands-free-controller';
+} from '@/modules/voice/lib/hands-free-controller';
 
 export interface VoicePersona {
   id: string;
@@ -211,23 +211,45 @@ const MAX_ROUTE_CARDS = 3;
 
 /** Only these tools may attach route cards to a chat message. */
 const MOVEMENT_CARD_TOOLS = new Set(['movement_get', 'movement_route']);
+/** Papers tools may attach lightweight paper_explainer cards. */
+function isPaperCardTool(toolName: string): boolean {
+  return toolName === 'paper' || toolName.startsWith('paper_') || toolName.startsWith('papers_');
+}
+
+function isSafeInAppHref(href: unknown): href is string {
+  if (typeof href !== 'string') return false;
+  // WHATWG URL parsing folds "\" into "/", so "/\host" is protocol-relative
+  // too. Reject backslashes outright before checking the single "/" prefix.
+  if (href.includes('\\')) return false;
+  return href.startsWith('/') && !href.startsWith('//');
+}
 
 /**
  * Validate one card reference. Cards carry display strings only, and the href
  * must be an in-app absolute path: reject external schemes and
  * protocol-relative (`//host`) links so a card can never escape the Tauri shell.
  */
-function readMovementCard(raw: unknown): MovementCard | null {
+function readMovementCard(raw: unknown): ChatCard | null {
   if (!raw || typeof raw !== 'object') return null;
   const card = raw as Record<string, unknown>;
+  if (card.type === 'paper_explainer') {
+    if (typeof card.paperId !== 'string' || !card.paperId) return null;
+    if (typeof card.explainerId !== 'string' || !card.explainerId) return null;
+    if (typeof card.title !== 'string' || typeof card.subtitle !== 'string') return null;
+    if (!isSafeInAppHref(card.href)) return null;
+    return {
+      type: 'paper_explainer',
+      paperId: card.paperId,
+      explainerId: card.explainerId,
+      title: card.title,
+      subtitle: card.subtitle,
+      href: card.href,
+    };
+  }
   if (card.type !== 'movement_route') return null;
   if (typeof card.activityId !== 'string' || !card.activityId) return null;
   if (typeof card.title !== 'string' || typeof card.subtitle !== 'string') return null;
-  if (typeof card.href !== 'string') return null;
-  // WHATWG URL parsing folds "\" into "/", so "/\host" is protocol-relative
-  // too. Reject backslashes outright before checking the single "/" prefix.
-  if (card.href.includes('\\')) return null;
-  if (!card.href.startsWith('/') || card.href.startsWith('//')) return null;
+  if (!isSafeInAppHref(card.href)) return null;
   return {
     type: 'movement_route',
     activityId: card.activityId,
@@ -237,9 +259,15 @@ function readMovementCard(raw: unknown): MovementCard | null {
   };
 }
 
-function readMovementCardsFromArray(rawCards: unknown): MovementCard[] {
+function cardKey(card: ChatCard): string {
+  return card.type === 'paper_explainer'
+    ? `paper_explainer:${card.paperId}:${card.explainerId}`
+    : `movement_route:${card.activityId}`;
+}
+
+function readMovementCardsFromArray(rawCards: unknown): ChatCard[] {
   if (!Array.isArray(rawCards)) return [];
-  const cards: MovementCard[] = [];
+  const cards: ChatCard[] = [];
   for (const raw of rawCards) {
     const card = readMovementCard(raw);
     if (!card) continue;
@@ -250,11 +278,12 @@ function readMovementCardsFromArray(rawCards: unknown): MovementCard[] {
 }
 
 /**
- * Read route-card references out of a movement tool result. Only a successful
- * result from a movement tool yields cards.
+ * Read card references out of a tool result. Only a successful result from a
+ * movement or papers tool yields cards.
  */
-function readMovementCards(toolName: unknown, result: unknown): MovementCard[] {
-  if (typeof toolName !== 'string' || !MOVEMENT_CARD_TOOLS.has(toolName)) return [];
+function readMovementCards(toolName: unknown, result: unknown): ChatCard[] {
+  if (typeof toolName !== 'string') return [];
+  if (!MOVEMENT_CARD_TOOLS.has(toolName) && !isPaperCardTool(toolName)) return [];
   if (!result || typeof result !== 'object') return [];
   const payload = result as Record<string, unknown>;
   if (payload.ok !== true) return [];
@@ -262,7 +291,7 @@ function readMovementCards(toolName: unknown, result: unknown): MovementCard[] {
 }
 
 /** Re-validate cards that came back from IndexedDB after a reload or sync. */
-function readPersistedCards(meta: unknown): MovementCard[] {
+function readPersistedCards(meta: unknown): ChatCard[] {
   if (!meta || typeof meta !== 'object') return [];
   return readMovementCardsFromArray((meta as Record<string, unknown>).cards);
 }
@@ -615,7 +644,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
 
       let full = '';
       let assistantId: string | null = null;
-      const turnCards: MovementCard[] = [];
+      const turnCards: ChatCard[] = [];
       setMessages((m) => [...m, { role: 'model', parts: '' }]);
       setStreaming(true);
 
@@ -653,7 +682,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
               // Mirror the same capped, deduped set in the local cache row.
               for (const card of cards) {
                 if (turnCards.length === MAX_ROUTE_CARDS) break;
-                if (!turnCards.some((c) => c.type === card.type && c.activityId === card.activityId)) {
+                if (!turnCards.some((c) => cardKey(c) === cardKey(card))) {
                   turnCards.push(card);
                 }
               }
@@ -664,7 +693,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
                 const existing = last.cards ?? [];
                 const merged = [...existing];
                 for (const card of cards) {
-                  if (!merged.some((c) => c.type === card.type && c.activityId === card.activityId)) {
+                  if (!merged.some((c) => cardKey(c) === cardKey(card))) {
                     merged.push(card);
                   }
                 }
@@ -846,7 +875,7 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
       silenceHangoverMs: 750,
       echoGuardMs: 200,
       speechThreshold: 0.008,
-      bargeInThreshold: 0.02,
+      bargeInThreshold: 0.04,
       minSpeechDurationMs: 200,
       onStateChange: (state) => {
         setHandsFreeState(state);
@@ -1224,6 +1253,15 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
               <span className="truncate">Audiobooks</span>
             </Link>
             <Link
+              href="/papers"
+              onClick={() => setIsOverflowOpen(false)}
+              className="col-span-2 flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
+              title="Research Papers — adaptive interactive explainers"
+            >
+              <span aria-hidden>📄</span>
+              <span className="truncate">Papers — research explainers</span>
+            </Link>
+            <Link
               href="/notes"
               onClick={() => setIsOverflowOpen(false)}
               className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
@@ -1249,6 +1287,24 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
             >
               <span aria-hidden>🚶</span>
               <span className="truncate">Movement</span>
+            </Link>
+            <Link
+              href="/journal"
+              onClick={() => setIsOverflowOpen(false)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
+              title="Journal — private daily journal"
+            >
+              <span aria-hidden>📓</span>
+              <span className="truncate">Journal</span>
+            </Link>
+            <Link
+              href="/wearables"
+              onClick={() => setIsOverflowOpen(false)}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[var(--foreground)] bg-[var(--card)] hover:bg-potato-50 dark:hover:bg-potato-950/30 rounded-lg border border-[var(--card-border)]/60 transition-colors"
+              title="Wearables — watch sensors & prompts"
+            >
+              <span aria-hidden>⌚</span>
+              <span className="truncate">Wearables</span>
             </Link>
           </div>
         </div>
@@ -1346,13 +1402,21 @@ export function ChatUI({ entityId, entityName, avatarTemplate = 'potato' }: Chat
               />
               {latestAssistantCards.length > 0 && (
                 <div className="mt-2 space-y-1.5" data-testid="voice-route-cards">
-                  {latestAssistantCards.map((card) => (
-                    <MovementRouteCard
-                      key={`${card.type}:${card.activityId}`}
-                      card={card}
-                      compact
-                    />
-                  ))}
+                  {latestAssistantCards.map((card) =>
+                    card.type === 'paper_explainer' ? (
+                      <PaperChatCard
+                        key={`paper_explainer:${card.paperId}:${card.explainerId}`}
+                        card={card}
+                        compact
+                      />
+                    ) : (
+                      <MovementRouteCard
+                        key={`${card.type}:${card.activityId}`}
+                        card={card}
+                        compact
+                      />
+                    ),
+                  )}
                 </div>
               )}
               {speechEngine && (

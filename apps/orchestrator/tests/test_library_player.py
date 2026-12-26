@@ -6,10 +6,10 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.errors import install_error_handlers
-from app.api.library_player import router as player_router
+from app.modules.library.api_player import router as player_router
 from app.auth.pairing import PairingService
 from app.db.repositories.users import UserRepo
-from app.library.settings import library_settings
+from app.modules.library.settings import library_settings
 
 
 def _client(db):
@@ -29,7 +29,7 @@ def _auth(db, user_id="u1"):
 
 def _seed_single(db, user_id="u1"):
     """One recording-level asset with two chapters (single-file book)."""
-    from app.db.repositories.library import (
+    from app.modules.library.repo import (
         AssetRepo,
         ChapterRepo,
         RecordingRepo,
@@ -63,7 +63,7 @@ def _seed_single(db, user_id="u1"):
 
 def _seed_multi(db, user_id="u1"):
     """One asset per chapter; chapter markers restart at zero."""
-    from app.db.repositories.library import (
+    from app.modules.library.repo import (
         AssetRepo,
         ChapterRepo,
         RecordingRepo,
@@ -193,6 +193,16 @@ def test_idle_zero_state_does_not_erase_listening_progress(db):
     ).fetchone()
     assert progress["position_seconds"] == 5090
 
+    # The player UI resumes from playback_state, not listening_progress. The
+    # guard must keep the last real position there too, or the book looks
+    # reset even though the listening history is intact.
+    state = db.execute(
+        "SELECT position_seconds, status FROM playback_state WHERE user_id='u1'"
+    ).fetchone()
+    assert state["position_seconds"] == 5090
+    assert state["status"] == "idle"
+    assert idle.json()["position_seconds"] == 5090
+
     events = db.execute(
         "SELECT * FROM listening_progress_events WHERE user_id='u1' AND asset_id=?",
         (asset_id,),
@@ -256,6 +266,13 @@ def test_paused_zero_state_does_not_erase_listening_progress(db):
         (asset_id,),
     ).fetchone()
     assert progress["position_seconds"] == 11921.212
+
+    state = db.execute(
+        "SELECT position_seconds, status FROM playback_state WHERE user_id='u1'"
+    ).fetchone()
+    assert state["position_seconds"] == 11921.212
+    assert state["status"] == "paused"
+    assert paused.json()["position_seconds"] == 11921.212
 
     guard = db.execute(
         "SELECT * FROM listening_progress_events "
@@ -342,7 +359,7 @@ def test_play_resumes_from_progress_before_chapter_start(db):
             "status": "paused",
         },
     )
-    from app.db.repositories.listening import ProgressRepo
+    from app.modules.library.repo_listening import ProgressRepo
 
     ProgressRepo(db).upsert(
         "u1", work_id, asset_id, 60, duration_seconds=100, chapter_id=chapters[1]
@@ -382,7 +399,7 @@ def test_explicit_position_wins_over_progress(db):
             "status": "paused",
         },
     )
-    from app.db.repositories.listening import ProgressRepo
+    from app.modules.library.repo_listening import ProgressRepo
 
     ProgressRepo(db).upsert(
         "u1", work_id, asset_id, 60, duration_seconds=100, chapter_id=chapters[1]
@@ -445,7 +462,7 @@ def test_next_chapter_resolves_the_next_asset(db):
 
 def test_commands_expire_and_never_leave_pending(db):
     work_id, _, _, asset_id = _seed_single(db)
-    from app.db.repositories.playback import PlaybackRepo
+    from app.modules.library.repo_playback import PlaybackRepo
 
     PlaybackRepo(db).upsert_state(
         "u1", work_id=work_id, asset_id=asset_id, status="playing"
@@ -464,7 +481,7 @@ def test_commands_expire_and_never_leave_pending(db):
 
 def test_after_id_does_not_skip_same_second_commands(db):
     work_id, _, _, asset_id = _seed_single(db)
-    from app.db.repositories.playback import PlaybackRepo
+    from app.modules.library.repo_playback import PlaybackRepo
 
     repo = PlaybackRepo(db)
     repo.upsert_state("u1", work_id=work_id, asset_id=asset_id, status="playing")
@@ -480,7 +497,7 @@ def test_after_id_does_not_skip_same_second_commands(db):
 def test_foreign_after_id_does_not_hide_own_commands(db):
     work_id, _, _, asset_id = _seed_single(db, user_id="u1")
     other_work, _, _, other_asset = _seed_single(db, user_id="u2")
-    from app.db.repositories.playback import PlaybackRepo
+    from app.modules.library.repo_playback import PlaybackRepo
 
     repo = PlaybackRepo(db)
     repo.upsert_state("u1", work_id=work_id, asset_id=asset_id, status="playing")

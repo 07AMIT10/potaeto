@@ -516,6 +516,33 @@ async def test_registry_select_promotes_the_provider_listing_the_model():
     assert choices[0].model.id == "m"
 
 
+async def test_registry_select_only_warns_when_preferred_provider_lacks_model(caplog):
+    import logging
+
+    from app.providers.registry import ProviderRegistry
+
+    first = _CatalogProvider("first", ["m"], [StreamEvent.done("stop")])
+    second = _CatalogProvider("second", ["other"], [StreamEvent.done("stop")])
+    registry = ProviderRegistry()
+    registry.register(first)
+    registry.register(second)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        choices = await registry.select("m", preferred="first")
+    assert [choice.name for choice in choices] == ["first", "second"]
+    assert not any("is absent from" in r.getMessage() for r in caplog.records)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        choices = await registry.select("m", preferred="second")
+    assert [choice.name for choice in choices] == ["first", "second"]
+    assert any(
+        "is absent from preferred provider second" in r.getMessage()
+        for r in caplog.records
+    )
+
+
 async def test_failover_retries_the_next_provider_before_the_first_token():
     from app.providers.registry import FailoverProvider, ProviderChoice
 

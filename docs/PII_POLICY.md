@@ -39,7 +39,13 @@ scripts/check-pii.sh            # tracked working tree
 scripts/check-pii.sh --staged   # staged content, used by the pre-commit hook
 ```
 
-The scanner reports `file:line: category` only; it never prints the matched value. It checks for non-example emails, private/link-local IPs, home paths, secret-shaped strings, and terms from a private denylist.
+The scanner reports `file:line: category` only; it never prints the matched
+value. It checks for non-example emails, private/link-local IPs, MAC addresses,
+`/home/`, `/Users/` and `C:\Users\` home paths, secret-shaped strings, and
+terms from a private denylist. `# pii-scan: allow-private-ip` only skips the
+private-IP category on that line (never email/secret/denylist checks); use it
+sparingly for SSRF/IPv6 fixtures. Binary files are skipped and need manual
+review before committing.
 
 Enable the pre-commit hook once per clone:
 
@@ -47,7 +53,26 @@ Enable the pre-commit hook once per clone:
 git config core.hooksPath .githooks
 ```
 
-CI runs the same scan on every pull request and on pushes to `main` (`.github/workflows/pii-scan.yml`).
+CI runs the same tracked-file scan on every pull request and on pushes to
+`main` (`.github/workflows/pii-scan.yml`); the catalog/boundary, backend, and
+frontend checks live in `.github/workflows/ci.yml`. CI has no access to the
+private denylist unless maintainers configure the optional `PII_DENYLIST`
+repository secret (the workflow writes it to a temporary file and passes its
+path via `PII_DENYLIST`); values are never printed. Local hooks and pre-push
+checks remain the backstop for private terms.
+
+The scanner covers tracked/staged file contents only. Commit messages and
+author/committer metadata are governed by this policy but are not scanned by
+`check_pii.py`; use a GitHub noreply identity and review commit messages
+manually before pushing. `.pii-denylist.example` is the template for your local
+private denylist (copy to `.pii-denylist` or
+`~/.config/potaeto-pii-denylist.txt`; never commit either file).
+
+The policy covers everything tracked in Git: code, comments, tests, commit
+messages, manifests, module docs (`modules/<id>/*.md` and `docs/`), design
+notes, archived plans, and deployment units. When moving or copying docs into
+a module, re-check them against this policy rather than assuming an old file
+is still safe.
 
 ## Private denylist
 

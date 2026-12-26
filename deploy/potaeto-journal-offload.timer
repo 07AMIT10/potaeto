@@ -1,0 +1,11 @@
+[Unit]
+Description=Run the Potaeto journal YouTube offload nightly
+
+[Timer]
+OnCalendar=*-*-* 02:00:00
+RandomizedDelaySec=15min
+Persistent=true
+Unit=potaeto-journal-offload.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,23 @@
+schema = 1
+id = "memory"
+title = "Memory"
+summary = "Durable governed memory lifecycle, FTS/vector retrieval, knowledge graph, markdown indexer, memory tools, and executive briefings."
+status = "stable"
+order = 10
+depends_on = ["hardware"]
+frontend_depends_on = []
+
+[ui]
+icon = "🧠"
+href = "/memory"
+home_tile = true
+tile_order = 50
+tile_label = "Memory"
+home_nav = false
+nav_order = 0
+
+[paths]
+backend = ["apps/orchestrator/app/modules/memory"]
+backend_tests = ["apps/orchestrator/tests/test_memory*.py", "apps/orchestrator/tests/test_vector_memory.py", "apps/orchestrator/tests/test_executive_briefing.py"]
+frontend = ["src/modules/memory", "src/app/memory"]
+docs = ["modules/memory"]

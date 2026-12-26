@@ -117,9 +117,9 @@ class Settings:
     #: Test-only: return the canned mock when no vision provider answers.
     #: Never enable in production.
     vision_mock: bool = False
-    #: Memory scope used for retrieval. A project scope (``project:Anveshak``)
+    #: Memory scope used for retrieval. A project scope (``project:potaeto``)
     #: widens retrieval to that project plus global; ``global`` means global only.
-    memory_scope: str = "project:Anveshak"
+    memory_scope: str = "project:potaeto"
     #: Upper bound on the assembled-context token budget, regardless of how
     #: large the selected model's catalog window is.
     context_ceiling_tokens: int = 32000
@@ -172,8 +172,74 @@ class Settings:
     rate_limit_movement_import_per_min: int = 6
     rate_limit_movement_complete_per_min: int = 10
     rate_limit_movement_recompute_per_min: int = 10
+    #: Wearables analysis budgets over the same window, mirroring movement:
+    #: analyze/complete recompute DSP (expensive), analysis GET is a cache read
+    #: on the happy path but may trigger a sync first-view compute.
+    rate_limit_wearables_analyze_per_min: int = 10
+    rate_limit_wearables_complete_per_min: int = 10
+    rate_limit_wearables_analysis_per_min: int = 30
+    #: Seed the nightly wearables daily-rollup job. Mirrors the patterns
+    #: precedent (a dedicated feature flag, off by default, plus the scheduler
+    #: switch): the job only exists when explicitly opted in.
+    wearables_daily_enabled: bool = False
+    #: Body awareness line in the prompt ("Body (last night): ..."). Off by
+    #: default, mirroring ``awareness_enabled``: the line reads the latest
+    #: wearables daily rollup and must be opted into explicitly.
+    wearables_awareness_enabled: bool = False
     #: Path to standalone Lens MCP sidecar binary (or empty for auto-detect).
     lens_mcp_path: str = ""
+    #: Directory for immutable compressed wearable chunks; empty resolves next to
+    #: ``db_path`` under ``wearables/``.
+    wearables_dir: str | Path = ""
+    wearables_max_compressed_bytes: int = 8 * 1024 * 1024
+    wearables_max_uncompressed_bytes: int = 64 * 1024 * 1024
+    #: Journal media tree name under the db_path directory; the journal root
+    #: resolves to ``<db_dir>/journal_dir_name``.
+    journal_dir_name: str = "journal"
+    #: Public origin used in reminder links (empty disables laptop links).
+    journal_public_url: str = ""
+    #: Dedicated journal Google account OAuth (YouTube offload). Empty until
+    #: the operator completes the documented setup; secrets stay in env.
+    journal_yt_client_id: str = ""
+    journal_yt_client_secret: str = ""
+    journal_yt_refresh_token: str = ""
+    #: Free-tier offsite backup destination (S3-compatible). Empty until the
+    #: operator configures it; the backup key file holds the bundle key.
+    journal_backup_bucket: str = ""
+    journal_backup_endpoint_url: str = ""
+    journal_backup_region: str = ""
+    journal_backup_access_key_id: str = ""
+    journal_backup_secret_access_key: str = ""
+    journal_backup_key_file: str = ""
+    #: Dedicated model/provider for journal summaries and live bubbles. The
+    #: stored chat selection is not reused here: it may name a model the
+    #: journal provider does not list (the deploy-gate failure), so journal
+    #: calls always resolve through the provider registry for this pair.
+    journal_model: str = "muse-ember-1.1"
+    journal_provider: str = "opencode_go"
+    #: Research paper pipeline: dedicated pinned provider/model roles, never
+    #: the chat UI selection. Both default to the multimodal DeepSeek V4.1
+    #: Flash 1214 slug served by opencode_go.
+    paper_provider: str = "opencode_go"
+    paper_model: str = "deepseek-v4.1-flash"
+    paper_vision_model: str = "deepseek-v4.1-flash"
+    #: Paper storage tree: explicit path wins, else <db_dir>/<papers_dir_name>.
+    papers_dir: str = ""
+    papers_dir_name: str = "papers"
+    paper_ticket_secret: str = ""
+    paper_max_pdf_bytes: int = 25 * 1024 * 1024
+    paper_max_pages: int = 500
+    paper_max_chunks: int = 2000
+    paper_llm_timeout_sec: float = 60.0
+    paper_max_figures: int = 16
+    #: Paper model roles generate long structured JSON; this cap is separate
+    #: from the chat ``max_output_tokens`` cap. Reasoning is disabled by
+    #: default ("none") because reasoning tokens count against max_tokens and
+    #: can starve the JSON content on long prompts; operators may opt into
+    #: low/high/max via POTAETO_PAPER_REASONING_EFFORT.
+    paper_max_output_tokens: int = 8192
+    paper_reasoning_effort: str = "none"
+    paper_llm_concurrency: int = 4
     opencode: OpenCodeSettings = field(default_factory=OpenCodeSettings)
     openrouter: OpenRouterSettings = field(default_factory=OpenRouterSettings)
     telegram: TelegramSettings = field(default_factory=TelegramSettings)
@@ -192,7 +258,7 @@ def get_settings() -> Settings:
         max_output_tokens=_env_positive_int("POTAETO_MAX_OUTPUT_TOKENS", 4096),
         vision_model=_env_str("POTAETO_VISION_MODEL"),
         vision_mock=_env_bool("POTAETO_VISION_MOCK"),
-        memory_scope=_env_str("POTAETO_MEMORY_SCOPE", default="project:Anveshak"),
+        memory_scope=_env_str("POTAETO_MEMORY_SCOPE", default="project:potaeto"),
         context_ceiling_tokens=_env_positive_int("POTAETO_CONTEXT_CEILING", 32000),
         context_floor_tokens=_env_positive_int("POTAETO_CONTEXT_FLOOR", 4000),
         memory_dir=_env_str("POTAETO_MEMORY_DIR"),
@@ -232,7 +298,68 @@ def get_settings() -> Settings:
         rate_limit_movement_recompute_per_min=_env_int(
             "RATE_LIMIT_MOVEMENT_RECOMPUTE_PER_MIN", 10
         ),
+        rate_limit_wearables_analyze_per_min=_env_int(
+            "RATE_LIMIT_WEARABLES_ANALYZE_PER_MIN", 10
+        ),
+        rate_limit_wearables_complete_per_min=_env_int(
+            "RATE_LIMIT_WEARABLES_COMPLETE_PER_MIN", 10
+        ),
+        rate_limit_wearables_analysis_per_min=_env_int(
+            "RATE_LIMIT_WEARABLES_ANALYSIS_PER_MIN", 30
+        ),
+        wearables_daily_enabled=_env_bool("POTAETO_WEARABLES_DAILY_ENABLED"),
+        wearables_awareness_enabled=_env_bool("POTAETO_WEARABLES_AWARENESS_ENABLED"),
         lens_mcp_path=_env_str("LENS_MCP_PATH", default=""),
+        wearables_dir=_env_str("POTAETO_WEARABLES_DIR", default=""),
+        wearables_max_compressed_bytes=_env_positive_int(
+            "POTAETO_WEARABLES_MAX_COMPRESSED_BYTES", 8 * 1024 * 1024
+        ),
+        wearables_max_uncompressed_bytes=_env_positive_int(
+            "POTAETO_WEARABLES_MAX_UNCOMPRESSED_BYTES", 64 * 1024 * 1024
+        ),
+        journal_dir_name=_env_str("POTAETO_JOURNAL_DIR_NAME", default="journal"),
+        journal_public_url=_env_str("POTAETO_JOURNAL_PUBLIC_URL"),
+        journal_yt_client_id=_env_str("POTAETO_JOURNAL_YT_CLIENT_ID"),
+        journal_yt_client_secret=_env_str("POTAETO_JOURNAL_YT_CLIENT_SECRET"),
+        journal_yt_refresh_token=_env_str("POTAETO_JOURNAL_YT_REFRESH_TOKEN"),
+        journal_backup_bucket=_env_str("POTAETO_JOURNAL_BACKUP_BUCKET"),
+        journal_backup_endpoint_url=_env_str("POTAETO_JOURNAL_BACKUP_ENDPOINT_URL"),
+        journal_backup_region=_env_str("POTAETO_JOURNAL_BACKUP_REGION"),
+        journal_backup_access_key_id=_env_str("POTAETO_JOURNAL_BACKUP_ACCESS_KEY_ID"),
+        journal_backup_secret_access_key=_env_str(
+            "POTAETO_JOURNAL_BACKUP_SECRET_ACCESS_KEY"
+        ),
+        journal_backup_key_file=_env_str("POTAETO_JOURNAL_BACKUP_KEY_FILE"),
+        journal_model=_env_str(
+            "POTAETO_JOURNAL_MODEL", default="muse-ember-1.1"
+        ),
+        journal_provider=_env_str(
+            "POTAETO_JOURNAL_PROVIDER", default="opencode_go"
+        ),
+        paper_provider=_env_str("POTAETO_PAPER_PROVIDER", default="opencode_go"),
+        paper_model=_env_str("POTAETO_PAPER_MODEL", default="deepseek-v4.1-flash"),
+        paper_vision_model=_env_str(
+            "POTAETO_PAPER_VISION_MODEL", default="deepseek-v4.1-flash"
+        ),
+        papers_dir=_env_str("POTAETO_PAPERS_DIR"),
+        papers_dir_name=_env_str("POTAETO_PAPERS_DIR_NAME", default="papers"),
+        paper_ticket_secret=_env_str(
+            "POTAETO_PAPER_TICKET_SECRET", "POTAETO_MEDIA_TICKET_SECRET"
+        ),
+        paper_max_pdf_bytes=_env_positive_int(
+            "POTAETO_PAPER_MAX_PDF_BYTES", 25 * 1024 * 1024
+        ),
+        paper_max_pages=_env_positive_int("POTAETO_PAPER_MAX_PAGES", 500),
+        paper_max_chunks=_env_positive_int("POTAETO_PAPER_MAX_CHUNKS", 2000),
+        paper_llm_timeout_sec=_env_float("POTAETO_PAPER_LLM_TIMEOUT_SEC", 60.0),
+        paper_max_figures=_env_positive_int("POTAETO_PAPER_MAX_FIGURES", 16),
+        paper_max_output_tokens=_env_positive_int(
+            "POTAETO_PAPER_MAX_OUTPUT_TOKENS", 8192
+        ),
+        paper_reasoning_effort=_env_str(
+            "POTAETO_PAPER_REASONING_EFFORT", default="none"
+        ),
+        paper_llm_concurrency=_env_positive_int("POTAETO_PAPER_LLM_CONCURRENCY", 4),
         opencode=OpenCodeSettings(
             api_key=_env_str("OPENCODE_API_KEY", "OPENCODE_GO_API_KEY"),
             base_url=_env_str("OPENCODE_BASE_URL"),

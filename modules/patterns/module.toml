@@ -1,0 +1,23 @@
+schema = 1
+id = "patterns"
+title = "Insights & Awareness"
+summary = "Deterministic telemetry pattern detection, clustered awareness episodes, prompt summaries, and proactive note tools."
+status = "stable"
+order = 80
+depends_on = ["hardware", "telemetry"]
+frontend_depends_on = []
+
+[ui]
+icon = "🧩"
+href = "/patterns"
+home_tile = false
+tile_order = 100
+home_nav = true
+nav_order = 30
+nav_label = "Patterns"
+
+[paths]
+backend = ["apps/orchestrator/app/modules/patterns"]
+backend_tests = ["apps/orchestrator/tests/test_patterns_*.py"]
+frontend = ["src/modules/patterns", "src/app/patterns"]
+docs = ["modules/patterns"]

@@ -1,0 +1,25 @@
+schema = 1
+id = "wearables"
+title = "Wearables"
+summary = "Wear OS edge-node sessions, chunk uploads, body analytics, downlink commands/config, voice notes, and the dashboard API."
+status = "stable"
+order = 60
+depends_on = ["memory", "notes", "voice"]
+frontend_depends_on = []
+
+[ui]
+icon = "⌚"
+href = "/wearables"
+home_tile = true
+tile_order = 40
+tile_label = "Wearables"
+home_nav = true
+nav_order = 10
+nav_label = "Wearables"
+
+[paths]
+backend = ["apps/orchestrator/app/modules/wearables"]
+backend_tests = ["apps/orchestrator/tests/test_wearables_*.py"]
+frontend = ["src/modules/wearables", "src/app/wearables"]
+native = ["apps/wear"]
+docs = ["modules/wearables"]

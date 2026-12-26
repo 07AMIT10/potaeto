@@ -12,8 +12,8 @@ from datetime import UTC, datetime
 
 import pytest
 
-from app.db.repositories.patterns import EpisodeRepo, PatternRepo
-from app.patterns.service import DetectionBusy, PatternService
+from app.modules.patterns.repo import EpisodeRepo, PatternRepo
+from app.modules.patterns.service import DetectionBusy, PatternService
 
 MILLISECONDS_PER_DAY = 86_400_000
 MINUTE_MS = 60_000
@@ -48,8 +48,8 @@ def _seed_light_routine(path, *, now_ms: int, days: int = 6) -> None:
     The routine sits at 19:40 UTC every day, including the analysis day, so a
     run at 21:20 sees a just-ended occurrence inside the notification window.
     """
-    from app.telemetry.connection import connect_telemetry_db
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_telemetry_db
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     conn = connect_telemetry_db(path)
     ensure_telemetry_schema(conn)
@@ -305,7 +305,7 @@ def test_pattern_service_uses_app_user_timezone(
 ):
     from dataclasses import replace
 
-    from app.api import patterns as patterns_api
+    from app.modules.patterns import api as patterns_api
 
     captured: dict[str, object] = {}
     real_service = patterns_api.PatternService
@@ -317,7 +317,7 @@ def test_pattern_service_uses_app_user_timezone(
     monkeypatch.setattr(patterns_api, "PatternService", spy)
     client.app.state.settings = replace(
         client.app.state.settings,
-        user_tz="Asia/Kolkata",
+        user_tz="America/New_York",
         awareness_max_notes_per_day=5,
         awareness_quiet_hours="01:00-02:00",
     )
@@ -325,7 +325,7 @@ def test_pattern_service_uses_app_user_timezone(
     response = client.get("/v1/patterns", headers=auth_headers)
 
     assert response.status_code == 200
-    assert captured["timezone"] == "Asia/Kolkata"
+    assert captured["timezone"] == "America/New_York"
     assert captured["max_notes_per_day"] == 5
     assert captured["quiet_hours"] == "01:00-02:00"
 
@@ -335,7 +335,7 @@ def test_awareness_context_uses_app_user_timezone(
 ):
     from dataclasses import replace
 
-    from app.patterns import context as patterns_context
+    from app.modules.patterns import context as patterns_context
 
     captured: dict[str, object] = {}
 
@@ -381,9 +381,9 @@ def test_run_requires_telemetry_paths(client, auth_headers, monkeypatch):
 def test_run_on_empty_stores_returns_zero_counts(
     client, auth_headers, tmp_path, monkeypatch
 ):
-    from app.telemetry.connection import connect_host_db, connect_telemetry_db
-    from app.telemetry.host_schema import ensure_host_schema
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_host_db, connect_telemetry_db
+    from app.modules.telemetry.host_schema import ensure_host_schema
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     monkeypatch.setenv("ADMIN_SECRET", "test-secret")
     telemetry_path = tmp_path / "telemetry.db"
@@ -452,7 +452,7 @@ def test_detection_guard_refuses_a_second_concurrent_run(
 def test_run_returns_409_when_detection_is_already_running(
     client, auth_headers, tmp_path, monkeypatch
 ):
-    from app.patterns import service as service_module
+    from app.modules.patterns import service as service_module
 
     monkeypatch.setenv("ADMIN_SECRET", "test-secret")
     client.app.state.telemetry_db_path = tmp_path / "telemetry.db"
@@ -641,9 +641,9 @@ def test_run_twice_preserves_named_pattern_state(
     client, auth_headers, api_db, tmp_path, monkeypatch
 ):
     """The detector must never overwrite what naming and feedback earned."""
-    from app.telemetry.connection import connect_host_db, connect_telemetry_db
-    from app.telemetry.host_schema import ensure_host_schema
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_host_db, connect_telemetry_db
+    from app.modules.telemetry.host_schema import ensure_host_schema
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     telemetry_path = tmp_path / "telemetry.db"
     host_path = tmp_path / "host.db"
@@ -734,9 +734,9 @@ def test_detection_links_candidate_occurrences_and_detail(
     client, auth_headers, api_db, tmp_path, monkeypatch
 ):
     """A candidate's detail shows the evidence clustering used to build it."""
-    from app.telemetry.connection import connect_host_db, connect_telemetry_db
-    from app.telemetry.host_schema import ensure_host_schema
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_host_db, connect_telemetry_db
+    from app.modules.telemetry.host_schema import ensure_host_schema
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     telemetry_path = tmp_path / "telemetry.db"
     host_path = tmp_path / "host.db"
@@ -868,9 +868,9 @@ def test_open_run_keeps_one_row_and_never_notifies(
     api_db, tmp_path, monkeypatch
 ):
     """Two scans of one in-progress run update a single row, with no note."""
-    from app.telemetry.connection import connect_host_db, connect_telemetry_db
-    from app.telemetry.host_schema import ensure_host_schema
-    from app.telemetry.schema import ensure_telemetry_schema
+    from app.modules.telemetry.connection import connect_host_db, connect_telemetry_db
+    from app.modules.telemetry.host_schema import ensure_host_schema
+    from app.modules.telemetry.schema import ensure_telemetry_schema
 
     telemetry_path = tmp_path / "telemetry.db"
     host_path = tmp_path / "host.db"

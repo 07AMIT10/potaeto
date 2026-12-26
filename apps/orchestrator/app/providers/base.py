@@ -85,13 +85,16 @@ class ChatMessage:
 
     ``tool_calls``/``tool_call_id``/``name`` are carried through verbatim so
     tool-result turns round-trip without the provider needing to interpret them.
+    ``images`` is an optional list of data-URI (or remote URL) images attached
+    to the message; existing text-only callers are unchanged.
     """
 
     role: str
-    content: str
+    content: str | list[dict[str, Any]]
     tool_call_id: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     name: str | None = None
+    images: list[str] | None = None
 
 
 @dataclass
@@ -101,6 +104,10 @@ class ChatRequest:
     tools: list[dict[str, Any]] | None = None
     temperature: float | None = None
     max_tokens: int | None = None
+    response_format: dict[str, Any] | None = None
+    #: Reasoning effort hint for reasoning-capable models ("none", "low",
+    #: "high", "max"). None leaves the provider default untouched.
+    reasoning_effort: str | None = None
 
 
 @dataclass

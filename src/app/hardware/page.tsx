@@ -2,7 +2,7 @@
 
 import Link from 'next/link';
 import { CoreProvider } from '@/components/providers/CoreProvider';
-import { ArduinoPanel } from '@/components/hardware/ArduinoPanel';
+import { ArduinoPanel } from '@/modules/hardware/components/ArduinoPanel';
 
 function HardwareDashboardContent() {
   return (
@@ -22,6 +22,9 @@ function HardwareDashboardContent() {
         </div>
 
         <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+          <Link href="/wearables" className="btn-ghost text-xs px-3 py-2">
+            ⌚ Wearables
+          </Link>
           <Link
             href="/patterns"
             aria-label="Patterns"

@@ -10,10 +10,10 @@ from pathlib import Path
 import pytest
 
 from app.db.connection import connect_db, run_migrations
-from app.db.repositories.memories import MemoryRepo
-from app.memory.indexer import MemoryIndexer
-from app.memory.service import MemoryService
-from app.memory.tools import MemoryTools
+from app.modules.memory.repo import MemoryRepo
+from app.modules.memory.indexer import MemoryIndexer
+from app.modules.memory.service import MemoryService
+from app.modules.memory.tools import MemoryTools
 
 
 def _add(svc: MemoryService, content: str = "Alex uses OpenCode Go", **overrides):
@@ -223,7 +223,7 @@ def test_hybrid_search_excludes_expired_restored_memory(db):
 
 def test_hybrid_search_fts_fallback_excludes_expired_memory(db, monkeypatch):
     """The lexical fallback used when embeddings fail keeps the validity filter."""
-    from app.memory import embeddings
+    from app.modules.memory import embeddings
 
     svc = MemoryService(db)
     expired = _add(svc, "Alex used Provider C", valid_to="2000-01-01 00:00:00")
@@ -442,10 +442,10 @@ def test_memory_search_defaults_to_the_tools_scope(db):
     """A bare search uses the configured scope, not hard-coded ``global``."""
     project = MemoryService(db).add(
         "u1", "e1", "fact", "Alex likes project coffee", "user", None, 0.9,
-        "project:Anveshak", "normal", True,
+        "project:potaeto", "normal", True,
     )
 
-    project_tools = MemoryTools(db, default_scope="project:Anveshak")
+    project_tools = MemoryTools(db, default_scope="project:potaeto")
     assert [m["id"] for m in project_tools.memory_search("u1", "coffee")] == [
         project.id
     ]
@@ -456,14 +456,14 @@ def test_memory_search_defaults_to_the_tools_scope(db):
 
 def test_memory_add_defaults_to_the_tools_scope(db):
     """Bare memory_add writes to the configured scope, not hardcoded global."""
-    project_tools = MemoryTools(db, default_scope="project:Anveshak")
+    project_tools = MemoryTools(db, default_scope="project:potaeto")
     # Omitted scope
     added_omitted = project_tools.memory_add("u1", "Alex uses Vim", source="agent")
-    assert added_omitted["scope"] == "project:Anveshak"
+    assert added_omitted["scope"] == "project:potaeto"
 
     # Explicit scope=None
     added_none = project_tools.memory_add("u1", "Alex uses Emacs", source="agent", scope=None)
-    assert added_none["scope"] == "project:Anveshak"
+    assert added_none["scope"] == "project:potaeto"
 
     # Explicit scope overrides default
     added_explicit = project_tools.memory_add(
@@ -479,14 +479,14 @@ def test_memory_add_defaults_to_the_tools_scope(db):
 
 def test_memory_journal_defaults_to_the_tools_scope(db):
     """Bare memory_journal writes to the configured scope, not hardcoded global."""
-    project_tools = MemoryTools(db, default_scope="project:Anveshak")
+    project_tools = MemoryTools(db, default_scope="project:potaeto")
     # Omitted scope
     j_omitted = project_tools.memory_journal("u1", "Session wrap-up")
-    assert j_omitted["scope"] == "project:Anveshak"
+    assert j_omitted["scope"] == "project:potaeto"
 
     # Explicit scope=None
     j_none = project_tools.memory_journal("u1", "Session wrap-up 2", scope=None)
-    assert j_none["scope"] == "project:Anveshak"
+    assert j_none["scope"] == "project:potaeto"
 
     # Explicit scope overrides default
     j_explicit = project_tools.memory_journal("u1", "Global wrap-up", scope="global")
@@ -617,7 +617,7 @@ def test_eval_7_project_scope_isolation(db):
 
 
 def test_search_fallback_excludes_retracted(db, monkeypatch):
-    from app.memory import embeddings
+    from app.modules.memory import embeddings
 
     def _vector_path_unavailable(_text):
         raise RuntimeError("vector path unavailable")

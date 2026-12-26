@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
-import { speechPlayer } from '@/lib/voice/speech';
+import { speechPlayer } from '@/modules/voice/lib/speech';
 
 export interface VoiceStudioModalProps {
   isOpen: boolean;

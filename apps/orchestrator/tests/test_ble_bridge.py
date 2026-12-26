@@ -9,7 +9,7 @@ import time
 
 import pytest
 
-from app.hardware.ble_bridge import (
+from app.modules.hardware.ble_bridge import (
     NUS_RX_CHAR_UUID,
     NUS_SERVICE_UUID,
     NUS_TX_CHAR_UUID,

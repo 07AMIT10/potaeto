@@ -9,10 +9,10 @@ import httpx
 import pytest
 from PIL import Image
 
-from app.api import vision as vision_module
-from app.api.vision import build_samp_context, process_and_downsample_image
-from app.hardware.arduino import ArduinoBridge
-from app.tools.arduino import set_default_bridge
+from app.modules.hardware import api_vision as vision_module
+from app.modules.hardware.api_vision import build_samp_context, process_and_downsample_image
+from app.modules.hardware.arduino import ArduinoBridge
+from app.modules.hardware.tools_arduino import set_default_bridge
 
 
 def create_test_image_bytes(width: int = 100, height: int = 100, color: tuple[int, int, int] = (255, 0, 0), fmt: str = "PNG") -> bytes:

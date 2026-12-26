@@ -1,0 +1,29 @@
+[Unit]
+Description=Potaeto MCP (%i, loopback only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/potaeto-mcp/%i
+EnvironmentFile=%h/potaeto-mcp/instances/%i.env
+Environment=PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ExecStart=%h/potaeto-mcp/venv/bin/python -m app.modules.mcp.http
+Restart=on-failure
+RestartSec=3
+MemoryMax=256M
+CPUQuota=100%
+Nice=10
+
+# The data directory is read-only to MCP. The process only needs loopback
+# networking and read access to %h/potaeto/data.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+InaccessiblePaths=%h/.ssh %h/potaeto-mcp/instances
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=default.target

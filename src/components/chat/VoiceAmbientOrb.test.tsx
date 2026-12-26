@@ -1,10 +1,10 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { VoiceAmbientOrb } from './VoiceAmbientOrb';
-import { speechPlayer } from '@/lib/voice/speech';
-import { postVoiceTranscribe } from '@/lib/voice/transcribe';
+import { speechPlayer } from '@/modules/voice/lib/speech';
+import { postVoiceTranscribe } from '@/modules/voice/lib/transcribe';
 
-vi.mock('@/lib/voice/transcribe', () => ({
+vi.mock('@/modules/voice/lib/transcribe', () => ({
   postVoiceTranscribe: vi.fn(),
 }));
 

@@ -1,0 +1,14 @@
+schema = 1
+id = "telemetry"
+title = "Telemetry"
+summary = "Single-writer sensor and host telemetry stores, rollup maintenance, retention pruning, and normalized read helpers."
+status = "stable"
+order = 5
+depends_on = []
+frontend_depends_on = []
+
+[paths]
+backend = ["apps/orchestrator/app/modules/telemetry"]
+backend_tests = ["apps/orchestrator/tests/test_telemetry_*.py", "apps/orchestrator/tests/test_host_sample.py", "apps/orchestrator/tests/test_health_snapshot.py"]
+deploy = ["deploy/potaeto-host.service", "deploy/potaeto-host.timer"]
+docs = ["modules/telemetry"]

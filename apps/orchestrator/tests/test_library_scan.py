@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from app.library.capabilities import MediaCapabilities
-from app.library.probe import ProbeResult
-from app.library.scan import scan_roots
+from app.modules.library.capabilities import MediaCapabilities
+from app.modules.library.probe import ProbeResult
+from app.modules.library.scan import scan_roots
 
 
 def _fake_probe(path, caps):

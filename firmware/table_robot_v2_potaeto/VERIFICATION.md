@@ -213,10 +213,10 @@ present; `protocol_version:1`.
 
 ## J. Executed flash and HIL record (2026-11-19)
 
-Owner approval, verbatim, recorded at the start of the maintenance window
-(`2026-11-19T21:30:14+05:30` IST): “connected my phone and am near the hardware
-as well... do it all!” This authorized the app-only write and an automatic
-rollback in the same bootloader session if the post-write landing check failed.
+Operator approval was recorded at the start of the maintenance window
+(exact timestamp kept in private operator logs). It authorized the app-only
+write and an automatic rollback in the same bootloader session if the
+post-write landing check failed.
 
 | Item | Value |
 |---|---|
@@ -308,17 +308,15 @@ Exit code 0. The core and watchdog were still inactive at this point.
 **LED** (authenticated hardware API, app-side values; the core inverts them on
 the wire). Each state was held 5 s and ACKed:
 
-| State | App `r,g,b` | Sent (IST) | Response |
-|---|---|---|---|
-| Red | `255,0,0` | `22:17:43` | `{"ok":true,"error":null,"acked":true,"transport":"usb"}` |
-| Green | `0,255,0` | `22:17:48` | `{"ok":true,"error":null,"acked":true,"transport":"usb"}` |
-| Off | `0,0,0` | `22:17:53` | `{"ok":true,"error":null,"acked":true,"transport":"usb"}` |
+| State | App `r,g,b` | Response |
+|---|---|---|
+| Red | `255,0,0` | `{"ok":true,"error":null,"acked":true,"transport":"usb"}` |
+| Green | `0,255,0` | `{"ok":true,"error":null,"acked":true,"transport":"usb"}` |
+| Off | `0,0,0` | `{"ok":true,"error":null,"acked":true,"transport":"usb"}` |
 
-An identical first round (red/green/off) was ACKed at `22:14:34`, `22:14:39`
-and `22:14:44`.
+A repeat round also ACKed all three values.
 
-**Owner physical confirmation (2026-11-19, after a repeat diagnostic).** The
-owner confirmed the LED is working. The earlier “red doesn't really look red”
+**Physical confirmation (after a repeat diagnostic).** The operator confirmed the LED is working. The earlier “red doesn't really look red”
 impression was the always-on green power LED beside the much dimmer RGB LED
 (1 kΩ series resistors); the repeat red/green/blue/white/off sequence was
 observed as working. PIR/servo/display were not separately confirmed in this

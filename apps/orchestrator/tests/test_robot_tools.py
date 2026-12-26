@@ -5,15 +5,15 @@ from __future__ import annotations
 import pytest
 from httpx import ASGITransport, AsyncClient
 
-from app.hardware.unified_bridge import (
+from app.modules.hardware.unified_bridge import (
     UnifiedRobotBridge,
     get_unified_bridge,
     set_unified_bridge,
 )
 from app.main import app
-from app.tools.arduino import arduino_led, arduino_pattern, arduino_read
+from app.modules.hardware.tools_arduino import arduino_led, arduino_pattern, arduino_read
 from app.tools.registry import ToolRegistry
-from app.tools.robot import (
+from app.modules.hardware.tools_robot import (
     RobotTools,
     robot_chime,
     robot_express,

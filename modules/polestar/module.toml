@@ -1,0 +1,23 @@
+schema = 1
+id = "polestar"
+title = "Polestar"
+summary = "Goal tracking with milestones, progress check-ins, timelines, and agent tools."
+status = "stable"
+order = 30
+depends_on = []
+frontend_depends_on = ["notes"]
+
+[ui]
+icon = "🎯"
+href = "/polestar"
+home_tile = false
+tile_order = 100
+tile_label = "Polestar"
+home_nav = false
+nav_order = 0
+
+[paths]
+backend = ["apps/orchestrator/app/modules/polestar"]
+backend_tests = ["apps/orchestrator/tests/test_polestar_*.py"]
+frontend = ["src/modules/polestar", "src/app/polestar"]
+docs = ["modules/polestar"]

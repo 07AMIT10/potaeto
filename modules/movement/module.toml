@@ -1,0 +1,26 @@
+schema = 1
+id = "movement"
+title = "Movement"
+summary = "Private tap-to-start and automatic walk capture, GPX/TCX import, metrics pipeline, planned routes, and self-hosted maps."
+status = "stable"
+order = 50
+depends_on = ["wearables"]
+frontend_depends_on = []
+
+[ui]
+icon = "🚶"
+href = "/movement"
+home_tile = true
+tile_order = 10
+tile_label = "Movement"
+home_nav = false
+nav_order = 0
+
+[paths]
+backend = ["apps/orchestrator/app/modules/movement"]
+backend_tests = ["apps/orchestrator/tests/test_movement_*.py"]
+frontend = ["src/modules/movement", "src/app/movement"]
+frontend_public = ["src/modules/movement/index.ts"]
+native = ["src-tauri/plugins/tauri-plugin-movement"]
+deploy = ["deploy/map/style.json"]
+docs = ["modules/movement"]

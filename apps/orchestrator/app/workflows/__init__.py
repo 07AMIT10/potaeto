@@ -3,6 +3,7 @@
 from app.workflows.engine import WorkflowEngine
 from app.workflows.steps import (
     ConditionStep,
+    JournalPipelineStep,
     LlmStep,
     MemoryAddStep,
     NoopStep,
@@ -15,6 +16,7 @@ from app.workflows.steps import (
 
 __all__ = [
     "ConditionStep",
+    "JournalPipelineStep",
     "LlmStep",
     "MemoryAddStep",
     "NoopStep",

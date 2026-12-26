@@ -341,7 +341,7 @@ def test_history_memory_database_uses_shared_fetch_all(
     ``test_hardware_history_perf``); this pins the test-only fallback that keeps
     the in-memory fixture readable.
     """
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
 
     calls: list[str] = []
     real_fetch_all = hardware_api.fetch_all

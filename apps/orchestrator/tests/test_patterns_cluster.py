@@ -8,8 +8,8 @@ minute of day equals ``minute`` in UTC and can be reasoned about directly.
 which would make its own 19:40 assertion false once the zone is pinned.)
 """
 
-from app.patterns.cluster import PatternDraft, cluster_episodes
-from app.patterns.detect import EpisodeDraft
+from app.modules.patterns.cluster import PatternDraft, cluster_episodes
+from app.modules.patterns.detect import EpisodeDraft
 
 BASE_MS = 1_799_971_200_000
 DAY_MS = 86_400_000

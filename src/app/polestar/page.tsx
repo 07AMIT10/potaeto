@@ -3,19 +3,19 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
-import { GoalCard } from '@/components/polestar/GoalCard';
-import { GoalComposer } from '@/components/polestar/GoalComposer';
-import { JourneyTimeline } from '@/components/polestar/JourneyTimeline';
-import { NorthStarCard } from '@/components/polestar/NorthStarCard';
-import { PlanTimeline } from '@/components/polestar/PlanTimeline';
-import { ProgressComposer } from '@/components/polestar/ProgressComposer';
-import { PolestarApi } from '@/lib/polestar/api';
+import { GoalCard } from '@/modules/polestar/components/GoalCard';
+import { GoalComposer } from '@/modules/polestar/components/GoalComposer';
+import { JourneyTimeline } from '@/modules/polestar/components/JourneyTimeline';
+import { NorthStarCard } from '@/modules/polestar/components/NorthStarCard';
+import { PlanTimeline } from '@/modules/polestar/components/PlanTimeline';
+import { ProgressComposer } from '@/modules/polestar/components/ProgressComposer';
+import { PolestarApi } from '@/modules/polestar/lib/api';
 import type {
   GoalInput,
   GoalSummary,
   ProgressInput,
   Timeline,
-} from '@/lib/polestar/types';
+} from '@/modules/polestar/lib/types';
 
 const EMPTY_TIMELINE: Timeline = { goals: [], milestones: [], events: [] };
 
