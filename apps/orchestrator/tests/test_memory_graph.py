@@ -6,12 +6,12 @@ import json
 from pathlib import Path
 from typing import Any
 
-from app.memory.graph import (
+from app.modules.memory.graph import (
     build_memory_graph,
     normalize_link_kind,
     normalize_node_type,
 )
-from app.memory.service import MemoryService
+from app.modules.memory.service import MemoryService
 
 
 def test_normalize_node_type():

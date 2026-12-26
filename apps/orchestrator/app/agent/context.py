@@ -15,15 +15,18 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, cast
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from app.agent.prompts import build_system_prompt
 from app.config import Settings
 from app.db.repositories.base import fetch_one
 from app.db.repositories.entities import EntityRepo
 from app.db.repositories.messages import MessageRepo
-from app.memory.service import MemoryService
+from app.modules.wearables import WearableDailyRollupRepo
+from app.modules.memory import MemoryService
 from app.providers.base import Role, TextMessage
 
 DEFAULT_TOKEN_BUDGET = 8_000
@@ -77,6 +80,7 @@ class ContextBuilder:
         telemetry_db_path: str | Path | None = None,
         host_db_path: str | Path | None = None,
         awareness_enabled: bool | None = None,
+        wearables_awareness_enabled: bool | None = None,
     ) -> None:
         if isinstance(conn, int):
             token_budget = conn
@@ -102,6 +106,11 @@ class ContextBuilder:
             bool(settings.awareness_enabled)
             if awareness_enabled is None and settings is not None
             else bool(awareness_enabled)
+        )
+        self.wearables_awareness_enabled = (
+            bool(settings.wearables_awareness_enabled)
+            if wearables_awareness_enabled is None and settings is not None
+            else bool(wearables_awareness_enabled)
         )
         self.awareness_timezone = settings.user_tz if settings is not None else "UTC"
         # Larger models get more history and memory nodes, within sane caps.
@@ -143,7 +152,7 @@ class ContextBuilder:
             tools_enabled=tools_enabled,
             voice_mode=voice_mode,
             tool_names=tool_names,
-            awareness_summary=self._awareness_summary(),
+            awareness_summary=self._awareness_summary(user_id),
         )
 
         existing_summary = self._summary(conversation_id) if self.conn else None
@@ -333,7 +342,78 @@ class ContextBuilder:
         summary = (row["summary"] or "").strip()
         return summary or None
 
-    def _awareness_summary(self) -> str:
+    def _wearables_body_line(self, user_id: str | None) -> str:
+        """One fail-open body line from the latest daily rollup, or "".
+
+        Gated by ``wearables_awareness_enabled`` (default off, mirroring
+        ``awareness_enabled``). Any repository failure is logged at debug and
+        treated as "no line" so a chat turn can never fail on wearables data.
+        """
+        if self.conn is None or not self.wearables_awareness_enabled or not user_id:
+            return ""
+        try:
+            rows = WearableDailyRollupRepo(self.conn).list_range(
+                user_id, "0001-01-01", "9999-12-31"
+            )
+            if not rows:
+                return ""
+            row = rows[-1]  # repo order: local_date ascending
+            parts: list[str] = []
+
+            tst = row.get("sleep_tst_min")
+            if isinstance(tst, (int, float)):
+                total = round(float(tst))
+                label = f"sleep {total // 60}h{total % 60:02d}m"
+                validity = str(row.get("sleep_validity") or "")
+                word = {"ok": "valid", "partial": "partial", "invalid": "invalid"}.get(
+                    validity
+                )
+                parts.append(f"{label} ({word})" if word else label)
+
+            steps = row.get("steps_delta")
+            if isinstance(steps, (int, float)):
+                n = int(steps)
+                parts.append(f"steps {n / 1000:.1f}k" if n >= 1000 else f"steps {n}")
+
+            worn = row.get("worn_min")
+            if isinstance(worn, (int, float)):
+                hours = float(worn) / 60.0
+                text = f"{hours:.1f}".removesuffix(".0")
+                parts.append(f"worn {text}h")
+
+            body = row.get("body") if isinstance(row.get("body"), dict) else {}
+            hrv = body.get("nightly_rmssd_ms")
+            if not isinstance(hrv, (int, float)):
+                hrv = row.get("hrv_rmssd_ms")
+            if isinstance(hrv, (int, float)):
+                parts.append(f"HRV {float(hrv):.0f}ms")
+
+            if not parts:
+                return ""
+            try:
+                local_date = date.fromisoformat(str(row.get("local_date") or ""))
+            except ValueError:
+                local_date = None
+            try:
+                zone = ZoneInfo(self.awareness_timezone)
+            except (ZoneInfoNotFoundError, ValueError):
+                zone = UTC  # type: ignore[assignment]
+            today = datetime.now(zone).date()
+            if local_date is not None and local_date == today:
+                prefix = "Body (today):"
+            elif local_date is not None and (today - local_date).days == 1:
+                prefix = "Body (last night):"
+            elif local_date is not None:
+                prefix = f"Body ({local_date.isoformat()}):"
+            else:
+                prefix = "Body:"
+            line = f"{prefix} " + " · ".join(parts)
+            return line[:160]
+        except Exception:
+            logger.debug("wearables body line unavailable", exc_info=True)
+            return ""
+
+    def _awareness_summary(self, user_id: str | None = None) -> str:
         """Build the compact awareness block, never failing a chat turn.
 
         Awareness is opt-in: with the flag off (the default) this returns an
@@ -341,27 +421,32 @@ class ContextBuilder:
         timezone, and sidecar paths come from the app Settings passed to the
         builder, so the prompt and its tools read the same stores. Any failure
         in a corrupt store or the builder is logged at debug and treated as
-        "no summary".
+        "no summary". The wearables body line is appended (or stands alone)
+        under its own ``wearables_awareness_enabled`` flag.
         """
-        if self.conn is None or not self.awareness_enabled:
-            return ""
-        try:
-            from app.patterns.context import (
-                build_awareness_context,
-                build_prompt_summary,
-            )
+        base = ""
+        if self.conn is not None and self.awareness_enabled:
+            try:
+                from app.modules.patterns import (
+                    build_awareness_context,
+                    build_prompt_summary,
+                )
 
-            context = build_awareness_context(
-                self.conn,
-                telemetry_db_path=self.telemetry_db_path,
-                host_db_path=self.host_db_path,
-                window_hours=24,
-                timezone=self.awareness_timezone,
-            )
-            return build_prompt_summary(context)
-        except Exception:
-            logger.debug("awareness summary unavailable", exc_info=True)
-            return ""
+                context = build_awareness_context(
+                    self.conn,
+                    telemetry_db_path=self.telemetry_db_path,
+                    host_db_path=self.host_db_path,
+                    window_hours=24,
+                    timezone=self.awareness_timezone,
+                )
+                base = build_prompt_summary(context)
+            except Exception:
+                logger.debug("awareness summary unavailable", exc_info=True)
+                base = ""
+        wear = self._wearables_body_line(user_id)
+        if base and wear:
+            return f"{base}\n{wear}"
+        return base or wear
 
     def _apply_budget(
         self,

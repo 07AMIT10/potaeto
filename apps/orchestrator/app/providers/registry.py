@@ -206,11 +206,19 @@ class ProviderRegistry:
                 continue
             info = next((entry for entry in models if entry.id == model), None)
             if info is None:
-                logger.warning(
-                    "model %r is absent from provider %s's catalog; trying the next provider",
-                    model,
-                    provider.name,
-                )
+                if preferred is None or provider.name == preferred:
+                    logger.warning(
+                        "model %r is absent from preferred provider %s's catalog; "
+                        "trying the next provider",
+                        model,
+                        provider.name,
+                    )
+                else:
+                    logger.debug(
+                        "model %r is not listed by provider %s; keeping as fallback",
+                        model,
+                        provider.name,
+                    )
                 unmatched.append(ProviderChoice(provider, None))
             else:
                 matched.append(ProviderChoice(provider, info))

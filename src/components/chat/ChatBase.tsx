@@ -9,8 +9,51 @@ import { useTalkingMouth } from '@/lib/expressions/useTalkingMouth';
 import { useGaze } from '@/lib/expressions/useGaze';
 import type { AvatarTemplateId } from '@/lib/avatar/template';
 import type { ExpressionState } from '@/lib/expressions/types';
-import type { MovementCard } from '@/lib/movement/types';
-import { MovementRouteCard } from '@/components/movement/MovementRouteCard';
+import Link from 'next/link';
+import type { ChatCard } from '@/lib/core/types';
+import type { PaperExplainerCard } from '@/modules/papers/lib/types';
+import { MovementRouteCard } from '@/modules/movement/components/MovementRouteCard';
+
+/**
+ * Compact chat card for a generated paper explainer. Never mounts the
+ * explainer iframe in the chat scrollback; clicking opens `/papers/view`.
+ */
+export function PaperChatCard({
+  card,
+  compact = false,
+}: {
+  card: PaperExplainerCard;
+  compact?: boolean;
+}) {
+  return (
+    <article
+      data-testid={compact ? 'paper-explainer-card-compact' : 'paper-explainer-card'}
+      className={`card min-w-0 ${compact ? 'p-2.5' : 'p-3.5'} transition-opacity hover:opacity-80`}
+    >
+      <Link href={card.href} className="flex min-h-11 items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-[10px] font-semibold uppercase tracking-wide text-potato-600">
+            Paper explainer
+          </p>
+          <h3
+            title={card.title}
+            className={`truncate font-semibold text-[var(--foreground)] ${
+              compact ? 'text-xs' : 'text-sm'
+            }`}
+          >
+            {card.title}
+          </h3>
+          <p className={`truncate text-[var(--muted)] ${compact ? 'text-[11px]' : 'text-xs'}`}>
+            {card.subtitle}
+          </p>
+        </div>
+        <span className="shrink-0 text-xs font-semibold text-potato-600">
+          Open <span aria-hidden="true">›</span>
+        </span>
+      </Link>
+    </article>
+  );
+}
 import { memMark } from '@/lib/perf/mem-markers';
 
 // ---------------------------------------------------------------------------
@@ -23,8 +66,8 @@ export interface ChatMessage {
   proactive?: boolean;
   /** Client-side emoji reactions (not persisted to DB). */
   reactions?: string[];
-  /** Ephemeral route cards attached to a live tool result (Task 10A). */
-  cards?: MovementCard[];
+  /** Ephemeral route/explainer cards attached to a live tool result. */
+  cards?: ChatCard[];
 }
 
 export interface ChatBaseProps {
@@ -383,15 +426,22 @@ export function ChatBase({
                     <MessageContent text={msg.parts} isAssistant={isAssistant} />
                   </div>
 
-                  {/* Route cards from a live movement tool result */}
+                  {/* Route/explainer cards from a live tool result */}
                   {isAssistant && msg.cards && msg.cards.length > 0 && (
                     <div className="mt-1.5 space-y-1.5" data-testid="chat-message-cards">
-                      {msg.cards.map((card) => (
-                        <MovementRouteCard
-                          key={`${card.type}:${card.activityId}`}
-                          card={card}
-                        />
-                      ))}
+                      {msg.cards.map((card) =>
+                        card.type === 'paper_explainer' ? (
+                          <PaperChatCard
+                            key={`paper_explainer:${card.paperId}:${card.explainerId}`}
+                            card={card}
+                          />
+                        ) : (
+                          <MovementRouteCard
+                            key={`${card.type}:${card.activityId}`}
+                            card={card}
+                          />
+                        ),
+                      )}
                     </div>
                   )}
 

@@ -2,9 +2,9 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, cleanup } from '@testing-library/react';
 import { VoiceStudioModal } from './VoiceStudioModal';
-import { speechPlayer } from '@/lib/voice/speech';
+import { speechPlayer } from '@/modules/voice/lib/speech';
 
-vi.mock('@/lib/voice/speech', () => ({
+vi.mock('@/modules/voice/lib/speech', () => ({
   speechPlayer: {
     speak: vi.fn().mockResolvedValue(true),
     stop: vi.fn(),

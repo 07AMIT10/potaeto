@@ -1,0 +1,25 @@
+schema = 1
+id = "library"
+title = "Library & Reading"
+summary = "Audiobook library ingestion, transcoding, HLS/range playback, media tickets, and Kindle reading sync."
+status = "stable"
+order = 25
+depends_on = []
+frontend_depends_on = []
+
+[ui]
+icon = "📚"
+href = "/library"
+home_tile = false
+tile_order = 100
+tile_label = "Library"
+home_nav = false
+nav_order = 0
+overlays = [{ export = "OpenPlayerNav", from = "@/modules/library/components/OpenPlayerNav", key = "library-open-player" }]
+
+[paths]
+backend = ["apps/orchestrator/app/modules/library"]
+backend_tests = ["apps/orchestrator/tests/test_library_*.py", "apps/orchestrator/tests/test_reading_*.py"]
+frontend = ["src/modules/library", "src/app/library"]
+native = ["src-tauri/plugins/tauri-plugin-audiobook"]
+docs = ["modules/library"]

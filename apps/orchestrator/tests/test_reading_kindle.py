@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from app.reading.kindle import (
+from app.modules.library.reading.kindle import (
     make_sample_sidecar,
     parse_annotation,
     patch_annotation,
@@ -19,7 +19,7 @@ from app.reading.kindle import (
     read_azw3f,
     read_azw3f_bytes,
 )
-from app.reading.text import Paragraph, TextChapter, TextMap
+from app.modules.library.reading.text import Paragraph, TextChapter, TextMap
 
 TS = 1_800_000_000_000
 

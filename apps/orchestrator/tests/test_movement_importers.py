@@ -15,8 +15,8 @@ from pathlib import Path
 
 import pytest
 
-from app.movement.importers import detect_format, parse_gpx, parse_tcx, store_raw
-from app.movement.settings import MovementSettings
+from app.modules.movement.importers import detect_format, parse_gpx, parse_tcx, store_raw
+from app.modules.movement.settings import MovementSettings
 
 FIXTURES = Path(__file__).parent / "fixtures" / "movement"
 CLEAN_GPX = FIXTURES / "clean.gpx"

@@ -3,6 +3,26 @@
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
+import { FRONTEND_MODULES } from '@/lib/modules/catalog.generated';
+
+const HOME_NAV = FRONTEND_MODULES
+  .filter((module) => module.homeNav)
+  .sort((a, b) => a.navOrder - b.navOrder || a.id.localeCompare(b.id));
+
+const HOME_TILES = FRONTEND_MODULES
+  .filter((module) => module.homeTile)
+  .sort((a, b) => a.tileOrder - b.tileOrder || a.id.localeCompare(b.id));
+
+const HOME_LINKS = [
+  { key: 'chat', icon: '💬', label: 'Chat', href: '/chat' as string | null },
+  ...HOME_TILES.map((module) => ({
+    key: module.id,
+    icon: module.icon,
+    label: module.tileLabel || module.title,
+    href: module.href as string | null,
+  })),
+  { key: 'monitor', icon: '📈', label: 'Monitor', href: null as string | null },
+];
 
 export default function HomePage() {
   const router = useRouter();
@@ -22,32 +42,37 @@ export default function HomePage() {
   }, [router]);
 
   return (
-    <main className="min-h-screen flex flex-col">
-      <nav className="flex items-center justify-between px-6 py-4 max-w-5xl mx-auto w-full">
-        <span className="text-xl font-bold text-potato-600">Potaeto</span>
-        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
-          <Link href="/hardware" className="btn-ghost text-potato-600">
-            Hardware
-          </Link>
-          <Link
-            href="/patterns"
-            aria-label="Patterns"
-            title="Patterns"
-            className="btn-ghost text-potato-600 px-2 gap-1 sm:px-4 sm:gap-2"
-          >
-            <span aria-hidden="true">🧩</span>
-            <span className="hidden sm:inline">Patterns</span>
-          </Link>
+    <main className="min-h-screen flex flex-col pt-safe pb-safe">
+      <nav className="flex items-center justify-between gap-2 px-4 sm:px-6 py-3 max-w-5xl mx-auto w-full">
+        <span className="text-lg sm:text-xl font-bold text-potato-600 shrink-0 whitespace-nowrap">
+          Potaeto
+        </span>
+        <div className="flex min-w-0 items-center gap-1 sm:gap-2 overflow-x-auto whitespace-nowrap">
+          {HOME_NAV.map((module) => (
+            <Link
+              key={module.id}
+              href={module.href}
+              aria-label={module.navLabel || module.title}
+              title={module.title}
+              className="btn-ghost text-xs sm:text-sm px-2 sm:px-4 py-1.5 sm:py-2 min-h-[44px] sm:min-h-0 text-potato-600 shrink-0 gap-1 sm:gap-2"
+            >
+              <span aria-hidden="true">{module.icon}</span>
+              <span className="hidden sm:inline">{module.navLabel || module.title}</span>
+            </Link>
+          ))}
           {isPaired ? (
             <Link
               href="/chat"
-              className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 border border-emerald-500/20"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 min-h-[44px] sm:min-h-0 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 border border-emerald-500/20 shrink-0"
             >
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
               Paired
             </Link>
           ) : (
-            <Link href="/pair" className="btn-ghost text-potato-600">
+            <Link
+              href="/pair"
+              className="btn-ghost text-xs sm:text-sm px-2.5 sm:px-4 py-1.5 sm:py-2 min-h-[44px] sm:min-h-0 text-potato-600 shrink-0"
+            >
               Pair device
             </Link>
           )}
@@ -89,31 +114,24 @@ export default function HomePage() {
             )}
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 pt-8 max-w-xl mx-auto">
-            {[
-              { icon: '💬', label: 'Chat', href: '/chat' },
-              { icon: '🚶', label: 'Movement', href: '/movement' },
-              { icon: '🧠', label: 'Memory', href: '/memory' },
-              { icon: '🔌', label: 'Hardware', href: '/hardware' },
-              { icon: '⏰', label: 'Schedules', href: null },
-              { icon: '📈', label: 'Monitor', href: null },
-            ].map((f) => {
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-8 max-w-xl mx-auto">
+            {HOME_LINKS.map((tile) => {
               const content = (
                 <>
-                  <span className="text-2xl block mb-1">{f.icon}</span>
-                  <span className="text-xs font-medium text-[var(--muted)]">{f.label}</span>
+                  <span className="text-2xl block mb-1">{tile.icon}</span>
+                  <span className="text-xs font-medium text-[var(--muted)]">{tile.label}</span>
                 </>
               );
-              return f.href ? (
+              return tile.href ? (
                 <Link
-                  key={f.label}
-                  href={f.href}
+                  key={tile.key}
+                  href={tile.href}
                   className="card p-3 text-center transition-all hover:border-potato-300 dark:hover:border-potato-700 hover:shadow-sm"
                 >
                   {content}
                 </Link>
               ) : (
-                <div key={f.label} className="card p-3 text-center">
+                <div key={tile.key} className="card p-3 text-center">
                   {content}
                 </div>
               );

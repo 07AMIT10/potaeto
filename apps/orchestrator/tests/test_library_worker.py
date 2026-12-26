@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import io
 
-from app.db.repositories.library import AssetRepo, ChapterRepo, WorkRepo
-from app.db.repositories.library_ingest import ImportEventRepo, ImportRepo
-from app.library.capabilities import MediaCapabilities
-from app.library.ingest.worker import LibraryIngestWorker
-from app.library.probe import ProbeResult
-from app.library.settings import LibrarySettings
-from app.library.storage import LibraryPaths
-from app.library.upload import stage_upload
+from app.modules.library.repo import AssetRepo, ChapterRepo, WorkRepo
+from app.modules.library.repo_ingest import ImportEventRepo, ImportRepo
+from app.modules.library.capabilities import MediaCapabilities
+from app.modules.library.ingest.worker import LibraryIngestWorker
+from app.modules.library.probe import ProbeResult
+from app.modules.library.settings import LibrarySettings
+from app.modules.library.storage import LibraryPaths
+from app.modules.library.upload import stage_upload
 
 
 def _fake_probe(path, caps):

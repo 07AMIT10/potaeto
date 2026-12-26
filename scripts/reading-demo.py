@@ -30,17 +30,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from app.db.connection import connect_db, run_migrations
-from app.db.repositories.library import AssetRepo, RecordingRepo, WorkRepo
+from app.modules.library.repo import AssetRepo, RecordingRepo, WorkRepo
 from app.db.repositories.users import UserRepo
-from app.reading.kindle import (
+from app.modules.library.reading.kindle import (
     make_sample_sidecar,
     patch_annotation,
     patch_azw3f,
     read_azw3f_bytes,
 )
-from app.reading.mapping import TextAudioMap
-from app.reading.service import ReadingService
-from app.reading.settings import ReadingSettings, reading_settings
+from app.modules.library.reading.mapping import TextAudioMap
+from app.modules.library.reading.service import ReadingService
+from app.modules.library.reading.settings import ReadingSettings, reading_settings
 
 
 def _seed(db, user_id: str, title: str, author: str, duration: float):

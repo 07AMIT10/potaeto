@@ -1,0 +1,25 @@
+schema = 1
+id = "hardware"
+title = "Hardware & Vision"
+summary = "USB/BLE robot bridges, Arduino Protocol v1 actuation, telemetry history API, robot tools, and vision camera/screen capture."
+status = "stable"
+order = 70
+depends_on = ["telemetry"]
+frontend_depends_on = []
+
+[ui]
+icon = "🔌"
+href = "/hardware"
+home_tile = true
+tile_order = 60
+tile_label = "Hardware"
+home_nav = true
+nav_order = 20
+nav_label = "Hardware"
+
+[paths]
+backend = ["apps/orchestrator/app/modules/hardware"]
+backend_tests = ["apps/orchestrator/tests/test_arduino.py", "apps/orchestrator/tests/test_ble_bridge.py", "apps/orchestrator/tests/test_hardware*.py", "apps/orchestrator/tests/test_robot_tools.py", "apps/orchestrator/tests/test_unified_robot_bridge.py", "apps/orchestrator/tests/test_vision_api.py", "apps/orchestrator/tests/test_vision_tools.py"]
+frontend = ["src/modules/hardware", "src/app/hardware"]
+native = ["firmware"]
+docs = ["modules/hardware"]

@@ -3,8 +3,8 @@
 import { useState } from 'react';
 import Link from 'next/link';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
-import { MemoryGovernance } from '@/components/memory/MemoryGovernance';
-import { MemoryGraphView } from '@/components/memory/MemoryGraphView';
+import { MemoryGovernance } from '@/modules/memory/components/MemoryGovernance';
+import { MemoryGraphView } from '@/modules/memory/components/MemoryGraphView';
 
 function MemoryPageContent() {
   const { booted, online, agent } = useCore();

@@ -3,9 +3,9 @@
 import React, { useState, useRef, useCallback, useEffect } from 'react';
 import { coreBaseUrl } from '@/components/providers/CoreProvider';
 import { triggerHapticPoke } from '@/lib/avatar/potato-physics';
-import { speechPlayer } from '@/lib/voice/speech';
-import { postVoiceTranscribe } from '@/lib/voice/transcribe';
-import { surfaceVoiceAuthError, VoiceAuthError } from '@/lib/voice/auth';
+import { speechPlayer } from '@/modules/voice/lib/speech';
+import { postVoiceTranscribe } from '@/modules/voice/lib/transcribe';
+import { surfaceVoiceAuthError, VoiceAuthError } from '@/modules/voice/lib/auth';
 
 export interface VoiceAmbientOrbProps {
   onTranscript: (text: string) => void;

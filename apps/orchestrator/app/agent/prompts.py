@@ -145,6 +145,25 @@ READING_INSTRUCTION = (
     "the player state."
 )
 
+#: Appended only when the read-only paper tools are registered. Paper claims
+#: stay inside papers.db and never become global memories without an explicit
+#: user confirmation; URLs live on the card, not in the reply text.
+PAPERS_INSTRUCTION = (
+    "Paper tools are read-only access to the user's saved research papers, "
+    "claims, figures, structural analogies, and concept mastery. Use them "
+    "whenever the user asks about a saved paper, its claims, evidence, "
+    "figures, equations, analogies, or their own mastery; do not answer from "
+    "memory when a tool can answer. Cite paper ids and claim/unit ids in your "
+    "reply (for example [p_abc] or claim ru_0001). Never invent a claim, a "
+    "verbatim quote, a figure reading, or a number; if a tool returns nothing, "
+    "say so. Paper claims never become long-term memories unless the user "
+    "explicitly confirms saving them. When a paper_explainer card is present "
+    "in a tool result, refer to the card instead of printing its URL or href. "
+    "Remind the user that /papers is where they add papers and /papers/view "
+    "is where they run calibration and open or generate the interactive "
+    "explainer."
+)
+
 #: Appended only when the awareness tools are registered. Naming is a user
 #: commitment, so the model may propose a name but the tool owns the episode
 #: match; it must never invent either.
@@ -262,6 +281,8 @@ def build_system_prompt(
             tools_block += READING_INSTRUCTION + "\n"
         if tool_names and "movement_route" in tool_names:
             tools_block += f"{MOVEMENT_INSTRUCTION}\n"
+        if tool_names and "papers_search" in tool_names:
+            tools_block += f"{PAPERS_INSTRUCTION}\n"
         if tool_names and "pattern_name" in tool_names:
             tools_block += f"{PATTERN_INSTRUCTION}\n"
         tools_block += (

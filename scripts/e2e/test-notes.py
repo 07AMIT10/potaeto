@@ -20,7 +20,7 @@ from cdp import CDP  # noqa: E402
 SHOTS = "/tmp/opencode/e2e-phone"
 TITLE = "E2E note from phone"
 QUOTE = "The half marathon starts with a single step."
-BODY = "Captured on the Samsung during the phone E2E pass."
+BODY = "Captured on the test phone during the phone E2E pass."
 TAGS = "e2e, phone"
 ANCHOR = "Polestar"
 

@@ -46,7 +46,7 @@ def test_cli_rejects_non_positive_ttl(capsys):
 
 
 def test_cli_index_memory_indexes_the_markdown_tree(tmp_path, capsys):
-    from app.memory.service import MemoryService
+    from app.modules.memory.service import MemoryService
 
     root = tmp_path / "agent-memory"
     node = root / "projects" / "potaeto" / "a.md"

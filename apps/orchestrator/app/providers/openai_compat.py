@@ -147,7 +147,20 @@ def build_chat_payload(request: ChatRequest, stream: bool = True) -> dict[str, A
     """
     messages: list[dict[str, Any]] = []
     for m in request.messages:
-        msg: dict[str, Any] = {"role": m.role, "content": m.content}
+        content: Any = m.content
+        if m.images:
+            parts: list[dict[str, Any]] = []
+            if isinstance(content, str) and content:
+                parts.append({"type": "text", "text": content})
+            elif isinstance(content, list):
+                parts.extend(content)
+            for image in m.images:
+                if image:
+                    parts.append(
+                        {"type": "image_url", "image_url": {"url": str(image)}}
+                    )
+            content = parts
+        msg: dict[str, Any] = {"role": m.role, "content": content}
         if m.tool_call_id is not None:
             msg["tool_call_id"] = m.tool_call_id
         if m.tool_calls is not None:
@@ -167,6 +180,10 @@ def build_chat_payload(request: ChatRequest, stream: bool = True) -> dict[str, A
         payload["temperature"] = request.temperature
     if request.max_tokens is not None:
         payload["max_tokens"] = request.max_tokens
+    if request.response_format is not None:
+        payload["response_format"] = request.response_format
+    if request.reasoning_effort is not None:
+        payload["reasoning_effort"] = request.reasoning_effort
     return payload
 
 

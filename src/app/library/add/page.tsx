@@ -3,12 +3,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useCore } from '@/components/providers/CoreProvider';
-import { ImportPanel } from '@/components/library/ImportPanel';
-import { LibriVoxSearch } from '@/components/library/LibriVoxSearch';
-import { ScanPanel } from '@/components/library/ScanPanel';
-import { UploadForm } from '@/components/library/UploadForm';
-import { LibraryApi } from '@/lib/library/api';
-import type { LibraryStatus } from '@/lib/library/types';
+import { ImportPanel } from '@/modules/library/components/ImportPanel';
+import { LibriVoxSearch } from '@/modules/library/components/LibriVoxSearch';
+import { ScanPanel } from '@/modules/library/components/ScanPanel';
+import { UploadForm } from '@/modules/library/components/UploadForm';
+import { LibraryApi } from '@/modules/library/lib/api';
+import type { LibraryStatus } from '@/modules/library/lib/types';
 
 function statusLine(status: LibraryStatus | null, error: string | null): string {
   if (error) return 'Core status unavailable. Imports may still work.';

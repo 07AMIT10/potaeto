@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.library.storage import LibraryPaths
+from app.modules.library.storage import LibraryPaths
 
 
 def test_ensure_creates_subdirectories(tmp_path):

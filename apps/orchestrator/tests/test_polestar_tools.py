@@ -8,7 +8,7 @@ import pytest
 
 from app.agent.factory import build_tool_registry
 from app.db.repositories.users import UserRepo
-from app.tools.polestar import AGENT_NOTE_CHAR_CAP, PolestarTools
+from app.modules.polestar.tools import AGENT_NOTE_CHAR_CAP, PolestarTools
 
 
 @pytest.fixture()

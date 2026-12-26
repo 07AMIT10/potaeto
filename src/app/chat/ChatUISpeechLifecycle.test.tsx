@@ -48,7 +48,7 @@ vi.mock('@/lib/chat/sounds', () => ({
   setSoundEnabled: vi.fn(),
 }));
 
-vi.mock('@/lib/voice/streaming-speech', () => ({
+vi.mock('@/modules/voice/lib/streaming-speech', () => ({
   StreamingSpeechPlayer: mocks.player,
   describeTtsEngine: (engine: string) => engine,
 }));

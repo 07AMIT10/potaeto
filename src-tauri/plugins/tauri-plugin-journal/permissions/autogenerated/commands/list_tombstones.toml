@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-list-tombstones"
+description = "Enables the list_tombstones command without any pre-configured scope."
+commands.allow = ["list_tombstones"]
+
+[[permission]]
+identifier = "deny-list-tombstones"
+description = "Denies the list_tombstones command without any pre-configured scope."
+commands.deny = ["list_tombstones"]

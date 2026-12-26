@@ -114,7 +114,7 @@ POTAETO_DB_PATH=/opt/potaeto/data/potaeto.db
 POTAETO_MODEL=<model id>
 # Caps provider output; OpenRouter returns 402 when max_tokens is omitted.
 POTAETO_MAX_OUTPUT_TOKENS=4096
-POTAETO_MEMORY_SCOPE=project:Anveshak
+POTAETO_MEMORY_SCOPE=project:potaeto
 POTAETO_CONTEXT_CEILING=32000
 POTAETO_CONTEXT_FLOOR=4000
 POTAETO_MEMORY_DIR=/home/operator/agent-memory
@@ -126,7 +126,7 @@ Optional: `POTAETO_ARDUINO_PORT=/dev/ttyACM1` (overrides the
 `POTAETO_PROVIDER=opencode_go` (preferred provider; empty uses
 catalog order), `POTAETO_MAX_OUTPUT_TOKENS=4096` (caps provider output; when
 omitted, OpenRouter uses the model maximum and may return a 402),
-`POTAETO_MEMORY_SCOPE=project:Anveshak` (retrieval scope; `global` means global
+`POTAETO_MEMORY_SCOPE=project:potaeto` (retrieval scope; `global` means global
 only), `POTAETO_CONTEXT_CEILING=32000` and `POTAETO_CONTEXT_FLOOR=4000` (the
 per-turn context budget is derived from the model's catalog context length and
 clamped into this range), a second provider key as fallback,

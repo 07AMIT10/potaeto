@@ -4,12 +4,12 @@ import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { CoreProvider, useCore } from '@/components/providers/CoreProvider';
-import { JourneyTimeline } from '@/components/polestar/JourneyTimeline';
-import { ProgressComposer } from '@/components/polestar/ProgressComposer';
-import { RelatedNotes } from '@/components/polestar/RelatedNotes';
-import { NotesApi } from '@/lib/notes/api';
-import type { Note } from '@/lib/notes/types';
-import { PolestarApi } from '@/lib/polestar/api';
+import { JourneyTimeline } from '@/modules/polestar/components/JourneyTimeline';
+import { ProgressComposer } from '@/modules/polestar/components/ProgressComposer';
+import { RelatedNotes } from '@/modules/polestar/components/RelatedNotes';
+import { NotesApi } from '@/modules/notes';
+import type { Note } from '@/modules/notes';
+import { PolestarApi } from '@/modules/polestar/lib/api';
 import {
   formatDate,
   formatDaysRemaining,
@@ -18,8 +18,8 @@ import {
   milestoneStatusLabel,
   progressFraction,
   statusLabel,
-} from '@/lib/polestar/format';
-import type { GoalDetail, ProgressInput } from '@/lib/polestar/types';
+} from '@/modules/polestar/lib/format';
+import type { GoalDetail, ProgressInput } from '@/modules/polestar/lib/types';
 
 function GoalDetailView() {
   const searchParams = useSearchParams();

@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react';
 import { CoreProvider } from '@/components/providers/CoreProvider';
-import { LibraryShell } from '@/components/library/LibraryShell';
+import { LibraryShell } from '@/modules/library/components/LibraryShell';
 
 /**
  * Persistent providers for every `/library` route.

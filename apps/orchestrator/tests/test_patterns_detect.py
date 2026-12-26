@@ -1,15 +1,15 @@
 """Episode detection reads rollups and must never invent data for a gap."""
 
-from app.patterns.cluster import cluster_episodes
-from app.patterns.detect import (
+from app.modules.patterns.cluster import cluster_episodes
+from app.modules.patterns.detect import (
     EpisodeDraft,
     SignalSpec,
     detect_episodes,
     detect_host_episodes,
 )
-from app.telemetry.connection import connect_telemetry_db
-from app.telemetry.host_schema import ensure_host_schema
-from app.telemetry.schema import ensure_telemetry_schema
+from app.modules.telemetry.connection import connect_telemetry_db
+from app.modules.telemetry.host_schema import ensure_host_schema
+from app.modules.telemetry.schema import ensure_telemetry_schema
 
 MINUTE_MS = 60_000
 DAY_MS = 24 * 60 * MINUTE_MS

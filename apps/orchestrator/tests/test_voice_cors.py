@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
-from app.voice.server import app
+from app.modules.voice.server import app
 
 DEV_ORIGIN = "http://localhost:3000"
 

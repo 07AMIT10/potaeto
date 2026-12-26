@@ -8,7 +8,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from starlette.requests import Request
 
-from app.library.streaming import (
+from app.modules.library.streaming import (
     local_media_response,
     media_type_for,
     remote_media_response,

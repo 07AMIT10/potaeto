@@ -58,6 +58,21 @@ def _heartbeat_interval(lease_seconds: float) -> float:
     return max(0.05, lease_seconds / 3)
 
 
+def _pid_alive(pid: int) -> bool:
+    """Best-effort liveness probe for a same-host lease owner."""
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
 #: Timestamps are stored in SQLite's canonical UTC text form, which also sorts
 #: lexicographically for the `next_run <= now` predicates.
 _TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
@@ -249,8 +264,63 @@ class Scheduler:
             JobRunRepo(self.db).delete_for_job(job_id)
             self.db.execute("DELETE FROM jobs WHERE id = ?", (job_id,))
 
+    def _release_dead_local_leases(self) -> None:
+        """Drop leases owned by a dead process on this host.
+
+        Lease expiry already recovers a crashed worker after
+        :data:`LEASE_SECONDS`; clearing a same-host owner whose PID is gone
+        lets a restarted service resume a due job immediately instead of
+        idling for the remaining lease window. Owners on other hosts rely on
+        expiry (their PID namespace is not ours).
+        """
+        host = socket.gethostname()
+        with self.jobs.write_transaction():
+            rows = self.db.execute(
+                "SELECT DISTINCT lease_owner FROM jobs WHERE lease_owner IS NOT NULL"
+            ).fetchall()
+            dead: list[str] = []
+            for row in rows:
+                owner = str(row["lease_owner"] or "")
+                parts = owner.split(":")
+                if len(parts) < 3 or parts[0] != host:
+                    continue
+                try:
+                    pid = int(parts[1])
+                except ValueError:
+                    continue
+                if pid == os.getpid():
+                    continue
+                if not _pid_alive(pid):
+                    dead.append(owner)
+            for owner in dead:
+                self.db.execute(
+                    "UPDATE jobs SET lease_owner = NULL, lease_until = NULL "
+                    "WHERE lease_owner = ?",
+                    (owner,),
+                )
+            if dead:
+                logger.warning(
+                    "scheduler: reclaimed %d lease(s) from dead local owner(s)",
+                    len(dead),
+                )
+
+    def release_lease(self, job_id: str) -> bool:
+        """Release this owner's lease without recording a run.
+
+        Used when an in-flight workflow is cancelled (shutdown/restart):
+        the occurrence stays due so the next worker retries immediately.
+        """
+        with self.jobs.write_transaction():
+            released = self.db.execute(
+                "UPDATE jobs SET lease_owner = NULL, lease_until = NULL "
+                "WHERE id = ? AND lease_owner = ?",
+                (job_id, self.owner),
+            )
+            return released.rowcount == 1
+
     def lease_due(self, now: datetime | str | None = None) -> list[Job]:
         """Claim every enabled job due at `now`, returning only won claims."""
+        self._release_dead_local_leases()
         now_text = _normalize_now(now)
         lease_until = _to_db(
             _parse_db(now_text) + timedelta(seconds=self.lease_seconds)
@@ -285,6 +355,7 @@ class Scheduler:
 
     def lease_job(self, job_id: str, now: datetime | str | None = None) -> Job | None:
         """Claim one due job; `None` means not due, disabled, or already leased."""
+        self._release_dead_local_leases()
         now_text = _normalize_now(now)
         lease_until = _to_db(
             _parse_db(now_text) + timedelta(seconds=self.lease_seconds)
@@ -310,6 +381,7 @@ class Scheduler:
         predicate is dropped, so "run now" still cannot double-run a job the
         worker already holds (and never claims a disabled job).
         """
+        self._release_dead_local_leases()
         now_text = _normalize_now(now)
         lease_until = _to_db(
             _parse_db(now_text) + timedelta(seconds=self.lease_seconds)
@@ -439,6 +511,8 @@ class JobRunner:
         telegram_bot: Any = None,
         model: str | None = None,
         heartbeat_seconds: float | None = None,
+        provider_registry: Any = None,
+        providers: Any = None,
     ) -> None:
         self.scheduler = scheduler
         self.notify = notify
@@ -449,7 +523,20 @@ class JobRunner:
         #: Active model handed to the workflow engine so scheduled ``llm``
         #: steps run on the user's selection instead of a placeholder.
         self.model = model or None
+        #: Provider registry handed to the workflow engine alongside the
+        #: built provider/model, so steps that must re-resolve a model
+        #: (journal pipeline) can do so. ``providers`` is an alias.
+        self.provider_registry = (
+            provider_registry if provider_registry is not None else providers
+        )
+        self.providers = self.provider_registry
         self.heartbeat_seconds = heartbeat_seconds
+
+    def _release_lease_quietly(self, job_id: str) -> None:
+        try:
+            self.scheduler.release_lease(job_id)
+        except Exception:  # noqa: BLE001 - shutdown path must not mask cancel
+            logger.exception("scheduler: releasing lease for job %s failed", job_id)
 
     async def run_once(self, now: datetime | str | None = None) -> list[Job]:
         """Lease and execute every job due at `now`; return the completed jobs."""
@@ -457,6 +544,11 @@ class JobRunner:
         for job in self.scheduler.lease_due(now):
             try:
                 status, output = await self._execute(job)
+            except asyncio.CancelledError:
+                # Shutdown/restart mid-run: release the lease so the due
+                # occurrence is immediately retryable by the next process.
+                self._release_lease_quietly(job.id)
+                raise
             except Exception as exc:  # noqa: BLE001 - always release the lease
                 status, output = (
                     "error",
@@ -512,6 +604,9 @@ class JobRunner:
             )
         try:
             status, output = await self._execute(claimed)
+        except asyncio.CancelledError:
+            self._release_lease_quietly(job_id)
+            raise
         except Exception as exc:  # noqa: BLE001 - always release the lease
             status, output = (
                 "error",
@@ -575,7 +670,18 @@ class JobRunner:
             provider=self.provider,
             telegram_bot=self.telegram_bot or self.notify,
             model=self.model,
+            provider_registry=self.provider_registry,
         )
+        if (
+            self.engine is not None
+            and self.provider_registry is not None
+            and getattr(engine, "provider_registry", None) is None
+        ):
+            try:
+                engine.provider_registry = self.provider_registry
+                engine.providers = self.provider_registry
+            except Exception:  # noqa: BLE001 - pre-built engines stay usable
+                logger.debug("scheduler: could not set engine provider registry")
         res = await engine.execute_workflow(steps)
         status = "success" if res["status"] == "completed" else "error"
         return status, res

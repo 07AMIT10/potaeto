@@ -9,8 +9,8 @@ import json
 
 import pytest
 
-from app.library import media_token
-from app.library.media_token import MediaTicketError, MediaTicketSigner
+from app.modules.library import media_token
+from app.modules.library.media_token import MediaTicketError, MediaTicketSigner
 
 
 def test_round_trip():

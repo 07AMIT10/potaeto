@@ -4,10 +4,10 @@ import { Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { useCore } from '@/components/providers/CoreProvider';
-import { WorkDetail, type PlayOptions } from '@/components/library/WorkDetail';
-import { useLibraryPlayback } from '@/components/library/useLibraryPlayback';
-import { LibraryApi } from '@/lib/library/api';
-import type { Bookmark, WorkDetail as WorkDetailData } from '@/lib/library/types';
+import { WorkDetail, type PlayOptions } from '@/modules/library/components/WorkDetail';
+import { useLibraryPlayback } from '@/modules/library/components/useLibraryPlayback';
+import { LibraryApi } from '@/modules/library/lib/api';
+import type { Bookmark, WorkDetail as WorkDetailData } from '@/modules/library/lib/types';
 
 function WorkView({ api }: { api: LibraryApi }) {
   const searchParams = useSearchParams();

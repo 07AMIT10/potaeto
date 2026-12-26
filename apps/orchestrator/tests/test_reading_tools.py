@@ -10,15 +10,15 @@ import pytest
 from app.agent.factory import build_tool_registry
 from app.agent.profiles import READ_ONLY_TOOL_NAMES
 from app.agent.prompts import READING_INSTRUCTION, build_system_prompt
-from app.db.repositories.library import AssetRepo, RecordingRepo, WorkRepo
-from app.db.repositories.reading import TextSourceRepo
+from app.modules.library.repo import AssetRepo, RecordingRepo, WorkRepo
+from app.modules.library.repo_reading import TextSourceRepo
 from app.db.repositories.users import UserRepo
-from app.library.playback import PlaybackService
-from app.reading.kindle import make_sample_sidecar
-from app.reading.service import ReadingService
-from app.reading.settings import reading_settings
-from app.reading.text import Paragraph, TextChapter, TextMap, write_text_map
-from app.tools.reading import ReadingTools
+from app.modules.library.playback import PlaybackService
+from app.modules.library.reading.kindle import make_sample_sidecar
+from app.modules.library.reading.service import ReadingService
+from app.modules.library.reading.settings import reading_settings
+from app.modules.library.reading.text import Paragraph, TextChapter, TextMap, write_text_map
+from app.modules.library.tools_reading import ReadingTools
 
 
 def _ensure_user(db, user_id: str = "u1") -> None:

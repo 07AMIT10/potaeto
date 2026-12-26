@@ -11,8 +11,8 @@ from unittest.mock import MagicMock
 import pytest
 from fastapi.testclient import TestClient
 
-from app.voice.stt import WhisperStt
-from app.voice.tts import PiperTts, sanitize_speech_text
+from app.modules.voice.stt import WhisperStt
+from app.modules.voice.tts import PiperTts, sanitize_speech_text
 
 
 def _create_wav(
@@ -136,7 +136,7 @@ def test_voice_api_synthesize(client: TestClient, tmp_path: Path, monkeypatch: p
     """POST /v1/voice/synthesize returns WAV audio file."""
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
     # Reset singleton in voice module
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
     voice_module._tts = None
 
     response = client.post(
@@ -179,11 +179,11 @@ def test_whisper_nonexistent_file_raises(tmp_path: Path) -> None:
 
 
 def test_voice_standalone_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Standalone app in app.voice.server runs health and voice routes."""
-    from app.voice.server import app as voice_app
+    """Standalone app in app.modules.voice.server runs health and voice routes."""
+    from app.modules.voice.server import app as voice_app
 
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
     voice_module._tts = None
 
     client = TestClient(voice_app)

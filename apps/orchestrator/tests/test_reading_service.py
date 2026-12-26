@@ -9,14 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from app.db.repositories.library import AssetRepo, ChapterRepo, RecordingRepo, WorkRepo
-from app.db.repositories.listening import ProgressRepo as ListeningProgressRepo
-from app.db.repositories.reading import TextSourceRepo
+from app.modules.library.repo import AssetRepo, ChapterRepo, RecordingRepo, WorkRepo
+from app.modules.library.repo_listening import ProgressRepo as ListeningProgressRepo
+from app.modules.library.repo_reading import TextSourceRepo
 from app.db.repositories.users import UserRepo
-from app.reading.kindle import make_sample_sidecar, read_azw3f_bytes
-from app.reading.service import ReadingService
-from app.reading.settings import ReadingSettings
-from app.reading.text import Paragraph, TextChapter, TextMap, write_text_map
+from app.modules.library.reading.kindle import make_sample_sidecar, read_azw3f_bytes
+from app.modules.library.reading.service import ReadingService
+from app.modules.library.reading.settings import ReadingSettings
+from app.modules.library.reading.text import Paragraph, TextChapter, TextMap, write_text_map
 
 FIXTURES = Path(__file__).parent / "fixtures" / "reading"
 MINI_EPUB = FIXTURES / "mini.epub"

@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from app.db.repositories.library import (
+from app.modules.library.repo import (
     AssetRepo,
     BookSourceRepo,
     ChapterRepo,
     RecordingRepo,
     WorkRepo,
 )
-from app.db.repositories.library_ingest import ImportEventRepo, ImportRepo
-from app.db.repositories.listening import BookmarkRepo, ProgressRepo
-from app.db.repositories.playback import PlaybackRepo
+from app.modules.library.repo_ingest import ImportEventRepo, ImportRepo
+from app.modules.library.repo_listening import BookmarkRepo, ProgressRepo
+from app.modules.library.repo_playback import PlaybackRepo
 
 
 def _seed(db):

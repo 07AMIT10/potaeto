@@ -4,13 +4,13 @@ import sqlite3
 
 import pytest
 
-from app.telemetry.connection import (
+from app.modules.telemetry.connection import (
     connect_host_db,
     connect_host_readonly,
     connect_telemetry_db,
     connect_telemetry_readonly,
 )
-from app.telemetry.schema import (
+from app.modules.telemetry.schema import (
     SENSOR_SAMPLE_COLUMNS,
     TELEMETRY_SCHEMA_VERSION,
     ensure_telemetry_schema,
@@ -31,8 +31,35 @@ def test_schema_creates_tables_and_is_idempotent(tmp_path):
             "telemetry_meta"} <= tables
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     assert conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
-    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2  # INCREMENTAL
     conn.close()
+
+
+def test_schema_converts_legacy_auto_vacuum_database_once(tmp_path):
+    path = tmp_path / "legacy.db"
+    legacy = sqlite3.connect(path)
+    legacy.execute("PRAGMA journal_mode=WAL")
+    legacy.execute("PRAGMA auto_vacuum=NONE")
+    legacy.execute("CREATE TABLE legacy_marker (value TEXT)")
+    legacy.execute("INSERT INTO legacy_marker VALUES ('preserved')")
+    legacy.commit()
+    assert legacy.execute("PRAGMA auto_vacuum").fetchone()[0] == 0
+    legacy.close()
+
+    conn = connect_telemetry_db(path)
+    ensure_telemetry_schema(conn)
+    try:
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert conn.execute("SELECT value FROM legacy_marker").fetchone()[0] == (
+            "preserved"
+        )
+        # A second startup must be a no-op and keep the converted mode.
+        ensure_telemetry_schema(conn)
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+    finally:
+        conn.close()
 
 
 def test_schema_version_is_recorded(tmp_path):

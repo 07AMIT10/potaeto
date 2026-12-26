@@ -7,6 +7,7 @@ import logging
 from app.logging_setup import (
     REDACTED,
     AccessLogRedactionFilter,
+    HealthProbeAccessLogFilter,
     configure_logging,
     install_access_log_redaction,
 )
@@ -142,3 +143,60 @@ def test_malformed_or_non_string_args_do_not_crash():
     record = _access_record(object())
     assert AccessLogRedactionFilter().filter(record) is True
     assert not isinstance(record.msg, str)
+
+
+def test_routine_health_probe_access_lines_are_suppressed():
+    filt = HealthProbeAccessLogFilter()
+    template = '%s - "%s %s HTTP/%s" %d'
+
+    for path, status in (
+        ("/v1/live", 200),
+        ("/v1/health", 200),
+        ("/v1/health?deep=1", 503),
+        ("/v1/library/player/commands", 200),
+    ):
+        record = _access_record(
+            template, ("127.0.0.1:1234", "GET", path, "1.1", status)
+        )
+        assert filt.filter(record) is False
+
+    # Other paths and unexpected probe errors stay visible.
+    for path, status in (
+        ("/v1/chat", 200),
+        ("/v1/health", 500),
+        ("/v1/health?deep=1", 500),
+        ("/v1/live", 404),
+    ):
+        record = _access_record(
+            template, ("127.0.0.1:1234", "GET", path, "1.1", status)
+        )
+        assert filt.filter(record) is True
+
+
+def test_probe_filter_handles_plain_message_and_non_access_records():
+    filt = HealthProbeAccessLogFilter()
+    record = _access_record(
+        '127.0.0.1:1234 - "GET /v1/live HTTP/1.1" 200 OK'
+    )
+    assert filt.filter(record) is False
+
+    record = _access_record(
+        '127.0.0.1:1234 - "GET /v1/health?deep=1 HTTP/1.1" 503 Service Unavailable'
+    )
+    assert filt.filter(record) is False
+
+    other = _access_record('127.0.0.1:1234 - "GET /v1/live HTTP/1.1" 200 OK')
+    other.name = "app.modules.hardware.arduino"
+    assert filt.filter(other) is True
+
+
+def test_probe_filter_installed_once_and_httpx_info_quieted():
+    configure_logging()
+    configure_logging()
+    filters = [
+        item
+        for item in logging.getLogger("uvicorn.access").filters
+        if isinstance(item, HealthProbeAccessLogFilter)
+    ]
+    assert len(filters) == 1
+    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING

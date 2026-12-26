@@ -2,7 +2,7 @@
 """Replay legacy ``serial_events`` rows into ``telemetry.db``.
 
 Thin wrapper for ops: the real work lives in
-``app.telemetry.backfill``. The app database is opened read-only so an
+``app.modules.telemetry.backfill``. The app database is opened read-only so an
 interrupted backfill can never mutate the source, and the telemetry database is
 opened with the writer pragmas because it is the only writer for that file.
 An advisory lock next to ``telemetry.db`` keeps two runs from interleaving, and
@@ -43,8 +43,8 @@ if str(_APP_DIR) not in sys.path:
 
 # Imported after the path setup above so the wrapper works from any directory.
 from app.db.connection import connect_readonly_db
-from app.telemetry.backfill import backfill_sensor_events, verify_backfill
-from app.telemetry.connection import connect_telemetry_db
+from app.modules.telemetry.backfill import backfill_sensor_events, verify_backfill
+from app.modules.telemetry.connection import connect_telemetry_db
 
 #: Core database default, matching ``scripts/backup.sh`` and ``restore.sh``.
 DEFAULT_CORE_DB_PATH = Path("/opt/potaeto/data/potaeto.db")

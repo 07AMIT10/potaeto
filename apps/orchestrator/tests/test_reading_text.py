@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from app.reading.text import (
+from app.modules.library.reading.text import (
     _TocEntry,
     extract_azw3_text,
     extract_epub_text,
@@ -215,7 +215,7 @@ def test_sapiens_rawml_span_when_available() -> None:
     ncx = rawml.parent / "OEBPS" / "toc.ncx"
     if not ncx.is_file():
         pytest.skip("Sapiens TOC not unpacked")
-    from app.reading.text import _parse_ncx
+    from app.modules.library.reading.text import _parse_ncx
 
     toc = _parse_ncx(ncx.read_bytes(), "Text")
     text_map = extract_rawml_text(rawml.read_bytes(), work_id="w_sapiens", toc=toc)

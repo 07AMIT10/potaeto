@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 
-from app.library import capabilities
+from app.modules.library import capabilities
 
 
 def test_no_binaries_still_probes_via_mutagen(monkeypatch):

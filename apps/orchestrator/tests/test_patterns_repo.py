@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from app.db.repositories.patterns import EpisodeRepo, PatternRepo
+from app.modules.patterns.repo import EpisodeRepo, PatternRepo
 
 
 def test_create_and_list_pattern(db):

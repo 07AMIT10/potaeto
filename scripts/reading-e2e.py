@@ -47,7 +47,7 @@ def approx(value, expected, tol=1.5) -> bool:
 
 
 def seed_work(db, user_id: str, title: str, author: str, audio: str | None, duration: float):
-    from app.db.repositories.library import AssetRepo, RecordingRepo, WorkRepo
+    from app.modules.library.repo import AssetRepo, RecordingRepo, WorkRepo
 
     work_id = WorkRepo(db).create(title=title, author=author, user_id=user_id)
     if audio is None:
@@ -117,7 +117,7 @@ def main() -> int:
     from app.auth.pairing import PairingService
     from app.config import Settings
     from app.main import create_app
-    from app.reading.kindle import read_azw3f_bytes
+    from app.modules.library.reading.kindle import read_azw3f_bytes
 
     app = create_app(Settings(db_path=str(db_path), cookie_secure=False))
     results: list[tuple[str, bool, str]] = []

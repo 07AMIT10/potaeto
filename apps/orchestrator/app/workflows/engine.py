@@ -27,6 +27,8 @@ class WorkflowEngine:
         provider: Any = None,
         telegram_bot: Any = None,
         model: str | None = None,
+        provider_registry: Any = None,
+        providers: Any = None,
     ) -> None:
         self.registry = registry if registry is not None else ToolRegistry()
         self.db_conn = db_conn
@@ -35,6 +37,14 @@ class WorkflowEngine:
         #: Active model for ``llm`` steps. A step-level ``model`` still wins;
         #: ``None`` means no active selection (an empty string is normalized).
         self.model = model or None
+        #: Provider registry (``ProviderRegistry``) for steps that must
+        #: re-resolve a model against live catalogs — the journal pipeline
+        #: step, which cannot reuse the stored chat selection. ``providers``
+        #: is accepted as an alias (the app-state attribute name).
+        self.provider_registry = (
+            provider_registry if provider_registry is not None else providers
+        )
+        self.providers = self.provider_registry
 
     async def execute_workflow(
         self,
@@ -98,6 +108,11 @@ class WorkflowEngine:
         context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         ctx = dict(context or {})
+        if self.provider_registry is not None:
+            # Steps that re-resolve providers (journal pipeline) read the
+            # registry here; caller-supplied context always wins.
+            ctx.setdefault("provider_registry", self.provider_registry)
+            ctx.setdefault("providers", self.provider_registry)
         outputs: dict[str, Any] = {}
         notifications: list[dict[str, Any]] = []
         tool_executions: list[dict[str, Any]] = []

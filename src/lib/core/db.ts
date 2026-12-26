@@ -13,8 +13,7 @@
  */
 
 import Dexie, { type Table } from 'dexie';
-import type { MovementCard } from '@/lib/movement/types';
-import type { MessageRole, PrimaryAgent } from './types';
+import type { ChatCard, MessageRole, PrimaryAgent } from './types';
 
 export interface OutboxEntry {
   idempotencyKey: string;
@@ -36,7 +35,7 @@ export interface CachedMessage {
    * cards live here so a reload or a sync pull can render them again.
    */
   meta?: {
-    cards?: MovementCard[];
+    cards?: ChatCard[];
   };
 }
 

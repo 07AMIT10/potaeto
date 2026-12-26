@@ -2,8 +2,8 @@
 
 import { useState, useRef, useCallback } from 'react';
 import { coreBaseUrl } from '@/components/providers/CoreProvider';
-import { postVoiceTranscribe } from '@/lib/voice/transcribe';
-import { surfaceVoiceAuthError, VoiceAuthError } from '@/lib/voice/auth';
+import { postVoiceTranscribe } from '@/modules/voice/lib/transcribe';
+import { surfaceVoiceAuthError, VoiceAuthError } from '@/modules/voice/lib/auth';
 
 interface VoiceInputButtonProps {
   onTranscript: (text: string) => void;

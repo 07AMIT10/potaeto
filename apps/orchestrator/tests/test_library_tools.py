@@ -5,12 +5,12 @@ from __future__ import annotations
 from app.agent.factory import build_tool_registry
 from app.agent.profiles import READ_ONLY_TOOL_NAMES
 from app.agent.prompts import LIBRARY_INSTRUCTION, build_system_prompt
-from app.library.playback import PlaybackService
-from app.tools.library import LibraryTools
+from app.modules.library.playback import PlaybackService
+from app.modules.library.tools import LibraryTools
 
 
 def _seed_single(db, user_id="u1", title="The Example Book"):
-    from app.db.repositories.library import (
+    from app.modules.library.repo import (
         AssetRepo,
         ChapterRepo,
         RecordingRepo,
@@ -190,7 +190,7 @@ def test_pause_resume_and_progress(db):
 def test_recall_seconds_clamps_to_chapter_start(db):
     work_id, _, chapters, asset_id = _seed_single(db)
     _heartbeat(db, work_id, asset_id, position=60, status="paused")
-    from app.db.repositories.listening import ProgressRepo
+    from app.modules.library.repo_listening import ProgressRepo
 
     ProgressRepo(db).upsert(
         "u1", work_id, asset_id, 60, duration_seconds=100, chapter_id=chapters[1]

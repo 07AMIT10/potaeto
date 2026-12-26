@@ -1,11 +1,11 @@
 import dataclasses
 
-from app.telemetry.normalize import (
+from app.modules.telemetry.normalize import (
     QUALITY_SENTINEL,
     SensorSample,
     canonicalize_sample,
 )
-from app.telemetry.schema import SENSOR_SAMPLE_COLUMNS
+from app.modules.telemetry.schema import SENSOR_SAMPLE_COLUMNS
 
 
 def test_canonicalizes_a_real_frame():

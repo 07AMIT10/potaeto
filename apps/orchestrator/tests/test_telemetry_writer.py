@@ -5,8 +5,8 @@ import time
 
 import pytest
 
-from app.telemetry.normalize import canonicalize_sample
-from app.telemetry.writer import TelemetryWriter
+from app.modules.telemetry.normalize import canonicalize_sample
+from app.modules.telemetry.writer import TelemetryWriter
 
 
 def _sample(i: int, *, device_ms: int | None = None):

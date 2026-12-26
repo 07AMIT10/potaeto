@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import sys
+import threading
+import time
 import types
 import wave
 from pathlib import Path
@@ -11,14 +13,15 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from app.voice.kokoro_tts import (
+from fastapi.testclient import TestClient
+
+from app.modules.voice.kokoro_tts import (
     KokoroTts,
     accepts_opus,
     build_session_options,
     format_voice_key,
     parse_voice_blend,
 )
-from fastapi.testclient import TestClient
 
 
 def test_parse_voice_blend_single_preset() -> None:
@@ -144,7 +147,7 @@ def test_synthesize_reports_engine_and_cache(
 ) -> None:
     """The synthesize route reports engine identity, timing, and cache state."""
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._kokoro_tts = None
     voice_module._tts_manager = None
@@ -175,14 +178,14 @@ def test_synthesize_returns_bytes_without_rereading_the_wav(
 ) -> None:
     """The route returns the in-memory WAV and advertises cache metadata."""
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._kokoro_tts = None
     voice_module._tts_manager = None
     voice_module._parallel_managers.clear()
     file_response_calls: list[str] = []
     monkeypatch.setattr(
-        "app.api.voice.FileResponse",
+        "app.modules.voice.api.FileResponse",
         lambda *args, **kwargs: file_response_calls.append("file"),
     )
 
@@ -203,7 +206,7 @@ def test_synthesize_returns_bytes_without_rereading_the_wav(
 
 
 def test_prewarm_synthesizes_once_and_swallows_failures(monkeypatch: pytest.MonkeyPatch) -> None:
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     calls: list[str] = []
 
@@ -256,12 +259,12 @@ def test_synthesize_falls_back_to_wav_when_ffmpeg_is_absent(
 ) -> None:
     """An Opus-accepting client still gets WAV when ffmpeg is unavailable."""
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
 
     voice_module._kokoro_tts = None
     voice_module._tts_manager = None
     voice_module._parallel_managers.clear()
-    monkeypatch.setattr("app.voice.kokoro_tts.shutil.which", lambda _name: None)
+    monkeypatch.setattr("app.modules.voice.kokoro_tts.shutil.which", lambda _name: None)
 
     try:
         response = client.post(
@@ -282,7 +285,7 @@ def test_synthesize_falls_back_to_wav_when_ffmpeg_is_absent(
 def test_voice_api_synthesize_kokoro(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test POST /v1/voice/synthesize with Kokoro engine and 24kHz rate header."""
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
     voice_module._kokoro_tts = None
 
     response = client.post(
@@ -302,3 +305,162 @@ def test_voice_api_synthesize_kokoro(client: TestClient, tmp_path: Path, monkeyp
         assert wf.getframerate() == 24000
         assert wf.getnchannels() == 1
         assert wf.getsampwidth() == 2
+
+
+def _fake_kokoro() -> MagicMock:
+    fake = MagicMock()
+    fake.create.return_value = (np.zeros(240, dtype=np.float32), 24000)
+    fake.get_voice_style.return_value = np.ones((1, 256), dtype=np.float32)
+    fake.voices = MagicMock()
+    return fake
+
+
+def test_kokoro_idle_unload_timer_releases_and_reloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Idle timeout unloads the session, clears styles, and reloads on demand."""
+    import app.modules.voice.kokoro_tts as kokoro_module
+
+    created: list[MagicMock] = []
+    released: list[bool] = []
+
+    def fake_create(self: KokoroTts) -> MagicMock:
+        engine = _fake_kokoro()
+        created.append(engine)
+        return engine
+
+    monkeypatch.setattr(KokoroTts, "_create_kokoro", fake_create)
+    monkeypatch.setattr(kokoro_module, "_release_process_memory", lambda: released.append(True))
+
+    engine = KokoroTts(
+        cache_dir=str(tmp_path),
+        model_path="dummy.onnx",
+        voices_path="dummy.bin",
+        idle_unload_seconds=0.05,
+    )
+    try:
+        assert engine.model_loaded
+        assert engine._voice_cache == {}
+
+        first = engine.synthesize_pcm("Hello idle unload.", voice="af_bella", use_cache=False)
+        assert len(first) > 0
+        assert len(created) == 1
+        assert set(engine._voice_cache) == {"af_bella"}
+
+        deadline = time.monotonic() + 5.0
+        while engine.model_loaded and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        assert not engine.model_loaded
+        assert engine._voice_cache == {}
+        assert created[0].voices.close.called
+        assert released
+        assert engine.engine_name == "kokoro"
+
+        second = engine.synthesize_pcm("Reloaded after idle.", voice="af_bella", use_cache=False)
+        assert len(second) > 0
+        assert len(created) == 2
+        assert engine.model_loaded
+    finally:
+        engine.unload()
+
+
+def test_kokoro_idle_unload_disabled_by_default_and_env_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.modules.voice.kokoro_tts as kokoro_module
+
+    monkeypatch.setattr(kokoro_module, "_release_process_memory", lambda: None)
+    monkeypatch.setattr(KokoroTts, "_create_kokoro", lambda self: _fake_kokoro())
+
+    monkeypatch.delenv("POTAETO_TTS_IDLE_UNLOAD_SECONDS", raising=False)
+    engine = KokoroTts(
+        cache_dir=str(tmp_path),
+        model_path="dummy.onnx",
+        voices_path="dummy.bin",
+    )
+    try:
+        assert engine.idle_unload_seconds == 0.0
+        engine.synthesize_pcm("Disabled idle unload.", voice="af_bella", use_cache=False)
+        assert engine._idle_timer is None
+        assert engine.model_loaded
+        assert engine.unload() is True
+        assert not engine.model_loaded
+        assert engine.unload() is False
+    finally:
+        engine.unload()
+
+    monkeypatch.setenv("POTAETO_TTS_IDLE_UNLOAD_SECONDS", "1800")
+    configured = KokoroTts(
+        cache_dir=str(tmp_path),
+        model_path="dummy.onnx",
+        voices_path="dummy.bin",
+    )
+    try:
+        assert configured.idle_unload_seconds == 1800.0
+    finally:
+        configured.unload()
+
+    monkeypatch.setenv("POTAETO_TTS_IDLE_UNLOAD_SECONDS", "not-a-number")
+    invalid = KokoroTts(
+        cache_dir=str(tmp_path),
+        model_path="dummy.onnx",
+        voices_path="dummy.bin",
+    )
+    try:
+        assert invalid.idle_unload_seconds == 0.0
+    finally:
+        invalid.unload()
+
+
+def test_kokoro_unload_deferred_while_synthesis_active(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import app.modules.voice.kokoro_tts as kokoro_module
+
+    monkeypatch.setattr(kokoro_module, "_release_process_memory", lambda: None)
+    started = threading.Event()
+    release = threading.Event()
+    fake = _fake_kokoro()
+
+    def blocking_create(*args: object, **kwargs: object) -> tuple[np.ndarray, int]:
+        started.set()
+        assert release.wait(timeout=5.0)
+        return np.zeros(240, dtype=np.float32), 24000
+
+    fake.create.side_effect = blocking_create
+    monkeypatch.setattr(KokoroTts, "_create_kokoro", lambda self: fake)
+
+    engine = KokoroTts(
+        cache_dir=str(tmp_path),
+        model_path="dummy.onnx",
+        voices_path="dummy.bin",
+        idle_unload_seconds=0,
+    )
+    results: list[bytes] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            results.append(engine.synthesize_pcm("Slow sentence.", voice="af_bella", use_cache=False))
+        except BaseException as exc:  # noqa: BLE001 - test records any failure
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    try:
+        assert started.wait(timeout=2.0)
+        assert engine.unload() is False
+        assert engine.model_loaded
+        release.set()
+        thread.join(timeout=5.0)
+        assert not thread.is_alive()
+        assert not errors
+        assert results and len(results[0]) > 0
+        assert engine.unload() is True
+        assert not engine.model_loaded
+        assert engine._voice_cache == {}
+    finally:
+        release.set()
+        thread.join(timeout=1.0)
+        engine.unload()

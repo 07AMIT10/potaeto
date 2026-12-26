@@ -5,8 +5,8 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
-from app.library import probe
-from app.library.capabilities import MediaCapabilities
+from app.modules.library import probe
+from app.modules.library.capabilities import MediaCapabilities
 
 
 def test_extension_fallback_when_nothing_available(tmp_path):

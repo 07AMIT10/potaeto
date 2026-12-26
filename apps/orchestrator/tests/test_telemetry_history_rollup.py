@@ -18,10 +18,10 @@ from contextlib import contextmanager
 import pytest
 from fastapi.testclient import TestClient
 
-from app.telemetry.connection import connect_telemetry_db, connect_telemetry_readonly
-from app.telemetry.query import choose_tier, query_history, resolve_bucket
-from app.telemetry.rollups import rebuild_rollup
-from app.telemetry.schema import ensure_telemetry_schema
+from app.modules.telemetry.connection import connect_telemetry_db, connect_telemetry_readonly
+from app.modules.telemetry.query import choose_tier, query_history, resolve_bucket
+from app.modules.telemetry.rollups import rebuild_rollup
+from app.modules.telemetry.schema import ensure_telemetry_schema
 
 HISTORY_URL = "/v1/hardware/telemetry/history"
 BASE_MS = 1_800_000_000_000
@@ -306,7 +306,7 @@ def test_endpoint_falls_back_to_legacy_on_request(rollup_app, monkeypatch):
 def test_endpoint_falls_back_to_legacy_on_sqlite_error(rollup_app, monkeypatch):
     """A missing/breaking telemetry.db degrades to serial_events, not a 500."""
     client, headers, _base = rollup_app
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
 
     calls: list[int] = []
 
@@ -362,7 +362,7 @@ def test_endpoint_uses_rollups_for_explicit_modes(rollup_app, mode):
 
 def test_endpoint_clamps_rollup_window_to_telemetry_retention(rollup_app):
     """An unbounded rollup request reaches back five years, not to 1970."""
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
 
     client, headers, base = rollup_app
     until = (base + 120_000) / 1000
@@ -530,7 +530,7 @@ def test_degraded_fallback_clamps_to_legacy_retention(rollup_app, monkeypatch):
     week-long ``serial_events`` table, and cached the truncated result under the
     rollup key for a minute.
     """
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
 
     client, headers, _base = rollup_app
     now = time.time()

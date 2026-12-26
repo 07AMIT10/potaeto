@@ -1,5 +1,5 @@
 /*
- * Potaeto (Anveshak) Table Robot Firmware v3
+ * Potaeto Table Robot Firmware v3
  * Hardware: Arduino Nano 33 BLE Sense Rev2
  * 
  * Features:

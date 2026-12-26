@@ -9,7 +9,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from app.auth.pairing import PairingService
-from app.db.repositories.movement import PlaceRepo, SessionRepo
+from app.modules.movement.repo import PlaceRepo, SessionRepo
 from app.db.repositories.users import UserRepo
 
 PREFIX = "/v1/movement"

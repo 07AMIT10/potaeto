@@ -9,11 +9,11 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app.api.errors import install_error_handlers
-from app.api.library import router as library_router
-from app.api.library_imports import router as imports_router
+from app.modules.library.api import router as library_router
+from app.modules.library.api_imports import router as imports_router
 from app.auth.pairing import PairingService
 from app.db.repositories.users import UserRepo
-from app.library.settings import library_settings
+from app.modules.library.settings import library_settings
 
 
 def test_app_mounts_library_import_routes(tmp_path, monkeypatch):
@@ -63,7 +63,7 @@ def library_env(tmp_path, monkeypatch):
 
 
 def _seed(db, root, user_id="u1"):
-    from app.db.repositories.library import (
+    from app.modules.library.repo import (
         AssetRepo,
         ChapterRepo,
         RecordingRepo,
@@ -180,7 +180,7 @@ def test_ticket_is_scoped_to_asset(db, library_env):
 
 
 def test_media_rejects_hls_ticket(db, library_env):
-    from app.library.media_token import MediaTicketSigner
+    from app.modules.library.media_token import MediaTicketSigner
 
     _, _, _, asset_id = _seed(db, library_env)
     client = _client(db)
@@ -191,7 +191,7 @@ def test_media_rejects_hls_ticket(db, library_env):
 
 def _seed_multifile(db, root, user_id="u1"):
     """A chapter-per-MP3 book: one chapter and one asset per file."""
-    from app.db.repositories.library import (
+    from app.modules.library.repo import (
         AssetRepo,
         ChapterRepo,
         RecordingRepo,
@@ -232,7 +232,7 @@ def _seed_multifile(db, root, user_id="u1"):
 
 
 def test_work_detail_exposes_recording_asset_and_variants(db, library_env):
-    from app.db.repositories.library import AssetRepo
+    from app.modules.library.repo import AssetRepo
 
     work_id, recording_id, _, _ = _seed(db, library_env)
     recording_asset = AssetRepo(db).upsert(
@@ -291,7 +291,7 @@ def test_progress_reports_the_chapter_offset_for_multifile_books(db, library_env
 
 
 def test_work_detail_hides_assets_that_are_not_ready(db, library_env):
-    from app.db.repositories.library import AssetRepo
+    from app.modules.library.repo import AssetRepo
 
     work_id, _, _, asset_ids = _seed_multifile(db, library_env)
     AssetRepo(db).mark_status(asset_ids[0], "pending")
@@ -312,7 +312,7 @@ def test_work_detail_falls_back_to_first_asset(db, library_env):
 
 
 def test_work_detail_reports_hls_variant_available(db, library_env, monkeypatch):
-    from app.api import library_hls
+    from app.modules.library import api_hls as library_hls
 
     work_id, _, _, asset_id = _seed(db, library_env)
     monkeypatch.setattr(
@@ -340,7 +340,7 @@ def test_ticket_rejects_unknown_variant(db, library_env):
 
 
 def test_media_serves_derived_m4b_variant(db, library_env, monkeypatch):
-    from app.api import library_hls
+    from app.modules.library import api_hls as library_hls
 
     _, _, _, asset_id = _seed(db, library_env)
     derived = library_env / "derived" / asset_id / "book.m4b"
@@ -381,7 +381,7 @@ def test_media_serves_derived_m4b_variant(db, library_env, monkeypatch):
 
 
 def test_media_ignores_variant_outside_library(db, library_env, monkeypatch, tmp_path):
-    from app.api import library_hls
+    from app.modules.library import api_hls as library_hls
 
     _, _, _, asset_id = _seed(db, library_env)
     outside = tmp_path / "outside.m4b"
@@ -591,7 +591,7 @@ def test_progress_trace_is_user_scoped(db, library_env):
 
 def test_progress_trace_list_caps_at_500(db, library_env):
     _, _, _, asset_id = _seed(db, library_env)
-    from app.db.repositories.progress_trace import ProgressTraceRepo
+    from app.modules.library.repo_progress_trace import ProgressTraceRepo
 
     repo = ProgressTraceRepo(db)
     for index in range(501):

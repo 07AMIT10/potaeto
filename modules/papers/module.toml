@@ -1,0 +1,23 @@
+schema = 1
+id = "papers"
+title = "Papers"
+summary = "Research paper ingestion, parsing, knowledge context, interactive explainers, calibration, and read-only/job agent tools."
+status = "stable"
+order = 55
+depends_on = ["memory"]
+frontend_depends_on = []
+
+[ui]
+icon = "📄"
+href = "/papers"
+home_tile = true
+tile_order = 30
+tile_label = "Papers"
+home_nav = false
+nav_order = 0
+
+[paths]
+backend = ["apps/orchestrator/app/modules/papers"]
+backend_tests = ["apps/orchestrator/tests/test_papers_*.py"]
+frontend = ["src/modules/papers", "src/app/papers"]
+docs = ["modules/papers"]

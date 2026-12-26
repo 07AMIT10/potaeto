@@ -7,9 +7,9 @@ from typing import Any
 
 import pytest
 
-from app.hardware.arduino import ArduinoBridge
-from app.hardware.ble_bridge import BleBridge
-from app.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
+from app.modules.hardware.arduino import ArduinoBridge
+from app.modules.hardware.ble_bridge import BleBridge
+from app.modules.hardware.unified_bridge import UnifiedRobotBridge, set_unified_bridge
 
 
 class MockBridge:
@@ -280,7 +280,7 @@ def test_ble_telemetry_populates_unified_health_fields():
 
 def test_status_endpoint_reports_ble_health_and_no_serial_port():
     """BLE status carries BLE health and does not advertise an idle USB path."""
-    from app.api.robot import robot_status_endpoint
+    from app.modules.hardware.api_robot import robot_status_endpoint
 
     usb = MockBridge("usb", connected=False)
     usb.port = "/dev/ttyACM0"

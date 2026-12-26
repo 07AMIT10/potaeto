@@ -18,7 +18,7 @@ from app.db.connection import connect_db, run_migrations
 from app.db.repositories.job_runs import JobRunRepo
 from app.db.repositories.jobs import JobRepo
 from app.main import create_app
-from app.patterns.jobs import disable_pattern_jobs, ensure_pattern_jobs
+from app.modules.patterns.jobs import disable_pattern_jobs, ensure_pattern_jobs
 
 
 def _as_utc(value: str) -> datetime:

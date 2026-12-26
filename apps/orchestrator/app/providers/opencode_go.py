@@ -206,8 +206,28 @@ class OpenCodeGoProvider:
             return f"{base}/models/{model}:generateContent"
         return None
 
+    @staticmethod
+    def _plain_content(message: ChatMessage) -> str:
+        """Flatten message content/images to text for native fallbacks."""
+        content = message.content
+        if isinstance(content, list):
+            text = " ".join(
+                str(part.get("text") or "")
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+        else:
+            text = str(content or "")
+        if message.images:
+            marker = "\n[image attachments omitted by native protocol fallback]"
+            text = f"{text}{marker}"
+        return text
+
     def _build_native_body(self, protocol: str, request: ChatRequest) -> dict[str, Any]:
-        messages = [{"role": m.role, "content": m.content} for m in request.messages]
+        messages = [
+            {"role": m.role, "content": self._plain_content(m)}
+            for m in request.messages
+        ]
         if protocol == "messages":
             system = "\n".join(m["content"] for m in messages if m["role"] == "system")
             body: dict[str, Any] = {
@@ -283,6 +303,8 @@ class OpenCodeGoProvider:
             tools=None,
             temperature=request.temperature,
             max_tokens=request.max_tokens,
+            response_format=request.response_format,
+            reasoning_effort=request.reasoning_effort,
         )
 
     async def _native_fallback(

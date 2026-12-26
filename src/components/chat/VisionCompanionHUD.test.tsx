@@ -2,20 +2,20 @@ import React from 'react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, fireEvent, cleanup, waitFor } from '@testing-library/react';
 import { VisionCompanionHUD, VISION_UPLOAD_PENDING_KEY } from './VisionCompanionHUD';
-import { captureScreen } from '@/lib/vision/screen';
-import { MAX_UPLOAD_BYTES } from '@/lib/vision/image';
+import { captureScreen } from '@/modules/hardware/lib/vision/screen';
+import { MAX_UPLOAD_BYTES } from '@/modules/hardware/lib/vision/image';
 import { CoreClient } from '@/lib/core/client';
 import type { VisionAnalyzeResult } from '@/lib/core/types';
 
-vi.mock('@/lib/vision/screen', () => ({
+vi.mock('@/modules/hardware/lib/vision/screen', () => ({
   captureScreen: vi.fn(),
   ScreenCaptureUnavailableError: class extends Error {},
 }));
 
 const imageMocks = vi.hoisted(() => ({ prepareImageForUpload: vi.fn() }));
 
-vi.mock('@/lib/vision/image', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/lib/vision/image')>();
+vi.mock('@/modules/hardware/lib/vision/image', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/modules/hardware/lib/vision/image')>();
   return {
     ...actual,
     // The upload path must stream the File to the core; any call here means a

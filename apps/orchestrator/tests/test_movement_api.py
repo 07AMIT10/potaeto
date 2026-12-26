@@ -12,7 +12,7 @@ from geographiclib.geodesic import Geodesic
 
 from app.auth.pairing import PairingService
 from app.db.repositories.audit import AuditRepo
-from app.db.repositories.movement import PlaceRepo, SessionRepo
+from app.modules.movement.repo import PlaceRepo, SessionRepo
 from app.db.repositories.users import UserRepo
 
 BASE = datetime(2026, 1, 5, 8, 0, tzinfo=UTC)

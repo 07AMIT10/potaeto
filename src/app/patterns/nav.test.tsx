@@ -10,7 +10,7 @@ vi.mock('@/components/providers/CoreProvider', () => ({
   CoreProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
 
-vi.mock('@/components/hardware/ArduinoPanel', () => ({
+vi.mock('@/modules/hardware/components/ArduinoPanel', () => ({
   ArduinoPanel: () => <div data-testid="arduino-panel" />,
 }));
 

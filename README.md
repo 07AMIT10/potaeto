@@ -1,214 +1,171 @@
 # Potaeto
 
-Persistent personal AI companion and sentient agent core with durable memory, hardware control, scientific research grounding, and local voice.
+Potaeto is a self-hosted, privacy-first personal AI agent: durable governed
+memory, sandboxed tools with cryptographic approval, a persistent chat loop
+with voice, a local research-paper pipeline, private journal / walk / wearable
+archives, and hardware actuation — all running on hardware you own.
 
-Potaeto is a privacy-first, self-hosted sentient personal agent designed for continuous local execution. It unites deep persistent memory across sessions, hardware actuation and environmental sensing, sandboxed shell execution with cryptographic approval gating, scientific research grounding via Lens OS, speech synthesis/transcription, and proactive autonomous workflows.
+This repository is the public, modular source tree. It is organized so **one
+person or agent can change one feature module without fighting another
+module's code, tests, migrations, or navigation**.
 
 ---
 
-## Architecture Overview
+## Architecture at a glance
+
+Potaeto is a modular monolith: one FastAPI core, one static Next.js PWA, Tauri
+native plugins, a Wear OS node app, and Arduino firmware — composed from
+vertical feature **modules** through declarative catalogs.
 
 ```
-                                +---------------------------+
-                                |  Next.js 16.4.6 Static   |
-                                |     PWA Client (out/)     |
-                                +-------------+-------------+
-                                              | HTTP / SSE
-                                              v
-+------------------------+      +---------------------------+      +--------------------------+
-|  Telegram Bot Client   | ---> |   FastAPI Core Engine     | <--- | Scheduled Workflows      |
-|  (Inline Approvals)    |      | (apps/orchestrator :8010) |      | (Cron & Autonomous Runs) |
-+------------------------+      +-------------+-------------+      +--------------------------+
-                                              |
-      +-------------------+-------------------+-------------------+-------------------+
-      |                   |                   |                   |                   |
-      v                   v                   v                   v                   v
-+------------+      +------------+      +------------+      +------------+      +------------+
-| SQLite WAL |      | Bubblewrap |      |  Lens OS   |      |  Arduino   |      | Voice Core |
-| Durable    |      | Sandboxed  |      |  Research  |      | Serial v1  |      | Piper TTS  |
-| Memory     |      | Execution  |      | Sidecar    |      | BLE Sense  |      | Whisper STT|
-+------------+      +------------+      +------------+      +------------+      +------------+
++---------------------------+        +------------------------------------+
+| Next.js static PWA        | HTTP   | FastAPI core (kernel + modules)    |
+| shell + platform + modules|<------>| auto-wired module descriptors      |
++---------------------------+ SSE/WS | + Telegram bot (optional)          |
+                                     +------------------+-----------------+
+                    +-----------------+                 |                +-------------------+
+                    |                                                        |
+                    v                                                        v
+     +--------------------------------------+              +----------------------------------+
+     | SQLite WAL stores                    |              | Native / device surfaces         |
+     | app DB (+ per-module migrations),    |<-------------| Tauri plugins, Wear OS app,      |
+     | telemetry.db, host.db, papers.db     |  read-only   | Arduino firmware                 |
+     +--------------------------------------+  MCP process +----------------------------------+
 ```
 
-### Core Subsystems
+- **Backend** (`apps/orchestrator/app/`): a small kernel (agent runtime,
+  providers, SQLite, auth, scheduler, tool registry) plus vertical feature
+  modules in `apps/orchestrator/app/modules/<id>/`. `main.py` never names a
+  feature module: descriptors are discovered and wired automatically.
+- **Frontend** (`src/`): the Next.js app shell composes platform libraries
+  (`src/lib/*`, providers) and feature slices (`src/modules/<id>/`). Home
+  navigation, tiles, and global overlays are generated from module manifests.
+- **Native**: Tauri plugins in `src-tauri/plugins/` (journal, movement,
+  audiobook), the Wear OS app in `apps/wear/`, and robot firmware in
+  `firmware/` belong to their owning modules.
+- **Module catalog** (`modules/<id>/`): one folder per module with a
+  `module.toml` manifest plus `README.md`, `DESIGN.md`, `PATTERNS.md`, and
+  `AGENTS.md`. Start at **[docs/MODULES.md](docs/MODULES.md)** or
+  **[modules/](modules/)**.
 
-1. **FastAPI Core Engine (`apps/orchestrator`, `:8010`)**:
-   Single-flight turn queue, streaming server-sent events (SSE), resilient provider routing (OpenCode Go, OpenRouter, offline fallback), and cryptographic approval gating.
-2. **Next.js Static PWA Client (`out/`)**:
-   Next.js 16.4.6 frontend exported as static assets (`output: 'export'`), backed by IndexedDB and offline-first queue synchronization (`/v1/sync`). Served locally via Caddy on `:8080`.
-3. **Durable Governed Memory (SQLite WAL)**:
-   SQLite WAL database (`journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`) storing facts, episodic summaries, tool audit records, and proactive scheduler state. Enforces a 7-scenario formal memory lifecycle (restart recall, multi-session aggregation, updates/superseding, temporal validity expiration, retraction, remembered preferences, and scope isolation).
-4. **Tool Approval & Sandboxed Execution**:
-   Deterministic action hashing (`sha256(tool_name + canonical_args)`), expiring one-time approvals via Web UI or Telegram inline buttons, and unshared-namespace Linux sandboxing using Bubblewrap (`bwrap`) locked to `data/sandbox`. On hosts that block unprivileged user namespaces, `bwrap` cannot start; the runner then still requires approval and executes via `setpriv --no-new-privs` (or plain `bash` if `setpriv` is absent) with a sanitized environment, but **without** filesystem, PID, or network namespaces. Results always report `sandboxed: "bwrap" | "setpriv" | "none"` and a `sandbox_warning` describing the reduced isolation.
-5. **Academic Research Grounding (Lens OS Sidecar)**:
-   Stdio JSON-RPC 2.0 integration with native Rust `lens-mcp` sidecar, providing empirical paper discovery, source retrieval, and claim verification across OpenAlex, arXiv, and PubMed with full SSRF protection.
-6. **Hardware Telemetry & LED Bridge**:
-   Non-blocking async serial bridge communicating with Arduino Nano 33 BLE Sense Rev2 over `/dev/potaeto-arduino` at 115200 baud via Protocol v1. Features active-low RGB LED actuation (solid, blink, breathe presets) and telemetry collection (temperature, humidity, barometric pressure, light, 3-axis accelerometer).
-7. **Local Voice Worker (`potaeto-voice`)**:
-   Isolated voice processing subsystem running in a dedicated systemd slice (`MemoryMax=1G`). Fast neural text-to-speech with Piper TTS, deterministic SHA-256 audio disk caching, and Whisper.cpp speech-to-text transcription.
-8. **Proactive Autonomous Workflows**:
-   Cron-scheduled multi-step workflows executing tool calls, LLM steps, condition branching, notifications, and memory persistence with concurrency-safe database leasing.
-9. **Movement Archive**:
-   Private tap-to-start and automatic walk capture on Android, GPX/TCX import, a SQLite metrics pipeline with recompute, read-only agent tools behind a silent-archive rule, and a `/movement` UI with a self-hosted map (no external tile or font hosts).
+### Feature modules
+
+| Module | What it owns | Docs |
+|---|---|---|
+| `telemetry` | Sensor/host telemetry stores, rollups, retention | [modules/telemetry](modules/telemetry/README.md) |
+| `memory` | Governed durable memory, retrieval, graph, briefings | [modules/memory](modules/memory/README.md) |
+| `voice` | TTS/STT engines, streaming/duplex voice, voice auth | [modules/voice](modules/voice/README.md) |
+| `notes` | Quick/voice notes + tools | [modules/notes](modules/notes/README.md) |
+| `library` | Audiobooks, streaming/playback, Kindle reading sync | [modules/library](modules/library/README.md) |
+| `polestar` | Goals, milestones, progress check-ins | [modules/polestar](modules/polestar/README.md) |
+| `journal` | Private device-first Self Journal, transcription, backup/offload | [modules/journal](modules/journal/README.md) |
+| `papers` | Paper ingestion, knowledge context, explainer pipeline | [modules/papers](modules/papers/README.md) |
+| `wearables` | Wear OS edge-node sessions, uploads, config/commands, dashboard | [modules/wearables](modules/wearables/README.md) |
+| `hardware` | Robot USB/BLE bridges, LED/sensor protocol, vision capture | [modules/hardware](modules/hardware/README.md) |
+| `movement` | Private walk archive, GPX/TCX import, metrics, maps | [modules/movement](modules/movement/README.md) |
+| `patterns` | Telemetry pattern detection, awareness episodes, notifications | [modules/patterns](modules/patterns/README.md) |
+| `mcp` | Read-only Context MCP server over stdio/HTTP | [modules/mcp](modules/mcp/README.md) |
+
+Dependency rules, module anatomy, and lifecycle are documented in
+**[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**; reusable implementation
+patterns are in **[docs/PATTERNS.md](docs/PATTERNS.md)**; foundational kernel
+designs are indexed in **[docs/design/README.md](docs/design/README.md)** and
+operator runbooks in **[docs/runbooks/README.md](docs/runbooks/README.md)**
+(including `renderer-memory-protocol.md` and `packaging.md`).
 
 ---
 
-## Release 1 & Release 2 Capabilities
+## Quickstart
 
-| Capability | Implementation | Description |
-|------------|----------------|-------------|
-| **Durable Memory** | `app.memory.service.MemoryService` | 7-scenario memory lifecycle, temporal validity, retraction, and 75% context rollup |
-| **Tool Approvals** | `app.db.repositories.approvals.ApprovalRepo` | Exact SHA-256 action hashing, expiring one-time tokens, Web & Telegram resolution |
-| **Sandboxed Execution**| `app.tools.run_command.run_command` | Bubblewrap (`bwrap`) namespace containment with read-only system roots and isolated workspace; approval-gated `setpriv` fallback when the host blocks user namespaces |
-| **Scientific Research**| `app.tools.lens_mcp.LensMcpClient` | Literature search, PDF source extraction, and claim verification via `lens-mcp` |
-| **Hardware Actuation** | `app.hardware.arduino.ArduinoBridge` | Protocol v1 JSON framing over serial, active-low RGB inversion, and bounded telemetry retention |
-| **Local Voice** | `app.voice.tts.PiperTts`, `app.voice.stt.WhisperStt` | Low-latency Piper TTS with disk caching and Whisper.cpp voice note transcription |
-| **Proactive Workflows**| `app.workflows.engine.WorkflowEngine` | Declarative JSON workflows running under advisory leases via `JobRunner` |
+**Prerequisites:** Python ≥ 3.11 with [uv](https://docs.astral.sh/uv/), Node.js
+≥ 20, and optionally Bubblewrap (`bwrap`) plus a Linux host for hardware.
 
----
-
-## Quickstart & Local Setup
-
-### Prerequisites
-
-- **Python**: `>= 3.11` (managed via `uv`)
-- **Node.js**: `>= 20.x`
-- **Linux Tools** (optional for full hardware/sandbox runtime): `bubblewrap` (`bwrap`), `pyserial-asyncio`
-
-### 1. Installation
-
-Clone the repository and install dependencies:
+Copy `.env.example` to `.env` and adjust only what you need. For local HTTP
+development also set `POTAETO_COOKIE_SECURE=0` in `.env` (production keeps the
+default `1`).
 
 ```bash
-# Install frontend dependencies
-npm install
-
-# Install orchestrator dependencies with dev extras
+# 1. Backend (FastAPI core, dev port 8000)
 cd apps/orchestrator
 uv sync --extra dev
-cd ../..
+uv run python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
+
+# 2. Frontend (Next.js PWA) — in another terminal from the repo root
+printf 'NEXT_PUBLIC_CORE_URL=http://localhost:8000\n' > .env.local
+npm ci
+npm run dev        # http://localhost:3000
 ```
 
-### 2. Configuration
+Production uses the same-origin layout: the core listens on loopback `:8010`
+behind Caddy, the static export (`npm run build` → `out/`) is served by Caddy,
+and `NEXT_PUBLIC_CORE_URL` must stay empty at build time (Next inlines it).
+The read-only Context MCP server (`modules/mcp`) is a separate process that
+reads the SQLite stores directly and is not mounted in the core.
 
-Copy the example configuration:
+### Verify your checkout
 
 ```bash
-cp .env.example .env
+# Module catalog + generated files + boundary rules
+python3 scripts/modules.py check
+python3 scripts/check_boundaries.py
+
+# Backend suite
+(cd apps/orchestrator && uv run --extra dev pytest -q)
+
+# Frontend typecheck + tests + production export
+npm ci
+npx tsc --noEmit
+npm test
+npm run build
+
+# PII / secret policy (required before committing)
+bash scripts/check-pii.sh
 ```
 
-Key environment variables:
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `POTAETO_PORT` | HTTP port for the FastAPI core | `8010` |
-| `POTAETO_DB_PATH` | Path to SQLite database file | `data/potaeto.db` |
-| `POTAETO_MODEL` | Active LLM model identifier | `opencode-go/deepseek-v4.1-flash` |
-| `POTAETO_SANDBOX_DIR` | Host directory for bwrap workspace | `data/sandbox` |
-| `POTAETO_ARDUINO_PORT` | Serial device for Arduino bridge | `/dev/potaeto-arduino` |
-| `TELEGRAM_BOT_TOKEN` | Bot API token for Telegram interface | `""` (disabled) |
-| `TELEGRAM_ALLOWED_CHAT_IDS` | Comma-separated allowed chat IDs | `""` |
-
-### 3. Running Locally
-
-Start the FastAPI core engine:
+Run one module's tests without touching the rest:
 
 ```bash
-cd apps/orchestrator
-uv run python -m uvicorn app.main:app --host 127.0.0.1 --port 8010 --reload
+python3 scripts/modules.py test journal
+python3 scripts/modules.py test wearables --backend
+python3 scripts/modules.py list
 ```
 
-In a separate terminal, run the Next.js development server:
-
-```bash
-npm run dev
-```
-
-Visit `http://localhost:3000` to interact with Potaeto.
+Scripts under `scripts/` that import the app (`host-sample.py`,
+`backfill-telemetry.py`, `mcp_bench.py`) must run with the orchestrator
+environment: use `apps/orchestrator/.venv/bin/python scripts/<name>.py` or
+`(cd apps/orchestrator && uv run --extra dev python ../../scripts/<name>.py)`.
 
 ---
 
-## Verification & Testing
+## Working in this repo
 
-Potaeto enforces comprehensive test coverage across both backend and frontend.
-
-### Run All Tests & Verifications
-
-Execute the consolidated smoke test script:
-
-```bash
-bash scripts/smoke-release-2.sh
-```
-
-### Individual Test Suites
-
-- **Backend Pytest Suite (379+ tests)**:
-  ```bash
-  cd apps/orchestrator
-  uv run --extra dev pytest
-  ```
-
-- **Acceptance Scenarios Suite**:
-  ```bash
-  cd apps/orchestrator
-  uv run --extra dev pytest tests/test_acceptance_release_2.py -v
-  ```
-
-- **Frontend Vitest Suite (47+ tests)**:
-  ```bash
-  npm test
-  ```
-
-- **Static Export Build**:
-  ```bash
-  npm run build
-  node scripts/check-static-export.mjs
-  ```
-
-- **PII & Secret Hygiene Scan**:
-  ```bash
-  bash scripts/check-pii.sh
-  ```
+- **Humans:** start with [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) and the
+  module's `README.md` / `DESIGN.md` / `PATTERNS.md`.
+- **AI agents:** read [AGENTS.md](AGENTS.md) first, then the owning module's
+  `AGENTS.md`. Do not edit another module's paths without declaring the
+  dependency in `modules/<id>/module.toml`.
+- **Adding a module:** follow [docs/MODULE_GUIDE.md](docs/MODULE_GUIDE.md);
+  the catalog, registries, nav, and boundary checks pick it up automatically.
+- **Historical context:** dated module-specific design specs/plans live under
+  `modules/<id>/docs/`; foundational cross-module designs are in `docs/design/`;
+  earlier multi-module release/QA history is archived under `docs/archive/`.
 
 ---
 
-## Project Structure
+## Privacy and open-source safety
 
-```
-├── apps/
-│   └── orchestrator/                 # Python FastAPI core engine
-│       ├── app/
-│       │   ├── agent/                # Turn queue, context builder, agent loop
-│       │   ├── api/                  # REST & SSE routers (chat, approvals, voice, hardware)
-│       │   ├── db/                   # SQLite schema migrations and repositories
-│       │   ├── hardware/             # Arduino Protocol v1 serial bridge
-│       │   ├── memory/               # Governed memory service, FTS indexer, tools
-│       │   ├── providers/            # LLM providers (OpenCode Go, OpenRouter, offline)
-│       │   ├── scheduler/            # Cron runner and leased execution engine
-│       │   ├── tools/                # run_command, lens_mcp, arduino, monitor tools
-│       │   ├── voice/                # Piper TTS & Whisper.cpp runners
-│       │   └── workflows/            # JSON workflow engine and step interpreters
-│       └── tests/                    # Pytest test suite (379+ tests)
-├── src/                              # Next.js 16.4.6 static PWA client
-│   ├── app/                          # App router pages (chat, memory, hardware, pair)
-│   ├── components/                   # UI components (ApprovalModal, ArduinoPanel, MemoryGovernance)
-│   └── lib/core/                     # Client API, IndexedDB storage, sync engine
-├── deploy/                           # Systemd service units and caddy configurations
-├── scripts/                          # Smoke tests, backup utilities, and PII scanners
-└── out/                              # Static production build export
-```
+Potaeto is built to be safe to publish. Never commit real names, personal
+emails, private IPs/hostnames, home paths, personal hardware identifiers,
+account/tunnel IDs, API keys, tokens, or content copied from a private context
+store. Use the neutral placeholders in [docs/PII_POLICY.md](docs/PII_POLICY.md)
+and run `bash scripts/check-pii.sh` before every commit. CI enforces the same
+screen.
 
----
-
-## Privacy and Open-Source Safety Rule
-
-This project is built under strict open-source and privacy-preserving guidelines:
-- Tracked git history must never contain real names, personal email addresses, private IP addresses, personal domains, home usernames, or credentials.
-- Always run `bash scripts/check-pii.sh` prior to committing changes.
-- Refer to [docs/PII_POLICY.md](docs/PII_POLICY.md) for full compliance guidelines.
+The private working repository and personal agent-memory store are not part of
+this repository and must never be mirrored into it.
 
 ---
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
+MIT — see [LICENSE](LICENSE).

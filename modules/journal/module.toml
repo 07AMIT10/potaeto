@@ -1,0 +1,26 @@
+schema = 1
+id = "journal"
+title = "Self Journal"
+summary = "Private daily video/audio journal: device-first vault sync, transcription, summaries, reminders, and backup/offload."
+status = "stable"
+order = 40
+depends_on = ["library", "memory"]
+frontend_depends_on = ["movement", "voice"]
+
+[ui]
+icon = "📓"
+href = "/journal"
+home_tile = true
+tile_order = 20
+tile_label = "Journal"
+home_nav = false
+nav_order = 0
+overlays = [{ export = "JournalDeepLinkNav", from = "@/modules/journal/components/JournalDeepLinkNav", key = "journal-deeplink" }]
+
+[paths]
+backend = ["apps/orchestrator/app/modules/journal"]
+backend_tests = ["apps/orchestrator/tests/test_journal_*.py"]
+frontend = ["src/modules/journal", "src/app/journal"]
+native = ["src-tauri/plugins/tauri-plugin-journal"]
+deploy = ["deploy/potaeto-journal-backup.service", "deploy/potaeto-journal-backup.timer", "deploy/potaeto-journal-offload.service", "deploy/potaeto-journal-offload.timer"]
+docs = ["modules/journal"]

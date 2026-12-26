@@ -3,7 +3,7 @@
 # core RSS (<= 250 MB), idle CPU (<= 5 %), CPU temperature, free RAM, and load.
 #
 # Usage:
-#   scripts/health-snapshot.sh                    # potaeto-core via systemd
+#   scripts/health-snapshot.sh                    # potaeto-core (system or user manager)
 #   scripts/health-snapshot.sh potaeto-core 1234  # explicit unit and PID
 #   POTAETO_HEALTH_LOG=/opt/potaeto/health.log \
 #     scripts/health-snapshot.sh                  # append one line per run
@@ -19,6 +19,11 @@ PID="${2:-}"
 if [[ -z "$PID" ]]; then
 	if command -v systemctl >/dev/null 2>&1; then
 		PID="$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null || true)"
+		# The system manager cannot see a user-scoped unit (systemd --user);
+		# fall back to the user manager when the unit is installed there.
+		if [[ -z "$PID" || "$PID" == "0" ]]; then
+			PID="$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null || true)"
+		fi
 	fi
 fi
 if [[ -z "$PID" || "$PID" == "0" || ! -d "/proc/$PID" ]]; then

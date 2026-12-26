@@ -60,3 +60,10 @@ src-tauri/target/
 # private PII denylist (never commit)
 .pii-denylist
 /data/
+
+# wearables android build artifacts & local device dumps
+apps/wear/local.properties
+apps/wear/.gradle/
+apps/wear/build/
+apps/wear/app/build/
+apps/wear/docs/device-inventory.txt

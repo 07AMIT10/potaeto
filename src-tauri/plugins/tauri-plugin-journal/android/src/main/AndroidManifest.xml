@@ -1,0 +1,29 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Daily journal reminder notification (spec §9.3). Runtime permission. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- BOOT_COMPLETED re-arms the reminder and runs the recovery scan. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+    <!-- Punctual daily reminder; the user grants this during onboarding
+         (spec §10.4). Without it the alarm falls back to inexact firing. -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+
+    <application>
+        <!-- Re-arms the reminder after reboot, an update, or a clock change
+             and runs the vault recovery scan. BOOT_COMPLETED / TIME_SET are
+             background-start exemptions; directBootAware is false, so the
+             first unlock after a reboot is required. -->
+        <receiver
+            android:name="com.potaeto.journal.JournalBootReceiver"
+            android:exported="true"
+            android:directBootAware="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+            </intent-filter>
+        </receiver>
+    </application>
+
+</manifest>

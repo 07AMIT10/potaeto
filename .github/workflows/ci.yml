@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  architecture:
+    name: Module catalog, boundaries & tooling tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate module manifests, descriptors, docs, and generated files
+        run: python3 scripts/modules.py check
+      - name: Enforce backend and frontend module boundaries
+        run: python3 scripts/check_boundaries.py
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Install orchestrator and dev dependencies
+        working-directory: apps/orchestrator
+        run: uv sync --locked --extra dev --python 3.12
+      - name: Module system, tooling & boundary tests
+        working-directory: apps/orchestrator
+        run: .venv/bin/pytest -q tests/test_module_system.py tests/test_repo_tooling.py
+
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install orchestrator and dev dependencies
+        working-directory: apps/orchestrator
+        run: uv sync --locked --extra dev --python 3.12
+      - name: Run backend suite
+        working-directory: apps/orchestrator
+        run: .venv/bin/pytest -q
+
+  frontend:
+    name: Frontend typecheck, tests, build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+      - name: Typecheck
+        run: npx tsc --noEmit
+      - name: Unit/component tests
+        run: npm test
+      - name: Static export build
+        run: npm run build
+      - name: Verify static export artifacts
+        run: node scripts/check-static-export.mjs

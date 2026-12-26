@@ -40,7 +40,7 @@ def _load_anchors(path: Path) -> tuple[list[dict[str, Any]], float]:
 
 
 def _seed_work(db_path: Path, user_id: str, audio: Path) -> str:
-    from app.db.repositories.library import AssetRepo, RecordingRepo, WorkRepo
+    from app.modules.library.repo import AssetRepo, RecordingRepo, WorkRepo
 
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row

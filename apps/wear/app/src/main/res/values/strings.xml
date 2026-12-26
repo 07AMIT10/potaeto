@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Potaeto Watch</string>
+    <string name="title_sensors">Sensors</string>
+    <string name="title_probe">Probe</string>
+    <string name="title_settings">Pair &amp; Settings</string>
+    <string name="title_prompt">Potaeto Prompt</string>
+    <string name="title_audio">Potaeto Note</string>
+    <string name="title_sync_shortcut">Potaeto Sync</string>
+    <string name="title_marker_shortcut">Potaeto Tag</string>
+    <string name="watchface_name">Potaeto Edge</string>
+    <string name="notif_channel_name">Sensor Capture</string>
+    <string name="notif_prompt_channel_name">Watch Prompts</string>
+    <string name="notif_title_recording">Collecting Watch Sensors</string>
+    <string name="notif_action_stop">Stop</string>
+</resources>

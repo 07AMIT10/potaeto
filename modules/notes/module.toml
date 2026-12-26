@@ -1,0 +1,24 @@
+schema = 1
+id = "notes"
+title = "Notes"
+summary = "Quick notes and audio notes with tags, recall, and agent tools."
+status = "stable"
+order = 20
+depends_on = []
+frontend_depends_on = []
+
+[ui]
+icon = "📝"
+href = "/notes"
+home_tile = false
+tile_order = 100
+tile_label = "Notes"
+home_nav = false
+nav_order = 0
+
+[paths]
+backend = ["apps/orchestrator/app/modules/notes"]
+backend_tests = ["apps/orchestrator/tests/test_notes_*.py"]
+frontend = ["src/modules/notes", "src/app/notes"]
+frontend_public = ["src/modules/notes/index.ts"]
+docs = ["modules/notes"]

@@ -77,7 +77,7 @@ def test_history_uses_a_lock_free_readonly_connection(file_app, monkeypatch):
     against the app database — which is what the spies below observe.
     """
     client, app, headers = file_app
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
     from app.db import connection as db_connection
 
     now = int(time.time())
@@ -118,7 +118,7 @@ def test_slow_aggregation_does_not_block_health(file_app, monkeypatch):
     ``fetch_done`` was set.
     """
     client, app, headers = file_app
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
 
     now = int(time.time())
     for i in range(100):
@@ -185,7 +185,7 @@ def test_slow_aggregation_does_not_block_health(file_app, monkeypatch):
 def test_second_history_request_hits_the_cache(file_app, monkeypatch):
     """Identical and rolling-window polls run the aggregation once per minute."""
     client, app, headers = file_app
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
 
     now = int(time.time())
     _insert(app.state.db, {"temp": 22.5}, now - 5)
@@ -223,7 +223,7 @@ def test_second_history_request_hits_the_cache(file_app, monkeypatch):
 def test_history_query_budget_aborts_a_runaway_read(file_app, monkeypatch):
     """A pathological scan is interrupted instead of pinning a worker forever."""
     _client, app, _headers = file_app
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
 
     monkeypatch.setattr(hardware_api, "HISTORY_QUERY_BUDGET_SEC", 0.05)
     sql = (
@@ -242,7 +242,7 @@ def test_history_query_budget_aborts_a_runaway_read(file_app, monkeypatch):
 
 def test_history_timeout_without_cache_returns_503(client, auth_headers, monkeypatch):
     """A wedged read fails fast with Retry-After instead of hanging forever."""
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
 
     def timed_out(*args, **kwargs):
         raise sqlite3.OperationalError("interrupted")
@@ -262,7 +262,7 @@ def test_history_timeout_without_cache_returns_503(client, auth_headers, monkeyp
 
 def test_history_timeout_serves_stale_cache(client, auth_headers, monkeypatch):
     """When the budget expires, the previous window is better than an error."""
-    from app.api import hardware as hardware_api
+    from app.modules.hardware import api as hardware_api
 
     now = int(time.time())
     params = {"since": now - 3600, "until": now, "fields": "temp", "bucket": 60}

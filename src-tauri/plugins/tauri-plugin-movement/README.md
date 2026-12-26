@@ -79,7 +79,7 @@ location, `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_HEALTH`,
 34+ it starts with both types when activity recognition is granted and with
 `location` alone otherwise.
 
-Foreground grants use the runtime dialog. Background location and Samsung
+Foreground grants use the runtime dialog. Background location and OEM
 battery settings are separate system screens the app opens but cannot grant.
 
 ## Manual on-device checklist

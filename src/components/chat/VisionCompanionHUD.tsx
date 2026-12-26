@@ -1,9 +1,9 @@
 'use client';
 
 import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
-import { CameraService, listVideoDevices, type VideoDevice } from '@/lib/vision/camera';
-import { computeDHash, shouldSkipInference, hammingDistance } from '@/lib/vision/phash';
-import { captureScreen } from '@/lib/vision/screen';
+import { CameraService, listVideoDevices, type VideoDevice } from '@/modules/hardware/lib/vision/camera';
+import { computeDHash, shouldSkipInference, hammingDistance } from '@/modules/hardware/lib/vision/phash';
+import { captureScreen } from '@/modules/hardware/lib/vision/screen';
 import {
   MAX_UPLOAD_BYTES,
   createUploadPreview,
@@ -11,7 +11,7 @@ import {
   isSupportedImageFile,
   stripDataUrlPrefix,
   type UploadPreview,
-} from '@/lib/vision/image';
+} from '@/modules/hardware/lib/vision/image';
 import { CoreClient } from '@/lib/core/client';
 import type { VisionAnalyzeResult } from '@/lib/core/types';
 import { useAppVisibility } from '@/lib/platform/useAppVisibility';
@@ -22,7 +22,7 @@ import {
   clearUploadPending,
   isUploadPending,
   markUploadPending,
-} from '@/lib/vision/upload-breadcrumb';
+} from '@/modules/hardware/lib/vision/upload-breadcrumb';
 
 /** Survives a WebView renderer kill so the next mount can explain the failure. */
 export { VISION_UPLOAD_PENDING_KEY };

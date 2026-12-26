@@ -17,10 +17,10 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from app.db.repositories.movement import PlaceRepo, SessionRepo
+from app.modules.movement.repo import PlaceRepo, SessionRepo
 from app.db.repositories.users import UserRepo
-from app.movement.types import Derived, Event, Point, Split
-from app.tools.movement import MovementTools
+from app.modules.movement.types import Derived, Event, Point, Split
+from app.modules.movement.tools import MovementTools
 
 MOVEMENT_TOOL_NAMES = {
     "movement_list",

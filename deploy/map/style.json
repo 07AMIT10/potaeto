@@ -12,6 +12,16 @@
       "type": "vector",
       "url": "pmtiles:///map/region-<build>.pmtiles",
       "attribution": "© OpenStreetMap"
+    },
+    "dem": {
+      "type": "raster-dem",
+      "encoding": "terrarium",
+      "tileSize": 512,
+      "maxzoom": 12,
+      "tiles": [
+        "pmtiles:///map/terrain.pmtiles/{z}/{x}/{y}"
+      ],
+      "attribution": "Terrain: Mapterhorn / Copernicus DEM GLO-30 (DLR, Airbus via EU/ESA) © OpenStreetMap"
     }
   },
   "layers": [
@@ -39,6 +49,17 @@
       "paint": {
         "fill-color": "#dfe8d3",
         "fill-opacity": 0.7
+      }
+    },
+    {
+      "id": "hillshade",
+      "type": "hillshade",
+      "source": "dem",
+      "paint": {
+        "hillshade-shadow-color": "rgba(0,0,0,0.30)",
+        "hillshade-highlight-color": "rgba(255,255,255,0.20)",
+        "hillshade-accent-color": "rgba(0,0,0,0.12)",
+        "hillshade-exaggeration": 0.6
       }
     },
     {
@@ -119,6 +140,79 @@
       "paint": {
         "fill-color": "#ddd6c8",
         "fill-opacity": 0.6
+      }
+    },
+    {
+      "id": "buildings-3d",
+      "type": "fill-extrusion",
+      "source": "movement",
+      "source-layer": "buildings",
+      "minzoom": 15,
+      "paint": {
+        "fill-extrusion-color": "#d8d2c4",
+        "fill-extrusion-opacity": 0.85,
+        "fill-extrusion-height": ["coalesce", ["get", "height"], 6],
+        "fill-extrusion-base": ["coalesce", ["get", "min_height"], 0]
+      }
+    },
+    {
+      "id": "road-labels",
+      "type": "symbol",
+      "source": "movement",
+      "source-layer": "roads",
+      "minzoom": 12,
+      "filter": ["has", "name"],
+      "layout": {
+        "symbol-placement": "line",
+        "text-field": ["get", "name"],
+        "text-font": ["Noto Sans Medium"],
+        "text-size": ["interpolate", ["linear"], ["zoom"], 12, 9, 15, 12, 18, 15],
+        "text-allow-overlap": false,
+        "text-max-angle": 30
+      },
+      "paint": {
+        "text-color": "#57534e",
+        "text-halo-color": "rgba(255,255,255,0.85)",
+        "text-halo-width": 1.2
+      }
+    },
+    {
+      "id": "water-labels",
+      "type": "symbol",
+      "source": "movement",
+      "source-layer": "water",
+      "minzoom": 11,
+      "filter": ["all", ["has", "name"], ["in", "kind", "lake", "ocean", "river"]],
+      "layout": {
+        "text-field": ["get", "name"],
+        "text-font": ["Noto Sans Italic"],
+        "text-size": ["interpolate", ["linear"], ["zoom"], 11, 10, 15, 13],
+        "text-allow-overlap": false
+      },
+      "paint": {
+        "text-color": "#0369a1",
+        "text-halo-color": "rgba(255,255,255,0.8)",
+        "text-halo-width": 1.2
+      }
+    },
+    {
+      "id": "place-labels",
+      "type": "symbol",
+      "source": "movement",
+      "source-layer": "places",
+      "minzoom": 9,
+      "filter": ["has", "name"],
+      "layout": {
+        "text-field": ["get", "name"],
+        "text-font": ["Noto Sans Medium"],
+        "text-size": ["interpolate", ["linear"], ["zoom"], 9, 11, 12, 14, 16, 18],
+        "text-allow-overlap": false,
+        "text-anchor": "center"
+      },
+      "paint": {
+        "text-color": "#292524",
+        "text-halo-color": "rgba(255,255,255,0.9)",
+        "text-halo-width": 1.4
       }
     }
   ]

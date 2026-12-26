@@ -20,7 +20,7 @@ from pydantic import BaseModel, Field
 from app.auth.dependencies import get_db
 from app.db.repositories.approvals import ApprovalRepo
 from app.db.repositories.jobs import JobRepo
-from app.hardware.unified_bridge import get_unified_bridge
+from app.modules.hardware import get_unified_bridge
 from app.tools.lens_mcp import LensResearchTools
 from app.tools.monitor import MonitorTools, _cpu_temp_c, _load_1m, _safely
 

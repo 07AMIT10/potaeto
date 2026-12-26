@@ -14,9 +14,9 @@ from pathlib import Path
 import pytest
 from geographiclib.geodesic import Geodesic
 
-from app.movement.importers import parse_gpx
-from app.movement.pipeline import MovementPipeline, compute, smooth_series
-from app.movement.types import Event, Point
+from app.modules.movement.importers import parse_gpx
+from app.modules.movement.pipeline import MovementPipeline, compute, smooth_series
+from app.modules.movement.types import Event, Point
 
 FIXTURES = Path(__file__).parent / "fixtures" / "movement"
 CLEAN_GPX = FIXTURES / "clean.gpx"

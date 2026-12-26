@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from pathlib import Path
 
-from app.db.migrations import discover_migrations
+from app.db.migrations import discover_migrations, discover_module_migrations
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +27,16 @@ SCHEMA_VERSION_TABLE = """
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER PRIMARY KEY,
     applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+)
+"""
+
+MODULE_SCHEMA_TABLE = """
+CREATE TABLE IF NOT EXISTS module_migrations (
+    module TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    applied_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (module, version)
 )
 """
 
@@ -89,7 +99,7 @@ def _backfill_memory_vectors(conn: sqlite3.Connection) -> None:
         ).fetchall()
         if not rows:
             return
-        from app.memory.embeddings import generate_embedding, serialize_float32
+        from app.modules.memory import generate_embedding, serialize_float32
 
         with WRITE_LOCK:
             for row in rows:
@@ -150,11 +160,19 @@ def connect_readonly_db(
     return conn
 
 
-def run_migrations(conn: sqlite3.Connection) -> None:
-    """Apply every migration that has not been recorded in `schema_version`.
+def _sql_literal(value: str) -> str:
+    """Quote a discovery-controlled identifier for a migration transaction."""
+    return "'" + value.replace("'", "''") + "'"
 
-    Each migration and its version row are applied atomically; calling this
-    repeatedly is a no-op for already-applied versions.
+
+def run_migrations(conn: sqlite3.Connection) -> None:
+    """Apply every baseline and module migration not yet recorded.
+
+    Baseline migrations are tracked by integer ``version`` in
+    ``schema_version``; module migrations are tracked by ``(module, version)``
+    in ``module_migrations`` so each module owns a conflict-free sequence.
+    Each migration and its ledger row are applied atomically; calling this
+    repeatedly is a no-op for already-applied migrations.
     """
     load_vec_extension(conn)
     conn.execute(SCHEMA_VERSION_TABLE)
@@ -176,4 +194,49 @@ def run_migrations(conn: sqlite3.Connection) -> None:
             conn.rollback()
             raise
 
+    run_module_migrations(conn)
     _backfill_memory_vectors(conn)
+
+
+def run_module_migrations(
+    conn: sqlite3.Connection, *, modules_dir: Path | None = None
+) -> int:
+    """Apply pending module-owned migrations; return how many were applied.
+
+    Each module owns its own version sequence under
+    ``app/modules/<id>/migrations/NNNN_*.sql`` tracked by ``(module, version)``
+    in ``module_migrations``. ``modules_dir`` is overridable for tests; normal
+    calls discover every module directory on disk.
+    """
+    conn.execute(MODULE_SCHEMA_TABLE)
+    conn.commit()
+    applied_modules = {
+        (row[0], row[1])
+        for row in conn.execute("SELECT module, version FROM module_migrations")
+    }
+    applied_count = 0
+    migrations = (
+        discover_module_migrations(modules_dir)
+        if modules_dir is not None
+        else discover_module_migrations()
+    )
+    for module_migration in migrations:
+        key = (module_migration.module, module_migration.version)
+        if key in applied_modules:
+            continue
+        script = (
+            "BEGIN;\n"
+            f"{module_migration.sql}\n"
+            "INSERT INTO module_migrations (module, version, name) VALUES ("
+            f"{_sql_literal(module_migration.module)}, "
+            f"{module_migration.version}, "
+            f"{_sql_literal(module_migration.name)});\n"
+            "COMMIT;\n"
+        )
+        try:
+            conn.executescript(script)
+        except Exception:
+            conn.rollback()
+            raise
+        applied_count += 1
+    return applied_count

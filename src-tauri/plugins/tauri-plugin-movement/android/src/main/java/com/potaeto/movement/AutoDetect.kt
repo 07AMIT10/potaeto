@@ -27,7 +27,7 @@ import kotlin.math.sqrt
  * The step counter is the source of truth for totals; the step detector is the
  * timing source for cadence, because the counter's up-to-10-second latency
  * blurs inter-step intervals. Significant motion is a one-shot wake-up trigger
- * and is re-armed after every event, since Samsung's step sensors are
+ * and is re-armed after every event, since step sensors on many OEM builds are
  * non-wake-up. No wakelock is ever held.
  *
  * All callbacks arrive on the main looper; the service owns persistence.
@@ -138,7 +138,7 @@ class AutoDetect(context: Context, private val listener: Listener) {
         lastCounterValue = value
         return
       }
-      // Samsung resets the counter on reboot (and on some builds at midnight).
+      // Some OEM builds reset the counter on reboot (and sometimes at midnight).
       // A decrease is a reset, never negative steps.
       if (value < lastCounterValue) {
         Log.i(TAG, "$MARKER step counter reset (${lastCounterValue.toInt()} -> ${value.toInt()})")

@@ -43,6 +43,8 @@ RAW_DIR="${POTAETO_MOVEMENT_RAW_DIR:-}"
 RAW_ARCHIVE=""
 RAW_GIVEN=0
 RESTORE_RAW=1
+WEARABLES_DIR="${POTAETO_WEARABLES_DIR:-}"
+WEARABLES_ARCHIVE=""
 DRY_RUN=0
 
 usage() {
@@ -186,6 +188,7 @@ PY
 TMPDIR="${TMPDIR:-/tmp}"
 TMP_RESTORE="$(mktemp "$TMPDIR/potaeto-restore.XXXXXX.db")"
 TMP_RAW=""
+TMP_WEARABLES=""
 TMP_TELEMETRY=""
 TMP_HOST=""
 SUCCESS=0
@@ -193,6 +196,9 @@ cleanup() {
 	rm -f "$TMP_RESTORE" "$TMP_TELEMETRY" "$TMP_HOST"
 	if [[ -n "$TMP_RAW" ]]; then
 		rm -rf "$TMP_RAW"
+	fi
+	if [[ -n "$TMP_WEARABLES" ]]; then
+		rm -rf "$TMP_WEARABLES"
 	fi
 }
 trap cleanup EXIT
@@ -274,15 +280,42 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 expected_schema_version() {
-	local module="$1" constant="$2" value=""
+	local module="$1" constant="$2" value="" source
 	if [[ -n "$PYTHON_BIN" ]]; then
-		value="$(PYTHONPATH="$REPO_ROOT/apps/orchestrator" "$PYTHON_BIN" -c \
-			"from $module import $constant; print($constant)" 2>/dev/null)" || value=""
+		source="$REPO_ROOT/apps/orchestrator/${module//./\/}.py"
+		if [[ -f "$source" ]]; then
+			value="$("$PYTHON_BIN" - "$source" "$constant" <<'PY' 2>/dev/null
+import ast
+import sys
+path, name = sys.argv[1], sys.argv[2]
+tree = ast.parse(open(path, encoding="utf-8").read())
+for node in tree.body:
+    value = None
+    if isinstance(node, ast.Assign) and any(
+        isinstance(target, ast.Name) and target.id == name
+        for target in node.targets
+    ):
+        value = node.value
+    elif (
+        isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id == name
+    ):
+        value = node.value
+    if value is not None:
+        print(ast.literal_eval(value))
+        break
+PY
+)" || value=""
+			if [[ -z "$value" ]]; then
+				echo "restore: warning: could not read $constant from $source; schema version mismatch check skipped" >&2
+			fi
+		fi
 	fi
 	printf '%s' "$value"
 }
-EXPECTED_TELEMETRY_VERSION="$(expected_schema_version app.telemetry.schema TELEMETRY_SCHEMA_VERSION)"
-EXPECTED_HOST_VERSION="$(expected_schema_version app.telemetry.host_schema HOST_SCHEMA_VERSION)"
+EXPECTED_TELEMETRY_VERSION="$(expected_schema_version app.modules.telemetry.schema TELEMETRY_SCHEMA_VERSION)"
+EXPECTED_HOST_VERSION="$(expected_schema_version app.modules.telemetry.host_schema HOST_SCHEMA_VERSION)"
 
 # Validate a telemetry/host archive completely before writing anything:
 # gzip integrity, database integrity, foreign keys, required tables, and the
@@ -424,6 +457,29 @@ if [[ "$RESTORE_RAW" == 1 && -n "$RAW_ARCHIVE" ]]; then
 	RAW_COUNT="$(find "$TMP_RAW" -type f | wc -l | tr -d ' ')"
 fi
 
+if [[ "$RESTORE_RAW" == 1 ]]; then
+	case "$BACKUP" in
+	*.db.gz) WEARABLES_ARCHIVE="${BACKUP%.db.gz}.wearables.tar.gz" ;;
+	*) WEARABLES_ARCHIVE="$BACKUP.wearables.tar.gz" ;;
+	esac
+	if [[ ! -f "$WEARABLES_ARCHIVE" ]]; then
+		WEARABLES_ARCHIVE=""
+	fi
+fi
+
+WEARABLES_COUNT=0
+if [[ "$RESTORE_RAW" == 1 && -n "$WEARABLES_ARCHIVE" ]]; then
+	SAVED_TMP_RAW="$TMP_RAW"
+	TMP_RAW=""
+	if ! validate_raw_archive "$WEARABLES_ARCHIVE"; then
+		TMP_RAW="$SAVED_TMP_RAW"
+		exit 1
+	fi
+	TMP_WEARABLES="$TMP_RAW"
+	TMP_RAW="$SAVED_TMP_RAW"
+	WEARABLES_COUNT="$(find "$TMP_WEARABLES" -type f | wc -l | tr -d ' ')"
+fi
+
 if [[ "$DRY_RUN" == 1 ]]; then
 	SIDE_SUMMARY=""
 	if [[ -n "$TELEMETRY_BACKUP" ]]; then
@@ -457,6 +513,18 @@ if [[ "$RESTORE_RAW" == 1 && -n "$RAW_ARCHIVE" ]]; then
 		install -D -m 600 -- "$src" "$RAW_DEST/$rel"
 	done < <(find "$TMP_RAW" -type f -print0)
 	echo "restore: $RAW_COUNT raw track files restored to $RAW_DEST (mode 0600)"
+fi
+
+if [[ "$RESTORE_RAW" == 1 && -n "$WEARABLES_ARCHIVE" ]]; then
+	WEARABLES_DEST="${WEARABLES_DIR:-$DEST_DIR/wearables}"
+	mkdir -p "$WEARABLES_DEST"
+	chmod 700 "$WEARABLES_DEST"
+	TMP_W_PREFIX="$TMP_WEARABLES/"
+	while IFS= read -r -d '' src; do
+		rel="${src#"$TMP_W_PREFIX"}"
+		install -D -m 600 -- "$src" "$WEARABLES_DEST/$rel"
+	done < <(find "$TMP_WEARABLES" -type f -print0)
+	echo "restore: $WEARABLES_COUNT wearable chunk files restored to $WEARABLES_DEST (mode 0600)"
 fi
 
 # Sidecar databases are installed before the app database swap, while the live

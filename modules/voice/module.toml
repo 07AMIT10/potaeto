@@ -1,0 +1,16 @@
+schema = 1
+id = "voice"
+title = "Voice"
+summary = "Local and remote TTS/STT engines, streaming and duplex voice sessions, voice auth, and synthesis/transcription endpoints."
+status = "stable"
+order = 15
+depends_on = []
+frontend_depends_on = []
+
+[paths]
+backend = ["apps/orchestrator/app/modules/voice"]
+backend_tests = ["apps/orchestrator/tests/test_voice*.py", "apps/orchestrator/tests/test_duplex_voice.py", "apps/orchestrator/tests/test_kokoro_tts.py", "apps/orchestrator/tests/test_parallel_tts.py", "apps/orchestrator/tests/test_streaming_voice.py", "apps/orchestrator/tests/test_supertonic_tts.py"]
+frontend = ["src/modules/voice"]
+frontend_public = ["src/modules/voice/index.ts"]
+deploy = ["deploy/potaeto-voice.service"]
+docs = ["modules/voice"]

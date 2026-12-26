@@ -10,8 +10,8 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from app.db.repositories.messages import MessageRepo
-from app.db.repositories.patterns import EpisodeRepo, PatternRepo
-from app.patterns.notify import ProactiveNotifier
+from app.modules.patterns.repo import EpisodeRepo, PatternRepo
+from app.modules.patterns.notify import ProactiveNotifier
 
 HOUR_MS = 3_600_000
 NINETEEN_FORTY_TWO = datetime(2026, 12, 1, 19, 42, tzinfo=UTC)
@@ -149,7 +149,7 @@ def test_quiet_hours_suppress_a_note(db):
 
 def test_service_claim_does_not_consume_its_own_daily_cap(db, monkeypatch):
     """The service claims ``notified_at`` before notify; that claim is not a note."""
-    from app.patterns.service import PatternService
+    from app.modules.patterns.service import PatternService
 
     service = PatternService(db, timezone="UTC")
     notifier = ProactiveNotifier(
@@ -257,7 +257,7 @@ def test_notify_skips_rejected_episodes_and_weak_matches(db):
 
 
 def test_notify_skips_patterns_that_are_not_named(db):
-    from app.db.repositories.patterns import PatternRepo
+    from app.modules.patterns.repo import PatternRepo
 
     candidate = PatternRepo(db).create(
         scope="room",
@@ -281,22 +281,22 @@ def test_notify_skips_patterns_that_are_not_named(db):
 def test_quiet_hours_respect_the_configured_timezone(db):
     pattern = _pattern(db)
     notifier = ProactiveNotifier(
-        db, user_id="u1", timezone="Asia/Kolkata", quiet_hours=("22:00", "08:00")
+        db, user_id="u1", timezone="America/New_York", quiet_hours=("22:00", "08:00")
     )
-    # 23:30 UTC is 05:00 next day in Kolkata: still quiet.
+    # 03:30 UTC is 22:30 the previous day in New York: still quiet.
     episode = _episode(db, pattern, suffix="tz")
 
     assert notifier.notify(
-        pattern, episode, now=datetime(2026, 12, 1, 23, 30, tzinfo=UTC)
+        pattern, episode, now=datetime(2026, 12, 1, 3, 30, tzinfo=UTC)
     ) is None
-    # 12:00 UTC is 17:30 in Kolkata: awake.
+    # 14:00 UTC is 09:00 in New York: awake.
     assert notifier.notify(
-        pattern, episode, now=datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+        pattern, episode, now=datetime(2026, 12, 1, 14, 0, tzinfo=UTC)
     ) is not None
 
 
 def test_service_passes_custom_cap_and_quiet_hours_to_the_notifier(db):
-    from app.patterns.service import PatternService
+    from app.modules.patterns.service import PatternService
 
     service = PatternService(
         db,
@@ -313,7 +313,7 @@ def test_service_passes_custom_cap_and_quiet_hours_to_the_notifier(db):
 
 
 def test_custom_daily_cap_is_honored_across_patterns(db):
-    from app.patterns.service import PatternService
+    from app.modules.patterns.service import PatternService
 
     service = PatternService(
         db,

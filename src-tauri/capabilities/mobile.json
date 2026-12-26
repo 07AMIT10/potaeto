@@ -9,6 +9,7 @@
     "notification:default",
     "opener:default",
     "audiobook:default",
-    "movement:default"
+    "movement:default",
+    "journal:default"
   ]
 }

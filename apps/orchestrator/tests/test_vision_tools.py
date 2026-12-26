@@ -6,10 +6,10 @@ import json
 import pytest
 
 from app.db.repositories.approvals import ApprovalRepo
-from app.hardware.arduino import ArduinoBridge
-from app.tools.arduino import set_default_bridge
+from app.modules.hardware.arduino import ArduinoBridge
+from app.modules.hardware.tools_arduino import set_default_bridge
 from app.tools.registry import ApprovalRequiredError, ToolRegistry
-from app.tools.vision import (
+from app.modules.hardware.tools_vision import (
     VisionTools,
     camera_snapshot,
     screen_capture,

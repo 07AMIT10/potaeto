@@ -6,9 +6,9 @@ import subprocess
 from pathlib import Path
 
 from app.db.connection import connect_db, run_migrations
-from app.telemetry.connection import connect_host_db, connect_telemetry_db
-from app.telemetry.host_schema import ensure_host_schema
-from app.telemetry.schema import ensure_telemetry_schema
+from app.modules.telemetry.connection import connect_host_db, connect_telemetry_db
+from app.modules.telemetry.host_schema import ensure_host_schema
+from app.modules.telemetry.schema import ensure_telemetry_schema
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 BACKUP_SCRIPT = PROJECT_ROOT / "scripts" / "backup.sh"

@@ -1,0 +1,14 @@
+schema = 1
+id = "mcp"
+title = "Context MCP"
+summary = "Read-only Potaeto context server over stdio (SSH) and loopback HTTP: bounded memory/notes/journal/telemetry search and SQL allowlists."
+status = "stable"
+order = 90
+depends_on = []
+frontend_depends_on = []
+
+[paths]
+backend = ["apps/orchestrator/app/modules/mcp"]
+backend_tests = ["apps/orchestrator/tests/test_mcp_*.py"]
+deploy = ["deploy/mcp"]
+docs = ["modules/mcp"]

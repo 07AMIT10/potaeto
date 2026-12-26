@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { ChatUI } from '@/app/(app)/chat/[entityId]/ChatUI';
 import MemoryPage from '@/app/memory/page';
-import { MemoryGraphView } from '@/components/memory/MemoryGraphView';
+import { MemoryGraphView } from '@/modules/memory/components/MemoryGraphView';
 import { WorkflowCanvas, renderBezierConnector } from '@/components/tasks/WorkflowCanvas';
 import { Potato3DCanvas, type Potato3DCanvasHandle } from '@/components/avatar/Potato3DCanvas';
 import { RobotRig } from '@/components/avatar/RobotRig';
@@ -25,7 +25,7 @@ const mockGraphData: MemoryGraphData = {
       importance: 0.95,
       confidence: 1.0,
       degree: 2,
-      project: 'projects/Anveshak',
+      project: 'projects/potaeto',
       status: 'active',
     },
     {
@@ -35,7 +35,7 @@ const mockGraphData: MemoryGraphData = {
       importance: 0.9,
       confidence: 0.95,
       degree: 1,
-      project: 'projects/Anveshak',
+      project: 'projects/potaeto',
       status: 'active',
     },
     {
@@ -45,7 +45,7 @@ const mockGraphData: MemoryGraphData = {
       importance: 0.85,
       confidence: 0.9,
       degree: 1,
-      project: 'projects/Anveshak',
+      project: 'projects/potaeto',
       status: 'active',
     },
   ],

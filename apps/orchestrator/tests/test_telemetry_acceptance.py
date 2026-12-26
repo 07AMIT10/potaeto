@@ -14,10 +14,10 @@ from __future__ import annotations
 
 import time
 
-from app.telemetry.connection import connect_telemetry_db
-from app.telemetry.query import query_history
-from app.telemetry.rollups import rebuild_rollup
-from app.telemetry.schema import ensure_telemetry_schema
+from app.modules.telemetry.connection import connect_telemetry_db
+from app.modules.telemetry.query import query_history
+from app.modules.telemetry.rollups import rebuild_rollup
+from app.modules.telemetry.schema import ensure_telemetry_schema
 
 #: 2027-01-15T08:00:00Z, an arbitrary but exact minute boundary.
 BASE_MS = 1_800_000_000_000

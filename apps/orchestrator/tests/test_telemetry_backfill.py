@@ -3,9 +3,9 @@ import sqlite3
 
 import pytest
 
-from app.telemetry.backfill import backfill_sensor_events, verify_backfill
-from app.telemetry.connection import connect_telemetry_db
-from app.telemetry.schema import ensure_telemetry_schema
+from app.modules.telemetry.backfill import backfill_sensor_events, verify_backfill
+from app.modules.telemetry.connection import connect_telemetry_db
+from app.modules.telemetry.schema import ensure_telemetry_schema
 
 
 def test_backfill_copies_and_is_resumable(db, tmp_path):

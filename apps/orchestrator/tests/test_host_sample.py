@@ -5,9 +5,9 @@ import time
 
 import pytest
 
-from app.telemetry import host_sample as host_sample_module
-from app.telemetry.connection import connect_host_db
-from app.telemetry.host_sample import (
+from app.modules.telemetry import host_sample as host_sample_module
+from app.modules.telemetry.connection import connect_host_db
+from app.modules.telemetry.host_sample import (
     HostSampleState,
     collect_host_sample,
     compute_cpu_pct,
@@ -18,7 +18,7 @@ from app.telemetry.host_sample import (
     save_state,
     write_host_sample,
 )
-from app.telemetry.host_schema import HOST_SAMPLE_COLUMNS, ensure_host_schema
+from app.modules.telemetry.host_schema import HOST_SAMPLE_COLUMNS, ensure_host_schema
 
 ONE_HOUR_MS = 3_600_000
 ONE_DAY_MS = 86_400_000

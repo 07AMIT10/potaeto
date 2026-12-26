@@ -10,7 +10,7 @@ from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
-from app.voice.supertonic_tts import (
+from app.modules.voice.supertonic_tts import (
     SuperTonicTts,
     load_style_file,
 )
@@ -116,7 +116,7 @@ def test_supertonic_onnx_runtime_mock_branch(tmp_path: Path) -> None:
 def test_voice_api_synthesize_supertonic(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Test POST /v1/voice/synthesize with SuperTonic engine and 24kHz rate header."""
     monkeypatch.setenv("POTAETO_AUDIO_CACHE_DIR", str(tmp_path))
-    import app.api.voice as voice_module
+    import app.modules.voice.api as voice_module
     voice_module._supertonic_tts = None
 
     response = client.post(

@@ -78,13 +78,15 @@ def _resolve_loop(request: Request) -> AgentLoop:
             settings=state.settings,
             task_engine=getattr(state, "task_engine", None),
             # Movement is silent unless asked: only interactive chat turns
-            # advertise its read-only tools.
+            # advertise its read-only tools. Wearables follows movement.
             include_movement=True,
+            include_wearables=True,
             # Awareness tools point at the stores this app actually opened, not
             # paths re-derived from settings (an in-memory test app or a custom
             # create_app(settings) run may differ).
             telemetry_db_path=getattr(state, "telemetry_db_path", None),
             host_db_path=getattr(state, "host_db_path", None),
+            paper_service=getattr(state, "paper_service", None),
         )
     except LookupError as exc:
         raise HTTPException(status_code=503, detail="no provider configured") from exc

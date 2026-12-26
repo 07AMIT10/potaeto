@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 
 import pytest
 
-from app.hardware.arduino import ArduinoBridge
-from app.tools.arduino import (
+import app.modules.hardware.arduino as arduino_module
+from app.modules.hardware.arduino import ArduinoBridge
+from app.modules.hardware.tools_arduino import (
     ArduinoTools,
     arduino_led,
     arduino_pattern,
@@ -167,6 +169,142 @@ def test_serial_events_pruning_older_than_7_days(db: sqlite3.Connection):
     remaining = db.execute("SELECT payload_json FROM serial_events").fetchall()
     assert len(remaining) == 1
     assert json.loads(remaining[0][0]) == {"recent": True}
+
+
+@pytest.mark.asyncio
+async def test_connect_failure_logs_once_until_recovered(monkeypatch, caplog):
+    """Repeated missing-port opens log one warning, not one per retry."""
+    import serial_asyncio
+
+    bridge = ArduinoBridge(port="/dev/nonexistent-potaeto-serial")
+
+    async def fail_open(url, baudrate):  # noqa: ANN001
+        raise OSError("No such file or directory")
+
+    monkeypatch.setattr(serial_asyncio, "open_serial_connection", fail_open)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.modules.hardware.arduino"):
+        assert await bridge.connect() is False
+        assert await bridge.connect() is False
+        assert await bridge.connect() is False
+
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "app.modules.hardware.arduino"
+        and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert "Could not connect to Arduino serial" in warnings[0].getMessage()
+    assert bridge.last_error and "Serial open failed" in bridge.last_error
+
+    async def ok_open(url, baudrate):  # noqa: ANN001
+        return asyncio.StreamReader(), _FakeWriter()
+
+    async def fake_send_command(cmd, params=None, *, cmd_id=None, timeout=None):  # noqa: ANN001
+        return {"ok": True, "v": 1}
+
+    monkeypatch.setattr(serial_asyncio, "open_serial_connection", ok_open)
+    monkeypatch.setattr(bridge, "send_command", fake_send_command)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.modules.hardware.arduino"):
+        assert await bridge.connect() is True
+
+    infos = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "app.modules.hardware.arduino"
+        and record.levelno == logging.INFO
+    ]
+    assert any("Connected to Arduino" in message for message in infos)
+    assert bridge.is_connected is True
+    await bridge.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_loop_polls_cheaply_then_reconnects_when_port_appears(
+    monkeypatch, caplog, tmp_path
+):
+    """Absent device logs once and does not open-attempt every poll."""
+    import serial_asyncio
+
+    port = tmp_path / "tty-potaeto"
+    bridge = ArduinoBridge(port=str(port))
+    attempts: list[str] = []
+
+    async def fake_open(url, baudrate):  # noqa: ANN001
+        attempts.append(str(url))
+        if not port.exists():
+            raise OSError("No such file or directory")
+        return asyncio.StreamReader(), _FakeWriter()
+
+    async def fake_send_command(cmd, params=None, *, cmd_id=None, timeout=None):  # noqa: ANN001
+        return {"ok": True, "v": 1}
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+        if len(delays) == 3:
+            port.write_text("device")
+        elif bridge.is_connected:
+            raise asyncio.CancelledError
+
+    delays: list[float] = []
+    monkeypatch.setattr(serial_asyncio, "open_serial_connection", fake_open)
+    monkeypatch.setattr(bridge, "send_command", fake_send_command)
+    monkeypatch.setattr(arduino_module.asyncio, "sleep", fake_sleep)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.modules.hardware.arduino"):
+        await bridge.run_reconnect_loop(poll_interval=0.01, max_interval=0.04)
+
+    assert bridge.is_connected is True
+    assert len(attempts) == 2
+    warnings = [
+        record
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert any(
+        "Connected to Arduino" in record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO
+    )
+    assert delays[:3] == [0.01, 0.01, 0.01]
+    await bridge.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_loop_backs_off_capped_when_open_fails(monkeypatch, caplog, tmp_path):
+    """Failed opens with a present node back off exponentially to max_interval."""
+    import serial_asyncio
+
+    port = tmp_path / "tty-potaeto"
+    port.write_text("device")
+    bridge = ArduinoBridge(port=str(port))
+    delays: list[float] = []
+
+    async def fail_open(url, baudrate):  # noqa: ANN001
+        raise OSError("Device or resource busy")
+
+    async def fake_sleep(delay):
+        delays.append(delay)
+        if len(delays) >= 5:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(serial_asyncio, "open_serial_connection", fail_open)
+    monkeypatch.setattr(arduino_module.asyncio, "sleep", fake_sleep)
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.modules.hardware.arduino"):
+        await bridge.run_reconnect_loop(poll_interval=0.01, max_interval=0.04)
+
+    assert delays == [0.02, 0.04, 0.04, 0.04, 0.04]
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "app.modules.hardware.arduino"
+        and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
 
 
 @pytest.mark.asyncio
@@ -580,7 +718,7 @@ def test_history_is_empty_without_rows(client, auth_headers):
 
 def test_alert_manager_updates_on_ingest(db: sqlite3.Connection):
     """Ingested telemetry feeds the alert manager without an explicit /alerts read."""
-    from app.hardware.alerts import get_alert_manager
+    from app.modules.hardware.alerts import get_alert_manager
 
     manager = get_alert_manager()
     manager.reset()
@@ -595,7 +733,7 @@ def test_alert_manager_updates_on_ingest(db: sqlite3.Connection):
 
 def test_alerts_history_endpoint(client, auth_headers):
     """The alerts history endpoint returns recent alert entries."""
-    from app.hardware.alerts import get_alert_manager
+    from app.modules.hardware.alerts import get_alert_manager
 
     manager = get_alert_manager()
     manager.reset()
